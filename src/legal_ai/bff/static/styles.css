@@ -1,4 +1,5 @@
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #0d1117;
   --surface: #161b22;
   --surface-2: #1c222b;
@@ -16,9 +17,14 @@
   --law-fg: #79c0ff;
   --hanrei-bg: rgba(63, 185, 80, 0.16);
   --hanrei-fg: #7ee787;
+  --scroll-thumb-idle: rgba(139, 148, 158, 0.18);
+  --scroll-thumb: rgba(139, 148, 158, 0.36);
+  --scroll-thumb-hover: rgba(139, 148, 158, 0.62);
+  --scroll-thumb-active: rgba(88, 166, 255, 0.72);
 }
 
 :root[data-theme="light"] {
+  color-scheme: light;
   --bg: #f6f8fa;
   --surface: #ffffff;
   --surface-2: #f0f3f6;
@@ -36,9 +42,51 @@
   --law-fg: #0969da;
   --hanrei-bg: rgba(26, 127, 55, 0.12);
   --hanrei-fg: #1a7f37;
+  --scroll-thumb-idle: rgba(89, 99, 110, 0.16);
+  --scroll-thumb: rgba(89, 99, 110, 0.34);
+  --scroll-thumb-hover: rgba(89, 99, 110, 0.56);
+  --scroll-thumb-active: rgba(9, 105, 218, 0.68);
 }
 
 * { box-sizing: border-box; }
+
+/* Custom Slim Scrollbars (Antigravity / VS Code style) */
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-track,
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+*::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+*::-webkit-scrollbar-thumb {
+  background-color: var(--scroll-thumb-idle);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+  transition: background-color 0.15s ease;
+}
+*:hover::-webkit-scrollbar-thumb {
+  background-color: var(--scroll-thumb);
+}
+*::-webkit-scrollbar-thumb:hover {
+  background-color: var(--scroll-thumb-hover);
+}
+*::-webkit-scrollbar-thumb:active {
+  background-color: var(--scroll-thumb-active);
+}
+/* Firefox fallback (scoped so Chromium keeps ::-webkit-scrollbar) */
+@supports (-moz-appearance: none) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scroll-thumb) transparent;
+  }
+}
 html, body {
   margin: 0; padding: 0; height: 100%;
   background: var(--bg); color: var(--fg);

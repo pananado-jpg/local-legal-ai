@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from legal_ai.config import RuntimeConfig, load_config
+from legal_ai.harness.model_factory import probe_local_openai_model
 from legal_ai.mcp_gateway.public_legal_service import PublicLegalService
 
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
@@ -114,11 +115,18 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
     async def api_status() -> dict[str, Any]:
         fsa_cov = await asyncio.to_thread(svc.fsa_pc.coverage)
         hanrei_cov = await asyncio.to_thread(svc.hanrei.coverage)
+        llm_probe = (
+            await asyncio.to_thread(probe_local_openai_model, runtime_cfg.llm.api_base, 0.8)
+            if runtime_cfg.llm.provider == "openai" and runtime_cfg.llm.api_base
+            else {"online": True, "model_id": runtime_cfg.llm.model, "models": [runtime_cfg.llm.model]}
+        )
         return {
             "env": runtime_cfg.env,
             "llm": {
                 "provider": runtime_cfg.llm.provider,
                 "model": runtime_cfg.llm.model,
+                "active_model": llm_probe.get("model_id"),
+                "online": bool(llm_probe.get("online")),
                 "allow_external_llm": runtime_cfg.llm.allow_external_llm,
             },
             "sources": {
@@ -305,10 +313,17 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     {"step": "orchestrator", "status": "running", "label": "⑤司令塔 (Google ADK) 起動中..."},
                 )
                 try:
-                    if adk_app_holder["instance"] is None:
+                    active_key = runtime_cfg.llm.model
+                    if runtime_cfg.llm.provider == "openai" and runtime_cfg.llm.model in ("auto", "openai/auto"):
+                        probed = await asyncio.to_thread(probe_local_openai_model, runtime_cfg.llm.api_base, 1.5)
+                        if not probed.get("online"):
+                            raise RuntimeError(f"ローカルLLM未起動 ({runtime_cfg.llm.api_base})")
+                        active_key = str(probed.get("model_id"))
+                    if adk_app_holder.get("model_key") != active_key or adk_app_holder["instance"] is None:
                         from legal_ai.harness.app import LegalAiApp
 
                         adk_app_holder["instance"] = LegalAiApp(runtime_cfg)
+                        adk_app_holder["model_key"] = active_key
                     adk_app = adk_app_holder["instance"]
                     result = await adk_app.ask(req.message, session_id=session_id)
                     pkt = result.get("research_packet") or {}

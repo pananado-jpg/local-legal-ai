@@ -84,8 +84,20 @@ async function fetchStatus() {
   const fsa = data.sources.fsa_pc;
   const hanrei = data.sources.hanrei;
   const egov = data.sources.egov;
+  const llm = data.llm || {};
 
   const cards = [];
+  cards.push(`
+    <div class="status-card">
+      <div class="status-card-head">
+        <span>ローカル LLM</span>
+        <span class="${llm.online ? "status-ok" : "status-off"}">${llm.online ? "ONLINE" : "STANDBY"}</span>
+      </div>
+      <div class="status-card-sub">
+        ${llm.online ? escapeHtml(llm.active_model || llm.model) : "未起動（⚡高速調査は即利用可・LLM起動でADK自動接続）"}
+      </div>
+    </div>
+  `);
   cards.push(`
     <div class="status-card">
       <div class="status-card-head">

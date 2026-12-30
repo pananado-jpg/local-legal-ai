@@ -137,19 +137,30 @@ class EvidenceHydratorAgent(BaseAgent):
 
         blocks: list[str] = []
         selected_uris: list[str] = []
+        hydrated_authorities: list[dict[str, Any]] = []
         for c in selected:
             uri = c["uri"]
             doc = await asyncio.to_thread(self._service.get_text, uri, 1)
             if not doc.get("found"):
                 continue
             selected_uris.append(uri)
-            text = (doc.get("full_text") or "")[:1800]
+            full_t = doc.get("full_text") or ""
+            clip_t = full_t[:850] + ("…" if len(full_t) > 850 else "")
             blocks.append(
-                f"### URI: {uri}\n"
-                f"- source_type: {doc.get('source_type')}\n"
-                f"- title: {doc.get('title')}\n"
-                f"- as_of: {doc.get('as_of') or ''}\n"
-                f"- 原文（抜粋は必ず以下の文字列から一字一句変えずコピーすること）:\n{text}"
+                f"### [{uri}] {doc.get('title') or c.get('title')}（基準日: {doc.get('as_of') or '?'}）\n{clip_t}"
+            )
+            hydrated_authorities.append(
+                {
+                    "uri": uri,
+                    "source_type": doc.get("source_type") or c.get("source_type") or "law",
+                    "title": doc.get("title") or c.get("title") or uri,
+                    "as_of": doc.get("as_of"),
+                    "page_ref": doc.get("page_ref"),
+                    "excerpt": full_t[:140],
+                    "full_text": full_t,
+                    "relevance": "一次資料としてDB/e-Govから直接取得・実在検証済",
+                    "stance": "neutral",
+                }
             )
 
         bundle = "\n\n---\n\n".join(blocks) if blocks else "該当する一次資料が見つかりませんでした。"
@@ -161,6 +172,114 @@ class EvidenceHydratorAgent(BaseAgent):
                 state_delta={
                     "triage:list": {"selected_uris": selected_uris, "selection_reason": "権威・関連度上位の自動厳選"},
                     "evidence:deep_notes": bundle,
+                    "evidence:hydrated_authorities": hydrated_authorities,
+                }
+            ),
+        )
+
+
+class AnswerCitationGateAgent(BaseAgent):
+    """関所1（最終回答検証版・完全非AI）：最終回答内の全統一URI実在を機械検証し、捏造URIがあれば差し戻す。"""
+
+    _service: PublicLegalService = PrivateAttr()
+    _max_iterations: int = PrivateAttr(default=2)
+
+    def __init__(self, name: str, service: PublicLegalService, max_iterations: int = 2) -> None:
+        super().__init__(name=name, description="関所1: 最終回答内の全引用URI実在検証＋確定ResearchPacket格納")
+        self._service = service
+        self._max_iterations = max_iterations
+
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        attempt = int(ctx.session.state.get("gate:attempt") or 0) + 1
+        answer_text = str(ctx.session.state.get("artifact:final_answer_draft") or "").strip()
+        hydrated_auths: list[dict[str, Any]] = list(ctx.session.state.get("evidence:hydrated_authorities") or [])
+        allowed_map = {a["uri"]: a for a in hydrated_auths}
+        traces = list(ctx.session.state.get("hits:search_trace") or [])
+        plan = ctx.session.state.get("plan:search_plan") or {}
+
+        errors: list[str] = []
+        if not answer_text:
+            errors.append("回答本文が空です。一次資料に基づき日本語で回答を作成してください。")
+
+        cited_uris = list(dict.fromkeys(re.findall(r"(?:law|fsa_pc|hanrei):[^\]\s`\)）」>]+", answer_text)))
+        verified_auths: list[dict[str, Any]] = []
+        for uri in cited_uris:
+            if uri in allowed_map:
+                verified_auths.append(allowed_map[uri])
+            else:
+                # 念のため実DBにも問い合わせて実在確認（存在すれば許容＆原文添付、不実在なら即ブロック）
+                doc = await asyncio.to_thread(self._service.get_text, uri, 1)
+                if doc.get("found"):
+                    verified_auths.append(
+                        {
+                            "uri": doc.get("uri", uri),
+                            "source_type": doc.get("source_type", uri.split(":", 1)[0]),
+                            "title": doc.get("title", uri),
+                            "as_of": doc.get("as_of"),
+                            "page_ref": doc.get("page_ref"),
+                            "excerpt": (doc.get("full_text") or "")[:140],
+                            "full_text": doc.get("full_text") or "",
+                            "relevance": "実DBで実在確認・原文添付済",
+                            "stance": "neutral",
+                        }
+                    )
+                else:
+                    errors.append(
+                        f"URI不実在（捏造疑い）: `{uri}` はDBに存在しません。提示された一次資料のURIのみ引用してください。"
+                    )
+
+        if hydrated_auths and not verified_auths:
+            errors.append(
+                "一次資料が取得されているにもかかわらず統一URI引用が1件もありません。"
+                f"必ず `[uri]` 形式で引用を明記してください（候補: {', '.join(list(allowed_map.keys())[:4])}）。"
+            )
+
+        if not errors:
+            packet = {
+                "query_summary": plan.get("query_summary") or "",
+                "search_trace": traces,
+                "authorities": verified_auths or hydrated_auths,
+                "missing_or_uncertain": [],
+                "hydrated": True,
+            }
+            msg = (
+                f"[関所1 合格 (試行{attempt})] 回答内の全引用URI {len(verified_auths)}件の実在を機械検証し、"
+                "DBから本物の原文全文を紐付けました。"
+            )
+            yield Event(
+                author=self.name,
+                content=types.Content(role="model", parts=[types.Part(text=msg)]),
+                actions=EventActions(
+                    escalate=True,
+                    state_delta={
+                        "gate:attempt": attempt,
+                        "gate:errors": [],
+                        "gate:status": "passed",
+                        "artifact:research_packet": packet,
+                    },
+                ),
+            )
+            return
+
+        status = "escalated_to_human" if attempt >= self._max_iterations else "retry_needed"
+        label = "上限到達・人確認待ち" if attempt >= self._max_iterations else "差し戻し"
+        msg = f"[関所1 {label} (試行{attempt}/{self._max_iterations})] " + " / ".join(errors)
+        packet_fallback = {
+            "query_summary": plan.get("query_summary") or "",
+            "search_trace": traces,
+            "authorities": hydrated_auths,
+            "missing_or_uncertain": errors,
+            "hydrated": True,
+        }
+        yield Event(
+            author=self.name,
+            content=types.Content(role="model", parts=[types.Part(text=msg)]),
+            actions=EventActions(
+                state_delta={
+                    "gate:attempt": attempt,
+                    "gate:errors": errors,
+                    "gate:status": status,
+                    "artifact:research_packet": packet_fallback,
                 }
             ),
         )
@@ -619,54 +738,16 @@ def build_fast_research_workflow(
     skill_loader: SkillLoader,
     override_model: Any = None,
 ) -> SequentialAgent:
-    """ローカル推論モデル（nemochonk-nano 等）向けに最適化された2-LLMターンADKワークフロー。
+    """ローカル推論モデル（nemochonk-nano 等）向けに最適化された1-LLMターン＋関所1ループADKワークフロー。
     Step 1(非AI計画) -> Step 2(非AI並列検索) -> Step 3(非AI原文取得) ->
-    Step 4(LoopAgent: PacketSynthesizer[LLM#1] + CitationGate1[非AI検証＆原文自動添付]) ->
-    Step 5(LegalAnswerSynthesizer[LLM#2]: 確定ResearchPacketに基づく法務回答生成)。
+    Step 4(LoopAgent: LegalAnswerSynthesizer[LLM] + AnswerCitationGate1[非AI 全引用URI実在検証＆捏造ブロック])。
     """
     model = build_model(cfg, override_model=override_model)
     before_model = make_before_model_guard(cfg)
 
     auto_planner = AutoQueryPlannerAgent(name="AutoQueryPlanner", service=service)
     multi_retriever = MultiSourceRetrieverAgent(name="MultiSourceRetriever", service=service, max_per_source=10)
-    hydrator = EvidenceHydratorAgent(name="EvidenceHydrator", service=service, max_items=6)
-
-    packet_synthesizer = LlmAgent(
-        name="PacketSynthesizer",
-        model=model,
-        instruction=skill_loader.make_instruction_provider(
-            base_skill_id="core/01_research_base",
-            role_appendix=(
-                "## あなたの担当：Step 4a PacketSynthesizer（検証用インデックス清書）\n"
-                "思考は極力簡潔にし、下の `evidence:deep_notes`（取得済み一次資料原文）と `hits:search_trace` のみを根拠に、"
-                "ResearchPacket JSON を出力せよ。\n"
-                "- 相談に関連する重要資料（最大5件）を `authorities` に入れること。\n"
-                "- `uri` と `source_type` は `evidence:deep_notes` に記載された値を一字一句そのままコピーせよ。\n"
-                "- `excerpt` は必ず原文中の連続した30〜120文字をそのままコピーせよ（要約・言い換え・記号改変は関所1で即NGとなる）。\n"
-                "- `full_text` は null のままでよい（直後の関所1がDBから原文全文を自動添付する）。"
-            ),
-            inject_gate_errors=True,
-            state_injections=[
-                ("取得済み一次資料原文", "evidence:deep_notes"),
-                ("検索証跡", "hits:search_trace"),
-            ],
-        ),
-        output_schema=ResearchPacket,
-        output_key="artifact:research_packet_raw",
-        before_model_callback=before_model,
-    )
-
-    citation_gate = CitationGateAgent(
-        name="CitationGate1",
-        service=service,
-        max_iterations=cfg.guards.max_verify_iterations,
-    )
-
-    verify_loop = LoopAgent(
-        name="DeepReadAndVerifyLoop",
-        sub_agents=[packet_synthesizer, citation_gate],
-        max_iterations=cfg.guards.max_verify_iterations,
-    )
+    hydrator = EvidenceHydratorAgent(name="EvidenceHydrator", service=service, max_items=5)
 
     answer_synthesizer = LlmAgent(
         name="LegalAnswerSynthesizer",
@@ -674,27 +755,39 @@ def build_fast_research_workflow(
         instruction=skill_loader.make_instruction_provider(
             base_skill_id=None,
             role_appendix=(
-                "## あなたの担当：Step 5 最終法務回答の統合（企業法務・金融インハウス向け）\n"
-                "思考は簡潔にし、下の関所1通過済み `artifact:research_packet`（原文全文ハイドレート済）のみを根拠として、"
-                "実務担当者向けの明快な日本語調査レポートを作成せよ。\n"
-                "【必須ルール】\n"
-                "1. 結論・法的要点・実務上の留意点を構造化して見やすくまとめること。\n"
-                "2. 根拠となる一次資料を引用するときは、必ず `[law:...]` `[fsa_pc:...]` `[hanrei:...]` 形式で統一URIを併記すること。\n"
-                "3. `artifact:research_packet` に含まれない法令・判例・パブコメを記憶から補完・捏造してはならない。\n"
-                "4. 末尾に「検索範囲（search_trace）」と「未収録・要確認事項（missing_or_uncertain）」を簡潔に明記すること。\n"
-                "5. もし `gate:status` が `escalated_to_human` の場合は、未検証エラー内容を正直に伝えて人の確認を求めること。"
+                "## あなたの担当：企業法務・金融機関インハウス法務AI（一次資料に基づく法務調査レポート作成）\n"
+                "内部思考は要点のみ極めて簡潔にし、下の取得済み一次資料原文（`evidence:deep_notes`）のみを根拠として、"
+                "実務担当者向けの明快な日本語レポートを作成せよ。\n"
+                "【絶対厳守ルール】\n"
+                "1. 構成：①結論・要点、②根拠法令と金融庁パブコメの整理、③実務上の留意点・検索範囲と未確認事項。\n"
+                "2. 根拠となる一次資料を引用するときは、必ず資料見出しにある統一URIをそのまま `[law:...]` `[fsa_pc:...]` `[hanrei:...]` 形式で明記すること（クリックで原文が開く）。\n"
+                "3. 資料に無い法令・条文番号・パブコメ・判例を記憶から補完・創作してはならない（直後の非AI関所1で即NGとなる）。\n"
+                "4. 判例DBが未配置（0件）の場合は「判例DB未収録のため要別途確認」と正直に記載すること。"
             ),
+            inject_gate_errors=True,
             state_injections=[
-                ("関所1ステータス", "gate:status"),
-                ("確定 ResearchPacket（原文全文付）", "artifact:research_packet"),
-                ("未解決エラー（ある場合）", "gate:errors"),
+                ("取得済み一次資料原文（DB/e-Gov検証済）", "evidence:deep_notes"),
+                ("検索範囲・件数トレース", "hits:search_trace"),
             ],
         ),
+        output_key="artifact:final_answer_draft",
         before_model_callback=before_model,
+    )
+
+    answer_gate = AnswerCitationGateAgent(
+        name="CitationGate1",
+        service=service,
+        max_iterations=cfg.guards.max_verify_iterations,
+    )
+
+    verify_loop = LoopAgent(
+        name="AnswerAndVerifyLoop",
+        sub_agents=[answer_synthesizer, answer_gate],
+        max_iterations=cfg.guards.max_verify_iterations,
     )
 
     return SequentialAgent(
         name="FastLegalResearchWorkflow",
-        description="ローカル推論モデル最適化版 ADK法務調査ワークフロー（2-LLMターン＋非AI関所1検証）",
-        sub_agents=[auto_planner, multi_retriever, hydrator, verify_loop, answer_synthesizer],
+        description="ローカル推論モデル最適化版 ADK法務調査ワークフロー（1-LLMターン＋非AI関所1検証）",
+        sub_agents=[auto_planner, multi_retriever, hydrator, verify_loop],
     )

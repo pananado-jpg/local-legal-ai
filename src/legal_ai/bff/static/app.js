@@ -2,9 +2,16 @@
 
 const state = {
   mode: "direct", // "direct" | "adk"
+  sort: "relevance", // "relevance" | "newest" | "oldest"
   activeSessionId: null,
   sessions: [],
   busy: false,
+};
+
+const SORT_LABELS = {
+  relevance: "関連度順",
+  newest: "新しい順",
+  oldest: "古い順",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -183,6 +190,230 @@ async function loadSession(sessionId) {
   switchMobilePane("pane-center");
 }
 
+function formatExtraItemsHtml(items, startIndex, sourceType) {
+  return items
+    .map((it, i) => {
+      const n = startIndex + i;
+      const uri = escapeHtml(it.uri);
+      const cls = classifyUri(it.uri);
+      const tag = sourceType === "fsa_pc" && it.outcome_tag ? `[${escapeHtml(it.outcome_tag)}] ` : "";
+      const snip = escapeHtml((it.snippet || "").replace(/\s+/g, " "));
+      return `<li><strong>${n}. ${tag}${escapeHtml(it.title)}</strong> <button type="button" class="uri-chip ${cls}" data-uri="${uri}">${uri}</button><blockquote>${snip}…</blockquote></li>`;
+    })
+    .join("");
+}
+
+function attachDirectSearchControls(card, msg) {
+  const meta = msg.search_meta;
+  if (!meta || !meta.query || msg.mode !== "direct") return;
+
+  const ctrl = {
+    query: meta.query,
+    sort: meta.sort || "relevance",
+    fsaTotal: Number(meta.fsa_total || 0),
+    fsaShown: Number(meta.fsa_shown || 0),
+    hanreiTotal: Number(meta.hanrei_total || 0),
+    hanreiShown: Number(meta.hanrei_shown || 0),
+    loading: false,
+  };
+
+  // Top sort toolbar inside card
+  const toolbar = document.createElement("div");
+  toolbar.className = "result-toolbar";
+  const bodyEl = card.querySelector(".msg-body");
+  card.insertBefore(toolbar, bodyEl);
+
+  // Extra appended items container + load-more footer
+  const extraWrap = document.createElement("div");
+  extraWrap.className = "extra-results-wrap";
+  const loadMoreBar = document.createElement("div");
+  loadMoreBar.className = "load-more-bar";
+  card.appendChild(extraWrap);
+  card.appendChild(loadMoreBar);
+
+  const wireChips = (root) => {
+    root.querySelectorAll(".uri-chip").forEach((btn) => {
+      btn.addEventListener("click", () => openViewer(btn.dataset.uri));
+    });
+  };
+
+  const renderControls = () => {
+    const fsaRem = Math.max(0, ctrl.fsaTotal - ctrl.fsaShown);
+    const hanRem = Math.max(0, ctrl.hanreiTotal - ctrl.hanreiShown);
+    const countSummary = [
+      ctrl.fsaTotal ? `パブコメ ${ctrl.fsaShown} / ${ctrl.fsaTotal}件` : null,
+      ctrl.hanreiTotal ? `判例 ${ctrl.hanreiShown} / ${ctrl.hanreiTotal}件` : null,
+    ]
+      .filter(Boolean)
+      .join(" ・ ");
+
+    toolbar.innerHTML = `
+      <span>表示: <strong>${escapeHtml(countSummary || "0件")}</strong>（${escapeHtml(SORT_LABELS[ctrl.sort] || ctrl.sort)}）</span>
+      <div class="sort-pills">
+        ${["relevance", "newest", "oldest"]
+          .map(
+            (s) =>
+              `<button type="button" class="sort-pill ${ctrl.sort === s ? "active" : ""}" data-sort="${s}">${SORT_LABELS[s]}</button>`
+          )
+          .join("")}
+      </div>
+    `;
+    toolbar.querySelectorAll(".sort-pill").forEach((b) => {
+      b.addEventListener("click", () => {
+        if (ctrl.loading || b.dataset.sort === ctrl.sort) return;
+        reloadSorted(b.dataset.sort);
+      });
+    });
+
+    if (fsaRem === 0 && hanRem === 0) {
+      if (ctrl.fsaTotal > 0 || ctrl.hanreiTotal > 0) {
+        loadMoreBar.style.display = "flex";
+        loadMoreBar.innerHTML = `<span>✓ ヒット全件（${escapeHtml(countSummary)}）を表示済み</span>`;
+      } else {
+        loadMoreBar.style.display = "none";
+      }
+      return;
+    }
+
+    loadMoreBar.style.display = "flex";
+    const btns = [];
+    if (fsaRem > 0) {
+      const nextN = Math.min(20, fsaRem);
+      btns.push(
+        `<button type="button" class="btn-more" data-src="fsa_pc" data-batch="${nextN}" ${ctrl.loading ? "disabled" : ""}>＋ パブコメをもっと見る（次${nextN}件 / 残${fsaRem}件）</button>`
+      );
+      if (fsaRem > 20) {
+        const bulkN = Math.min(100, fsaRem);
+        btns.push(
+          `<button type="button" class="btn-more-sub" data-src="fsa_pc" data-batch="${bulkN}" ${ctrl.loading ? "disabled" : ""}>＋ ${bulkN}件まとめて展開</button>`
+        );
+      }
+    }
+    if (hanRem > 0) {
+      const nextH = Math.min(20, hanRem);
+      btns.push(
+        `<button type="button" class="btn-more" data-src="hanrei" data-batch="${nextH}" ${ctrl.loading ? "disabled" : ""}>＋ 判例をもっと見る（次${nextH}件 / 残${hanRem}件）</button>`
+      );
+    }
+
+    loadMoreBar.innerHTML = `
+      <span>${escapeHtml(countSummary)}</span>
+      <div class="load-more-actions">${btns.join("")}</div>
+    `;
+    loadMoreBar.querySelectorAll("button[data-src]").forEach((b) => {
+      b.addEventListener("click", () => loadMore(b.dataset.src, Number(b.dataset.batch)));
+    });
+  };
+
+  const loadMore = async (src, batch) => {
+    if (ctrl.loading) return;
+    ctrl.loading = true;
+    renderControls();
+    try {
+      const offset = src === "fsa_pc" ? ctrl.fsaShown : ctrl.hanreiShown;
+      const res = await fetch("/api/search/quick", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          query: ctrl.query,
+          sources: [src],
+          limit: batch,
+          offset,
+          sort: ctrl.sort,
+        }),
+      });
+      const data = await res.json();
+      const bucket = data.results?.[src] || {};
+      const items = bucket.items || [];
+      if (items.length) {
+        let ul = extraWrap.querySelector(`ul[data-src="${src}"]`);
+        if (!ul) {
+          const hdr = document.createElement("h4");
+          hdr.textContent = src === "fsa_pc" ? "金融庁パブコメ（追加表示）" : "関連判例（追加表示）";
+          extraWrap.appendChild(hdr);
+          ul = document.createElement("ul");
+          ul.className = "extra-results-list";
+          ul.dataset.src = src;
+          extraWrap.appendChild(ul);
+        }
+        const frag = document.createElement("div");
+        frag.innerHTML = formatExtraItemsHtml(items, offset + 1, src);
+        while (frag.firstChild) {
+          const node = frag.firstChild;
+          wireChips(node);
+          ul.appendChild(node);
+        }
+        if (src === "fsa_pc") {
+          ctrl.fsaShown += items.length;
+          if (typeof bucket.total === "number") ctrl.fsaTotal = bucket.total;
+        } else {
+          ctrl.hanreiShown += items.length;
+          if (typeof bucket.total === "number") ctrl.hanreiTotal = bucket.total;
+        }
+      }
+    } finally {
+      ctrl.loading = false;
+      renderControls();
+    }
+  };
+
+  const reloadSorted = async (newSort) => {
+    ctrl.loading = true;
+    ctrl.sort = newSort;
+    renderControls();
+    try {
+      const res = await fetch("/api/search/quick", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          query: ctrl.query,
+          sources: ["fsa_pc", "law", "hanrei"],
+          limit: 20,
+          offset: 0,
+          sort: newSort,
+        }),
+      });
+      const data = await res.json();
+      const lawItems = data.results?.law || [];
+      const fsa = data.results?.fsa_pc || {};
+      const han = data.results?.hanrei || {};
+
+      let html = `<h3>調査結果（${escapeHtml(SORT_LABELS[newSort])}）：<code>${escapeHtml(ctrl.query)}</code></h3>`;
+      if (lawItems.length) {
+        html += `<h4>1. 関連法令（e-Gov 法令API v2）</h4><ul>` +
+          lawItems
+            .map(
+              (it) =>
+                `<li><strong>${escapeHtml(it.title)}</strong>（施行日: ${escapeHtml(it.as_of || "?")}） <button type="button" class="uri-chip law" data-uri="${escapeHtml(it.uri)}">${escapeHtml(it.uri)}</button></li>`
+            )
+            .join("") +
+          `</ul>`;
+      }
+      const fsaItems = fsa.items || [];
+      if (fsaItems.length) {
+        html += `<h4>2. 金融庁パブコメ回答（全 ${fsa.total || fsaItems.length} 件 / 1〜${fsaItems.length} 件表示）</h4><ul class="extra-results-list">${formatExtraItemsHtml(fsaItems, 1, "fsa_pc")}</ul>`;
+      }
+      const hanItems = han.items || [];
+      if (hanItems.length) {
+        html += `<h4>3. 関連判例（全 ${han.total || hanItems.length} 件 / 1〜${hanItems.length} 件表示）</h4><ul class="extra-results-list">${formatExtraItemsHtml(hanItems, 1, "hanrei")}</ul>`;
+      }
+
+      bodyEl.innerHTML = html;
+      wireChips(bodyEl);
+      extraWrap.innerHTML = "";
+      ctrl.fsaTotal = Number(fsa.total || 0);
+      ctrl.fsaShown = fsaItems.length;
+      ctrl.hanreiTotal = Number(han.total || 0);
+      ctrl.hanreiShown = hanItems.length;
+    } finally {
+      ctrl.loading = false;
+      renderControls();
+    }
+  };
+
+  renderControls();
+}
+
 function appendMessageElement(msg) {
   const feed = $("chat-feed");
   const welcome = feed.querySelector(".welcome-box");
@@ -198,6 +429,7 @@ function appendMessageElement(msg) {
     `;
   } else {
     const citesHtml = (msg.citations || [])
+      .slice(0, 12)
       .map((c) => {
         const cls = classifyUri(c.uri);
         return `<button type="button" class="uri-chip ${cls}" data-uri="${escapeHtml(c.uri)}">${escapeHtml(c.uri)}</button>`;
@@ -211,6 +443,7 @@ function appendMessageElement(msg) {
       <div class="msg-body">${renderMarkdownWithCitations(msg.text)}</div>
       ${citesHtml ? `<div class="citation-bar">${citesHtml}</div>` : ""}
     `;
+    attachDirectSearchControls(card, msg);
   }
 
   card.querySelectorAll(".uri-chip").forEach((btn) => {
@@ -387,7 +620,7 @@ async function sendQuery(text) {
     const res = await fetch(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: q, mode: state.mode }),
+      body: JSON.stringify({ message: q, mode: state.mode, sort: state.sort }),
     });
 
     const reader = res.body.getReader();
@@ -460,6 +693,10 @@ function initEvents() {
           ? "⚡ 実データ高速調査モード（0.1秒・ハルシネーション0%）"
           : "🤖 Google ADK 司令塔モード（LLM接続不可時は実データ検索へ自動切替）";
     });
+  });
+
+  $("sort-select").addEventListener("change", (e) => {
+    state.sort = e.target.value;
   });
 
   document.querySelectorAll(".preset-btn").forEach((btn) => {

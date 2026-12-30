@@ -60,6 +60,8 @@ class FsaPcAdapter:
         date_to: str | None = None,
         use_synonyms: bool = True,
         limit: int = 10,
+        offset: int = 0,
+        sort: str = "relevance",
     ) -> dict[str, Any]:
         if not self.available:
             return {"available": False, "total": 0, "items": [], "coverage_note": "fsa_pc.sqlite 未配置"}
@@ -89,12 +91,14 @@ class FsaPcAdapter:
                 args.extend(x for x in ex_norm for _ in cols)
 
         frm = "qa_item q JOIN consultation c USING (fsa_pc_id)"
-        order = "c.published_on DESC, q.seq"
+        date_order = "c.published_on ASC, q.seq" if sort == "oldest" else "c.published_on DESC, q.seq"
+        order = date_order
         if fts_clauses:
             frm = "qa_fts JOIN qa_item q ON q.rid = qa_fts.rowid JOIN consultation c USING (fsa_pc_id)"
             where.insert(0, "qa_fts MATCH ?")
             args.insert(0, " AND ".join(fts_clauses))
-            order = "bm25(qa_fts, 3.0, 1.0, 1.5), " + order
+            if sort == "relevance":
+                order = "bm25(qa_fts, 3.0, 1.0, 1.5), " + date_order
 
         if law_id:
             if article:
@@ -126,8 +130,8 @@ class FsaPcAdapter:
             rows = con.execute(
                 "SELECT q.qa_id, q.fsa_pc_id, q.orig_no, q.section_heading, q.target_ref, "
                 "q.comment_text, q.answer_text, q.page_from, q.page_to, q.source_pdf, q.outcome_tag, "
-                "c.published_on, c.fiscal_year, c.category, c.title " + q_from + f" ORDER BY {order} LIMIT ?",
-                args + [limit],
+                "c.published_on, c.fiscal_year, c.category, c.title " + q_from + f" ORDER BY {order} LIMIT ? OFFSET ?",
+                args + [limit, offset],
             ).fetchall()
 
             items: list[dict[str, Any]] = []
@@ -158,6 +162,9 @@ class FsaPcAdapter:
                 "available": True,
                 "total": total,
                 "cases": cases,
+                "offset": offset,
+                "limit": limit,
+                "has_more": (offset + len(items)) < total,
                 "expanded": expanded_log,
                 "items": items,
                 "coverage_note": cov_note,

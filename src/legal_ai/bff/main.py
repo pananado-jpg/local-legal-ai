@@ -30,7 +30,9 @@ class QuickSearchRequest(BaseModel):
     category: str | None = None
     outcome_tag: str | None = None
     date_from: str | None = None
-    limit: int = Field(default=15, ge=1, le=50)
+    limit: int = Field(default=20, ge=1, le=100)
+    offset: int = Field(default=0, ge=0)
+    sort: str = Field(default="relevance")  # relevance | newest | oldest
 
 
 class ChatMessageRequest(BaseModel):
@@ -38,6 +40,7 @@ class ChatMessageRequest(BaseModel):
     mode: str = Field(
         default="direct"
     )  # "direct" (instant DB/e-Gov research) | "adk" (full ADK Orchestrator+ResearchPipeline)
+    sort: str = Field(default="relevance")  # "relevance" | "newest" | "oldest"
     matter_id: str | None = None
 
 
@@ -202,6 +205,8 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 outcome_tag=req.outcome_tag,
                 date_from=req.date_from,
                 limit=req.limit,
+                offset=req.offset,
+                sort=req.sort,
             )
             if r.get("available") and r.get("total", 0) == 0 and primary_law_id:
                 r = await asyncio.to_thread(
@@ -212,6 +217,8 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     outcome_tag=req.outcome_tag,
                     date_from=req.date_from,
                     limit=req.limit,
+                    offset=req.offset,
+                    sort=req.sort,
                 )
             svc.log_search("ui_direct", "pub:fsa_pc", raw_q, r.get("total", 0))
             return r
@@ -227,6 +234,8 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 article=primary_article if not use_kw else None,
                 date_from=req.date_from,
                 limit=req.limit,
+                offset=req.offset,
+                sort=req.sort,
             )
             svc.log_search("ui_direct", "pub:hanrei", raw_q, r.get("total", 0))
             return r
@@ -366,7 +375,8 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 "step_update",
                 {"step": "query_plan", "status": "running", "label": "Step 1: 法務シソーラス展開 & 法令ID解決..."},
             )
-            q_res = await quick_search(QuickSearchRequest(query=req.message, limit=10))
+            active_sort = req.sort if req.sort in ("relevance", "newest", "oldest") else "relevance"
+            q_res = await quick_search(QuickSearchRequest(query=req.message, limit=20, offset=0, sort=active_sort))
             syn_hits = q_res["synonyms_expanded"]
             law_refs = q_res["laws_resolved"]
             plan_detail = []
@@ -418,27 +428,29 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     up = f" ※未施行改正 {it['upcoming_count']}件あり" if it.get("upcoming_count") else ""
                     lines.append(f"- **{it['title']}**（施行日: {it.get('as_of') or '?'}{up}） `[{it['uri']}]`")
 
-            if fsa_res.get("items"):
+            fsa_items_shown = (fsa_res.get("items") or [])[:20]
+            if fsa_items_shown:
                 lines.append(
-                    f"\n#### 2. 金融庁パブコメ回答（全 {fsa_res['total']} 件ヒット / 上位 {len(fsa_res['items'])} 件）"
+                    f"\n#### 2. 金融庁パブコメ回答（全 {fsa_res['total']} 件ヒット / 1〜{len(fsa_items_shown)} 件表示）"
                 )
-                for it in fsa_res["items"][:8]:
+                for idx, it in enumerate(fsa_items_shown, 1):
                     citations.append({"uri": it["uri"], "title": it["title"], "source_type": "fsa_pc"})
                     lines.append(
-                        f"- **[{it.get('outcome_tag', '')}] {it['title']}** `[{it['uri']}]`\n  > {it['snippet']}…"
+                        f"- **{idx}. [{it.get('outcome_tag', '')}] {it['title']}** `[{it['uri']}]`\n  > {it['snippet']}…"
                     )
             else:
                 lines.append(
                     f"\n#### 2. 金融庁パブコメ回答\n- 該当なし（範囲: {fsa_res.get('coverage_note', '不明')}）"
                 )
 
-            if hanrei_res.get("items"):
+            hanrei_items_shown = (hanrei_res.get("items") or [])[:15]
+            if hanrei_items_shown:
                 lines.append(
-                    f"\n#### 3. 関連判例（全 {hanrei_res['total']} 件ヒット / 上位 {len(hanrei_res['items'])} 件）"
+                    f"\n#### 3. 関連判例（全 {hanrei_res['total']} 件ヒット / 1〜{len(hanrei_items_shown)} 件表示）"
                 )
-                for it in hanrei_res["items"][:5]:
+                for idx, it in enumerate(hanrei_items_shown, 1):
                     citations.append({"uri": it["uri"], "title": it["title"], "source_type": "hanrei"})
-                    lines.append(f"- **{it['title']}** `[{it['uri']}]`\n  > {it['snippet']}…")
+                    lines.append(f"- **{idx}. {it['title']}** `[{it['uri']}]`\n  > {it['snippet']}…")
             elif not hanrei_res.get("available"):
                 lines.append(
                     "\n#### 3. 判例DB\n- 未配置（ローカル高速ディスクに `hanrei.sqlite` ミラー配置で自動有効化）"
@@ -461,8 +473,12 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 "citations": citations,
                 "gate_status": "passed",
                 "search_meta": {
+                    "query": req.message,
+                    "sort": active_sort,
                     "fsa_total": fsa_res.get("total", 0),
+                    "fsa_shown": len(fsa_items_shown),
                     "hanrei_total": hanrei_res.get("total", 0),
+                    "hanrei_shown": len(hanrei_items_shown),
                     "law_count": len(law_items),
                     "fsa_coverage": fsa_res.get("coverage_note", ""),
                     "hanrei_coverage": hanrei_res.get("coverage_note", ""),

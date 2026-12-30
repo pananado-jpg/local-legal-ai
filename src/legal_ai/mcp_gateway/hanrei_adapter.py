@@ -48,6 +48,8 @@ class HanreiAdapter:
         date_from: str | None = None,
         date_to: str | None = None,
         limit: int = 10,
+        offset: int = 0,
+        sort: str = "relevance",
     ) -> dict[str, Any]:
         if not self.available:
             return {"available": False, "total": 0, "items": [], "coverage_note": "hanrei.sqlite 未配置"}
@@ -91,13 +93,18 @@ class HanreiAdapter:
             args.append(w)
 
         q_from = " FROM decision d JOIN court c USING (court_id) WHERE " + (" AND ".join(where) or "1")
+        order_sql = (
+            "d.decided_on ASC"
+            if sort == "oldest"
+            else ("d.decided_on DESC" if sort == "newest" else '(c.level = "最高裁") DESC, d.decided_on DESC')
+        )
         with self._connect() as con:
             total = con.execute("SELECT count(*)" + q_from, args).fetchone()[0]
             rows = con.execute(
                 "SELECT d.hanrei_id, d.short_name, c.name AS court_name, c.level, d.decided_on, d.title, d.result, d.text_method"
                 + q_from
-                + ' ORDER BY (c.level = "最高裁") DESC, d.decided_on DESC LIMIT ?',
-                args + [limit],
+                + f" ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                args + [limit, offset],
             ).fetchall()
 
             items: list[dict[str, Any]] = []

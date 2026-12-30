@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#0d1117" />
   <title>local-legal-ai | 3-Pane Legal Workbench</title>
   <link rel="manifest" href="/manifest.webmanifest" />
-  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/styles.css?v=4" />
 </head>
 <body>
   <div class="app-shell">
@@ -113,7 +113,15 @@
           ></textarea>
           <div class="composer-actions">
             <span class="composer-hint" id="mode-hint">⚡ 実データ高速調査モード（0.1秒・ハルシネーション0%）</span>
-            <button type="submit" id="btn-send" class="btn-primary">調査を実行 ▶</button>
+            <div class="composer-right-controls">
+              <label class="sort-label" for="sort-select">並び順:</label>
+              <select id="sort-select" class="sort-select" title="高速調査の並び順">
+                <option value="relevance">関連度順</option>
+                <option value="newest">新しい順（公表日）</option>
+                <option value="oldest">古い順（公表日）</option>
+              </select>
+              <button type="submit" id="btn-send" class="btn-primary">調査を実行 ▶</button>
+            </div>
           </div>
         </form>
       </section>
@@ -153,6 +161,6 @@
     </nav>
   </div>
 
-  <script src="/static/app.js?v=3"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

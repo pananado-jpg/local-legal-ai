@@ -24,6 +24,13 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+function formatLocalTime(isoStr) {
+  if (!isoStr) return "";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return String(isoStr).slice(11, 16);
+  return d.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
 function classifyUri(uri) {
   if (uri.startsWith("fsa_pc:")) return "fsa_pc";
   if (uri.startsWith("law:")) return "law";
@@ -292,7 +299,7 @@ async function refreshSessions() {
       (s) => `
       <button type="button" class="session-item ${s.session_id === state.activeSessionId ? "active" : ""}" data-sid="${s.session_id}">
         <div class="session-item-title">${escapeHtml(s.title)}</div>
-        <div class="session-item-meta">${s.message_count}件のやり取り・${escapeHtml((s.updated_at || "").slice(11, 16))}</div>
+        <div class="session-item-meta">${s.message_count}件のやり取り・${escapeHtml(formatLocalTime(s.updated_at))}</div>
       </button>
     `
     )
@@ -672,7 +679,7 @@ function appendMessageElement(msg) {
 
   if (msg.role === "user") {
     card.innerHTML = `
-      <div class="msg-role"><span>あなた</span><span>${escapeHtml((msg.at || "").slice(11, 16))}</span></div>
+      <div class="msg-role"><span>あなた</span><span>${escapeHtml(formatLocalTime(msg.at))}</span></div>
       <div class="msg-body">${escapeHtml(msg.text)}</div>
     `;
   } else {
@@ -698,7 +705,7 @@ function appendMessageElement(msg) {
     card.innerHTML = `
       <div class="msg-role">
         <span>${msg.mode === "adk" ? "⑤ Google ADK 司令塔" : "⚡ 実データ調査エンジン"}</span>
-        <span>${escapeHtml((msg.at || "").slice(11, 16))}</span>
+        <span>${escapeHtml(formatLocalTime(msg.at))}</span>
       </div>
       ${thoughtHtml}
       <div class="msg-body">${isDirectCards ? "" : renderMarkdownWithCitations(msg.text)}</div>

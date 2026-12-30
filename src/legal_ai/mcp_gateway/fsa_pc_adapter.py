@@ -184,6 +184,29 @@ class FsaPcAdapter:
                 pg = f"p{r['page_from']}" + (
                     f"-{r['page_to']}" if r["page_to"] and r["page_to"] != r["page_from"] else ""
                 )
+
+            # 原本PDF/HTMLの公式URLを source_file テーブルから解決（存在しない軽量DBでは安全にスキップ）
+            source_url: str | None = None
+            source_label: str | None = None
+            src_name = (r["source_pdf"] or "").strip()
+            if src_name:
+                try:
+                    sf = con.execute(
+                        "SELECT url, label FROM source_file "
+                        "WHERE fsa_pc_id = ? AND (path LIKE ? OR url LIKE ?) "
+                        "ORDER BY CASE WHEN url LIKE '%.pdf' THEN 0 ELSE 1 END LIMIT 1",
+                        (r["fsa_pc_id"], f"%{src_name}", f"%{src_name}"),
+                    ).fetchone()
+                    if sf and sf["url"]:
+                        source_url = sf["url"]
+                        source_label = sf["label"] or src_name
+                except sqlite3.OperationalError:
+                    pass
+            if source_url and r["page_from"] and source_url.lower().endswith(".pdf"):
+                source_url_with_page = f"{source_url}#page={r['page_from']}"
+            else:
+                source_url_with_page = source_url
+
             parts = [
                 f"案件: {r['title']}（公表日: {r['published_on']} / 区分: {r['outcome_tag']}）",
             ]
@@ -203,7 +226,13 @@ class FsaPcAdapter:
                 "title": f"{r['title']} ({r['target_ref'] or r['qa_id']})",
                 "as_of": r["published_on"],
                 "page_ref": pg,
+                "orig_no": r["orig_no"],
+                "target_ref": r["target_ref"],
+                "section_heading": r["section_heading"],
                 "outcome_tag": r["outcome_tag"],
+                "page_url": r["page_url"],
+                "source_url": source_url_with_page,
+                "source_label": source_label or src_name or None,
                 "comment_text": r["comment_text"],
                 "answer_text": r["answer_text"],
                 "full_text": full_text,

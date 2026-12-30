@@ -262,6 +262,23 @@ function renderViewer(payload) {
   const body = $("viewer-body");
 
   if (viewer_kind === "fsa_pc") {
+    const links = [];
+    if (data.source_url) {
+      const pdfLabel = data.page_ref ? `原本ファイルを開く (${data.page_ref})` : "原本ファイルを開く";
+      links.push(
+        `<a class="ext-link-btn primary" href="${escapeHtml(data.source_url)}" target="_blank" rel="noopener noreferrer">📄 ${escapeHtml(pdfLabel)} ↗</a>`
+      );
+    }
+    if (data.page_url) {
+      links.push(
+        `<a class="ext-link-btn" href="${escapeHtml(data.page_url)}" target="_blank" rel="noopener noreferrer">🔗 金融庁 公式公表ページ ↗</a>`
+      );
+    }
+    const linksHtml = links.length ? `<div class="viewer-links">${links.join("")}</div>` : "";
+    const locMeta = [data.section_heading, data.target_ref, data.orig_no ? `項番 ${data.orig_no}` : ""]
+      .filter(Boolean)
+      .join(" / ");
+
     body.innerHTML = `
       <h3 class="viewer-title">${escapeHtml(data.title)}</h3>
       <div class="viewer-meta-grid">
@@ -270,6 +287,8 @@ function renderViewer(payload) {
         <span class="badge">区分: ${escapeHtml(data.outcome_tag || "?")}</span>
         <span class="badge">原本頁: ${escapeHtml(data.page_ref || "HTML")}</span>
       </div>
+      ${linksHtml}
+      ${locMeta ? `<div class="viewer-loc-note">📍 ${escapeHtml(locMeta)}</div>` : ""}
       <div class="viewer-card">
         <div class="viewer-card-label"><span>【コメントの概要】</span></div>
         <div class="viewer-text">${escapeHtml(data.comment_text || "")}</div>
@@ -283,6 +302,10 @@ function renderViewer(payload) {
   }
 
   if (viewer_kind === "law") {
+    const egovUrl = data.law_id ? `https://laws.e-gov.go.jp/law/${encodeURIComponent(data.law_id)}` : "";
+    const lawLinksHtml = egovUrl
+      ? `<div class="viewer-links"><a class="ext-link-btn primary" href="${egovUrl}" target="_blank" rel="noopener noreferrer">🔗 e-Gov 法令検索（公式）で開く ↗</a></div>`
+      : "";
     const upcoming = data.upcoming_amendments || [];
     const upHtml = upcoming.length
       ? `<div class="viewer-card">
@@ -305,6 +328,7 @@ function renderViewer(payload) {
         <span class="badge">施行日: ${escapeHtml(data.as_of || "?")}</span>
         <span class="badge badge-mono">${escapeHtml(data.law_id)}</span>
       </div>
+      ${lawLinksHtml}
       <div class="viewer-card highlight">
         <div class="viewer-card-label"><span>条文原文</span><span>現行施行版</span></div>
         <div class="viewer-text">${escapeHtml(data.full_text || JSON.stringify(data, null, 2))}</div>

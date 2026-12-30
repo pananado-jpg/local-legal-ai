@@ -296,7 +296,25 @@ html, body {
   display: flex; justify-content: space-between; align-items: center;
 }
 .viewer-meta-grid {
-  display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; font-size: 12px;
+  display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; font-size: 12px;
+}
+.viewer-links {
+  display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;
+}
+.ext-link-btn {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 5px 11px; border-radius: 7px; font-size: 12px; font-weight: 600;
+  text-decoration: none; color: var(--fg); background: var(--surface-2);
+  border: 1px solid var(--border); transition: border-color 0.15s, background 0.15s;
+}
+.ext-link-btn:hover { border-color: var(--primary); color: var(--primary); }
+.ext-link-btn.primary {
+  background: var(--law-bg); color: var(--law-fg); border-color: rgba(88, 166, 255, 0.4);
+}
+.ext-link-btn.primary:hover { background: var(--primary); color: var(--primary-fg); }
+.viewer-loc-note {
+  font-size: 12px; color: var(--muted); margin-bottom: 10px;
+  padding: 4px 8px; border-left: 2px solid var(--border);
 }
 .viewer-text { white-space: pre-wrap; font-size: 13px; line-height: 1.7; }
 .viewer-title { margin: 0 0 8px 0; font-size: 14.5px; line-height: 1.45; }

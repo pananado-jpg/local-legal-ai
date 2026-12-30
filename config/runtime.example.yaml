@@ -1,0 +1,33 @@
+# クイックスタート・CI・架空サンプルDB用設定（完全オフラインで即動作確認可能）
+env: "example"
+
+llm:
+  provider: "openai"
+  model: "openai/mistral-local"
+  api_base: "http://127.0.0.1:8000/v1"
+  api_key: "local-unused"
+  temperature: 0.1
+  max_tokens: 4096
+  allow_external_llm: false
+
+paths:
+  hanrei_db: "./sample_data/hanrei.sqlite"
+  fsa_pc_db: "./sample_data/fsa_pc.sqlite"
+  law_master_json: "./sample_data/laws_sample.json"
+  synonyms_yaml: "./examples/synonyms.yaml"
+  egov_cache_db: "./sample_data/egov_cache.sqlite"
+  session_db: "./sample_data/adk_sessions.sqlite"
+  audit_db: "./sample_data/audit_logs.sqlite"
+  skills_dir: "./skills"
+
+egov:
+  base_url: "https://laws.e-gov.go.jp/api/2"
+  cache_ttl_days: 7
+  timeout_sec: 15.0
+  allow_network: false
+
+guards:
+  max_tool_response_chars: 6000
+  max_triage_items: 8
+  max_verify_iterations: 2
+  blocked_private_terms: ["サンプル秘密顧客株式会社", "極秘案件コードX"]

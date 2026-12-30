@@ -1,0 +1,82 @@
+"""2-layer Skill loader (core + domain MD/YAML) -> ADK InstructionProvider."""
+
+from __future__ import annotations
+
+import pathlib
+from typing import Callable
+
+import yaml
+from google.adk.agents.readonly_context import ReadonlyContext
+
+
+def _split_frontmatter(text: str) -> tuple[dict, str]:
+    if text.startswith("---\n"):
+        parts = text.split("---\n", 2)
+        if len(parts) == 3:
+            meta = yaml.safe_load(parts[1]) or {}
+            return meta, parts[2].strip()
+    return {}, text.strip()
+
+
+class SkillLoader:
+    def __init__(self, skills_dir: pathlib.Path) -> None:
+        self.skills_dir = skills_dir
+        self._cache: dict[str, tuple[dict, str]] = {}
+
+    def load(self, skill_id: str) -> tuple[dict, str]:
+        if skill_id in self._cache:
+            return self._cache[skill_id]
+        path = self.skills_dir / f"{skill_id}.md"
+        if not path.exists():
+            return {}, ""
+        parsed = _split_frontmatter(path.read_text(encoding="utf-8"))
+        self._cache[skill_id] = parsed
+        return parsed
+
+    def compose(
+        self,
+        base_skill_id: str | None = None,
+        domain_skill_id: str | None = None,
+        role_appendix: str = "",
+        gate_errors: list[str] | None = None,
+    ) -> str:
+        sections: list[str] = []
+        _, common_body = self.load("core/00_common_guardrails")
+        if common_body:
+            sections.append(common_body)
+        if base_skill_id:
+            _, base_body = self.load(base_skill_id)
+            if base_body:
+                sections.append(base_body)
+        if domain_skill_id:
+            _, dom_body = self.load(domain_skill_id)
+            if dom_body:
+                sections.append(dom_body)
+        if role_appendix.strip():
+            sections.append(role_appendix.strip())
+        if gate_errors:
+            err_lines = "\n".join(f"- {e}" for e in gate_errors)
+            sections.append(
+                "## 【重要：関所1からの差し戻し指摘（必ず修正すること）】\n"
+                "前回の出力に以下の機械検証エラーがありました。必ず正しいURIと原文どおりの抜粋に修正してください。\n"
+                + err_lines
+            )
+        return "\n\n---\n\n".join(sections)
+
+    def make_instruction_provider(
+        self,
+        base_skill_id: str | None = None,
+        role_appendix: str = "",
+        inject_gate_errors: bool = False,
+    ) -> Callable[[ReadonlyContext], str]:
+        def _provider(ctx: ReadonlyContext) -> str:
+            dom = ctx.state.get("active_domain_skill")
+            errs = ctx.state.get("gate:errors") if inject_gate_errors else None
+            return self.compose(
+                base_skill_id=base_skill_id,
+                domain_skill_id=dom,
+                role_appendix=role_appendix,
+                gate_errors=errs if isinstance(errs, list) and errs else None,
+            )
+
+        return _provider

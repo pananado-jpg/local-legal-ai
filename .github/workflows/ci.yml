@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+      - name: Install dependencies
+        run: uv sync --extra dev --python ${{ matrix.python-version }}
+      - name: Lint & format check (ruff)
+        run: |
+          uv run --python ${{ matrix.python-version }} ruff check src tests examples
+          uv run --python ${{ matrix.python-version }} ruff format --check src tests examples
+      - name: Build offline sample DBs & run pytest
+        run: |
+          uv run --python ${{ matrix.python-version }} python examples/build_sample_dbs.py
+          uv run --python ${{ matrix.python-version }} pytest -v -m "not live"

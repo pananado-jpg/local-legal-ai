@@ -1,0 +1,22 @@
+# Generated sample / runtime databases & caches
+sample_data/
+data/
+*.sqlite
+*.sqlite-*
+*.lance/
+*.pdf
+
+# Python / environment
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

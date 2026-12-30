@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from typing import Any, AsyncGenerator
 
 from google.adk.agents import BaseAgent, LlmAgent, LoopAgent, SequentialAgent
@@ -21,7 +22,148 @@ from legal_ai.harness.callbacks.guards import (
 from legal_ai.harness.model_factory import build_model
 from legal_ai.harness.skill_loader import SkillLoader
 from legal_ai.mcp_gateway.public_legal_service import PublicLegalService
-from legal_ai.schemas.research import CandidateHit, ResearchPacket, SearchPlan, SearchTraceItem, TriageList
+from legal_ai.schemas.research import CandidateHit, LawTarget, ResearchPacket, SearchPlan, SearchTraceItem, TriageList
+
+
+class AutoQueryPlannerAgent(BaseAgent):
+    """Step 1 (高速ローカル推論向け非AI版): 俗語展開・法令ID解決・領域Skill判定を0.01秒で決定論的に実行する。"""
+
+    _service: PublicLegalService = PrivateAttr()
+
+    def __init__(self, name: str, service: PublicLegalService) -> None:
+        super().__init__(name=name, description="シソーラス展開と法令ID解決を決定論的に行う非AIプランナー")
+        self._service = service
+
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        user_text = ""
+        if ctx.user_content and ctx.user_content.parts:
+            user_text = "".join(getattr(p, "text", "") or "" for p in ctx.user_content.parts).strip()
+
+        syn = self._service.synonyms.expand_text(user_text)
+        expanded_terms: list[str] = []
+        matched_slang: list[str] = []
+        for h in syn.get("hits") or []:
+            matched_slang.append(h["matched_in_query"])
+            if h.get("canonical"):
+                expanded_terms.append(h["canonical"])
+
+        # 法令名・条番号の自動抽出（ローカル法令名簿9,594本で解決）
+        law_targets: list[LawTarget] = []
+        seen_laws: set[tuple[str, str | None]] = set()
+        law_pat = re.compile(
+            r"([\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff]{2,20}?(?:法|府令|規則|令|憲法))(?:第?([0-9〇○一二三四五六七八九十百千]+(?:の[0-9〇○一二三四五六七八九十百千]+)*)条?(?:の([0-9〇○一二三四五六七八九十百千]+))?)?"
+        )
+        for m in law_pat.finditer(user_text):
+            r = self._service.egov.resolve(m.group(0))
+            if r.get("found"):
+                key = (r["law_id"], r.get("article"))
+                if key not in seen_laws:
+                    seen_laws.add(key)
+                    law_targets.append(
+                        LawTarget(
+                            law_name=r.get("title") or m.group(1),
+                            law_id=r["law_id"],
+                            articles=[r["article"]] if r.get("article") else [],
+                        )
+                    )
+
+        # 自然文から日本語実務キーワードを抽出（法令名や助詞ノイズを除去）
+        cleaned = law_pat.sub(" ", user_text)
+        cleaned = re.sub(
+            r"(について|に関する|に関して|の要点|を調べて|調べて|教えて|要約して|確認したい|どうなっている|関連条文|金融庁|パブコメ|判例|条文|と|や|の|を|に|は|が|で|から|まで|、|。|「|」|『|』|\s)+",
+            " ",
+            cleaned,
+        )
+        keywords = [t.strip() for t in cleaned.split() if len(t.strip()) >= 2]
+        for s in matched_slang:
+            if s not in keywords:
+                keywords.append(s)
+        keywords = list(dict.fromkeys(keywords))[:6]
+
+        # 領域Skill判定（金融規制 vs 民事判例）
+        is_civil = any(
+            k in user_text for k in ("民法", "損害賠償", "不法行為", "契約解除", "債務不履行", "判例")
+        ) and not any(
+            k in user_text
+            for k in ("金融庁", "パブコメ", "銀行法", "金商法", "監督指針", "保険業法", "資金決済法", "犯収法")
+        )
+        domain_skill = "domain/research/civil_precedent" if is_civil else "domain/research/fsa_regulation"
+
+        plan = SearchPlan(
+            query_summary=user_text[:200],
+            keywords=keywords,
+            expanded_terms=list(dict.fromkeys(expanded_terms))[:6],
+            semantic_query=user_text[:300],
+            law_targets=law_targets[:4],
+        )
+        summary = (
+            f"[Step 1 計画完了] キーワード={plan.keywords} / 展開語={plan.expanded_terms} / "
+            f"法令={[f'{lt.law_name}({lt.law_id})' for lt in plan.law_targets]}"
+        )
+        yield Event(
+            author=self.name,
+            content=types.Content(role="model", parts=[types.Part(text=summary)]),
+            actions=EventActions(
+                state_delta={
+                    "active_domain_skill": domain_skill,
+                    "plan:search_plan": plan.model_dump(),
+                    "gate:attempt": 0,
+                    "gate:errors": [],
+                    "gate:status": "pending",
+                }
+            ),
+        )
+
+
+class EvidenceHydratorAgent(BaseAgent):
+    """Step 3 (高速ローカル推論向け非AI版): 候補から権威・関連度上位を厳選し、一次資料原文を直接精読束へ格納する。"""
+
+    _service: PublicLegalService = PrivateAttr()
+    _max_items: int = PrivateAttr(default=6)
+
+    def __init__(self, name: str, service: PublicLegalService, max_items: int = 6) -> None:
+        super().__init__(
+            name=name, description="上位一次資料の原文をDB/e-Govから直接取得してLLM精読束を構築する非AIエージェント"
+        )
+        self._service = service
+        self._max_items = max_items
+
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        candidates = ctx.session.state.get("hits:candidates") or []
+        laws = [c for c in candidates if c.get("source_type") == "law"][:2]
+        fsas = [c for c in candidates if c.get("source_type") == "fsa_pc"][:4]
+        hanreis = [c for c in candidates if c.get("source_type") == "hanrei"][:2]
+        selected = (laws + fsas + hanreis)[: self._max_items]
+
+        blocks: list[str] = []
+        selected_uris: list[str] = []
+        for c in selected:
+            uri = c["uri"]
+            doc = await asyncio.to_thread(self._service.get_text, uri, 1)
+            if not doc.get("found"):
+                continue
+            selected_uris.append(uri)
+            text = (doc.get("full_text") or "")[:1800]
+            blocks.append(
+                f"### URI: {uri}\n"
+                f"- source_type: {doc.get('source_type')}\n"
+                f"- title: {doc.get('title')}\n"
+                f"- as_of: {doc.get('as_of') or ''}\n"
+                f"- 原文（抜粋は必ず以下の文字列から一字一句変えずコピーすること）:\n{text}"
+            )
+
+        bundle = "\n\n---\n\n".join(blocks) if blocks else "該当する一次資料が見つかりませんでした。"
+        summary = f"[Step 3 原文取得完了] 精読対象 {len(selected_uris)}件（法令={len(laws)} / パブコメ={len(fsas)} / 判例={len(hanreis)}）"
+        yield Event(
+            author=self.name,
+            content=types.Content(role="model", parts=[types.Part(text=summary)]),
+            actions=EventActions(
+                state_delta={
+                    "triage:list": {"selected_uris": selected_uris, "selection_reason": "権威・関連度上位の自動厳選"},
+                    "evidence:deep_notes": bundle,
+                }
+            ),
+        )
 
 
 class MultiSourceRetrieverAgent(BaseAgent):
@@ -468,4 +610,91 @@ def build_research_pipeline(
         name="ResearchPipeline",
         description="①汎用法務調査パイプライン（法令・金融庁パブコメ・判例を検索→精読→関所1検証＆原文自動添付）",
         sub_agents=[query_planner, plan_structurer, multi_retriever, triage_selector, verify_loop],
+    )
+
+
+def build_fast_research_workflow(
+    cfg: RuntimeConfig,
+    service: PublicLegalService,
+    skill_loader: SkillLoader,
+    override_model: Any = None,
+) -> SequentialAgent:
+    """ローカル推論モデル（nemochonk-nano 等）向けに最適化された2-LLMターンADKワークフロー。
+    Step 1(非AI計画) -> Step 2(非AI並列検索) -> Step 3(非AI原文取得) ->
+    Step 4(LoopAgent: PacketSynthesizer[LLM#1] + CitationGate1[非AI検証＆原文自動添付]) ->
+    Step 5(LegalAnswerSynthesizer[LLM#2]: 確定ResearchPacketに基づく法務回答生成)。
+    """
+    model = build_model(cfg, override_model=override_model)
+    before_model = make_before_model_guard(cfg)
+
+    auto_planner = AutoQueryPlannerAgent(name="AutoQueryPlanner", service=service)
+    multi_retriever = MultiSourceRetrieverAgent(name="MultiSourceRetriever", service=service, max_per_source=10)
+    hydrator = EvidenceHydratorAgent(name="EvidenceHydrator", service=service, max_items=6)
+
+    packet_synthesizer = LlmAgent(
+        name="PacketSynthesizer",
+        model=model,
+        instruction=skill_loader.make_instruction_provider(
+            base_skill_id="core/01_research_base",
+            role_appendix=(
+                "## あなたの担当：Step 4a PacketSynthesizer（検証用インデックス清書）\n"
+                "思考は極力簡潔にし、下の `evidence:deep_notes`（取得済み一次資料原文）と `hits:search_trace` のみを根拠に、"
+                "ResearchPacket JSON を出力せよ。\n"
+                "- 相談に関連する重要資料（最大5件）を `authorities` に入れること。\n"
+                "- `uri` と `source_type` は `evidence:deep_notes` に記載された値を一字一句そのままコピーせよ。\n"
+                "- `excerpt` は必ず原文中の連続した30〜120文字をそのままコピーせよ（要約・言い換え・記号改変は関所1で即NGとなる）。\n"
+                "- `full_text` は null のままでよい（直後の関所1がDBから原文全文を自動添付する）。"
+            ),
+            inject_gate_errors=True,
+            state_injections=[
+                ("取得済み一次資料原文", "evidence:deep_notes"),
+                ("検索証跡", "hits:search_trace"),
+            ],
+        ),
+        output_schema=ResearchPacket,
+        output_key="artifact:research_packet_raw",
+        before_model_callback=before_model,
+    )
+
+    citation_gate = CitationGateAgent(
+        name="CitationGate1",
+        service=service,
+        max_iterations=cfg.guards.max_verify_iterations,
+    )
+
+    verify_loop = LoopAgent(
+        name="DeepReadAndVerifyLoop",
+        sub_agents=[packet_synthesizer, citation_gate],
+        max_iterations=cfg.guards.max_verify_iterations,
+    )
+
+    answer_synthesizer = LlmAgent(
+        name="LegalAnswerSynthesizer",
+        model=model,
+        instruction=skill_loader.make_instruction_provider(
+            base_skill_id=None,
+            role_appendix=(
+                "## あなたの担当：Step 5 最終法務回答の統合（企業法務・金融インハウス向け）\n"
+                "思考は簡潔にし、下の関所1通過済み `artifact:research_packet`（原文全文ハイドレート済）のみを根拠として、"
+                "実務担当者向けの明快な日本語調査レポートを作成せよ。\n"
+                "【必須ルール】\n"
+                "1. 結論・法的要点・実務上の留意点を構造化して見やすくまとめること。\n"
+                "2. 根拠となる一次資料を引用するときは、必ず `[law:...]` `[fsa_pc:...]` `[hanrei:...]` 形式で統一URIを併記すること。\n"
+                "3. `artifact:research_packet` に含まれない法令・判例・パブコメを記憶から補完・捏造してはならない。\n"
+                "4. 末尾に「検索範囲（search_trace）」と「未収録・要確認事項（missing_or_uncertain）」を簡潔に明記すること。\n"
+                "5. もし `gate:status` が `escalated_to_human` の場合は、未検証エラー内容を正直に伝えて人の確認を求めること。"
+            ),
+            state_injections=[
+                ("関所1ステータス", "gate:status"),
+                ("確定 ResearchPacket（原文全文付）", "artifact:research_packet"),
+                ("未解決エラー（ある場合）", "gate:errors"),
+            ],
+        ),
+        before_model_callback=before_model,
+    )
+
+    return SequentialAgent(
+        name="FastLegalResearchWorkflow",
+        description="ローカル推論モデル最適化版 ADK法務調査ワークフロー（2-LLMターン＋非AI関所1検証）",
+        sub_agents=[auto_planner, multi_retriever, hydrator, verify_loop, answer_synthesizer],
     )

@@ -14,23 +14,44 @@ from google.genai import types
 
 from legal_ai.config import RuntimeConfig, load_config
 from legal_ai.harness.agents.orchestrator import build_orchestrator
+from legal_ai.harness.agents.research_pipeline import build_fast_research_workflow
+from legal_ai.harness.skill_loader import SkillLoader
+from legal_ai.mcp_gateway.public_legal_service import PublicLegalService
 
 AGENT_STEP_LABELS: dict[str, str] = {
     "LegalOrchestrator": "⑤ 司令塔 (意図分類・最終回答統合)",
+    "AutoQueryPlanner": "Step 1: 法務シソーラス展開・法令ID自動解決（非AI）",
     "QueryPlanner": "Step 1a: 法務翻訳・シソーラス展開・法令ID解決",
     "PlanStructurer": "Step 1b: SearchPlan 構造化",
     "MultiSourceRetriever": "Step 2: 公開DB・e-Gov 並列直接検索（非AI）",
+    "EvidenceHydrator": "Step 3: 上位一次資料の原文取得（非AI）",
     "TriageSelector": "Step 3: 候補トリアージ（精読対象厳選）",
     "DeepReader": "Step 4a: 一次資料の原文精読",
-    "PacketSynthesizer": "Step 4b: 検証用 ResearchPacket 清書",
-    "CitationGate1": "Step 4c: 関所1（非AI 実在検証＆原文自動添付）",
+    "PacketSynthesizer": "Step 4a: 一次資料精読 & ResearchPacket 清書 (ローカルLLM)",
+    "CitationGate1": "Step 4b: 関所1（非AI 実在検証＆原文自動添付）",
+    "LegalAnswerSynthesizer": "Step 5: 最終法務レポート生成 (ローカルLLM)",
 }
 
 
 class LegalAiApp:
-    def __init__(self, cfg: RuntimeConfig | None = None, override_model: Any = None) -> None:
+    def __init__(
+        self,
+        cfg: RuntimeConfig | None = None,
+        override_model: Any = None,
+        workflow_mode: str = "auto",
+    ) -> None:
         self.cfg = cfg or load_config()
-        self.root_agent, self.service = build_orchestrator(self.cfg, override_model=override_model)
+        use_fast = workflow_mode == "fast" or (workflow_mode == "auto" and self.cfg.llm.provider == "openai")
+        if use_fast:
+            self.service = PublicLegalService(self.cfg)
+            skill_loader = SkillLoader(self.cfg.resolve_path(self.cfg.paths.skills_dir))
+            self.root_agent = build_fast_research_workflow(
+                self.cfg, service=self.service, skill_loader=skill_loader, override_model=override_model
+            )
+            self._final_authors = {"LegalAnswerSynthesizer"}
+        else:
+            self.root_agent, self.service = build_orchestrator(self.cfg, override_model=override_model)
+            self._final_authors = {self.root_agent.name}
         self.session_service = InMemorySessionService()
         self.runner = Runner(
             agent=self.root_agent,
@@ -78,10 +99,12 @@ class LegalAiApp:
                 }
             elif joined:
                 events_trace.append({"author": author, "text": joined[:300]})
-                if author == self.root_agent.name:
+                if author in self._final_authors:
                     final_text = joined
                 short_note = (
-                    joined.splitlines()[0][:80] if author in ("MultiSourceRetriever", "CitationGate1") else "完了"
+                    joined.splitlines()[0][:90]
+                    if author in ("AutoQueryPlanner", "MultiSourceRetriever", "EvidenceHydrator", "CitationGate1")
+                    else "完了"
                 )
                 yield {
                     "type": "step",

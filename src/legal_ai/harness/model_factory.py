@@ -67,4 +67,6 @@ def build_model(cfg: RuntimeConfig, override_model: Any = None) -> Any:
         model=model_name,
         api_base=cfg.llm.api_base,
         api_key=cfg.llm.api_key or "local-unused",
+        temperature=cfg.llm.temperature,
+        max_tokens=cfg.llm.max_tokens,
     )

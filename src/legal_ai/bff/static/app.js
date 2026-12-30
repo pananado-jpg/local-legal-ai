@@ -383,21 +383,30 @@ function attachDirectSearchControls(card, msg) {
 
     toolbar.innerHTML = `
       <span>表示: <strong>${escapeHtml(countSummary || "0件")}</strong>（${escapeHtml(SORT_LABELS[ctrl.sort] || ctrl.sort)}）</span>
-      <div class="sort-pills">
-        ${["relevance", "newest", "oldest"]
-          .map(
-            (s) =>
-              `<button type="button" class="sort-pill ${ctrl.sort === s ? "active" : ""}" data-sort="${s}">${SORT_LABELS[s]}</button>`
-          )
-          .join("")}
+      <div class="toolbar-right">
+        <div class="sort-pills">
+          ${["relevance", "newest", "oldest"]
+            .map(
+              (s) =>
+                `<button type="button" class="sort-pill ${ctrl.sort === s ? "active" : ""}" data-sort="${s}">${SORT_LABELS[s]}</button>`
+            )
+            .join("")}
+        </div>
+        <button type="button" class="sort-pill btn-top-jump" title="この回答の先頭へ戻る">↑ 先頭</button>
       </div>
     `;
-    toolbar.querySelectorAll(".sort-pill").forEach((b) => {
+    toolbar.querySelectorAll(".sort-pill[data-sort]").forEach((b) => {
       b.addEventListener("click", () => {
         if (ctrl.loading || b.dataset.sort === ctrl.sort) return;
         reloadSorted(b.dataset.sort);
       });
     });
+    const topBtn = toolbar.querySelector(".btn-top-jump");
+    if (topBtn) {
+      topBtn.addEventListener("click", () => {
+        card.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    }
 
     if (fsaRem === 0 && hanRem === 0) {
       if (ctrl.fsaTotal > 0 || ctrl.hanreiTotal > 0) {
@@ -520,6 +529,7 @@ function attachDirectSearchControls(card, msg) {
       ctrl.hanreiShown = hanItems.length;
       extraWrap.innerHTML = "";
       renderInitialDirectBody(lawItems, fsaItems, hanItems, data.synonyms_expanded || []);
+      card.scrollIntoView({ behavior: "smooth", block: "start" });
     } finally {
       ctrl.loading = false;
       renderControls();
@@ -569,7 +579,13 @@ function appendMessageElement(msg) {
   });
 
   feed.appendChild(card);
-  feed.scrollTop = feed.scrollHeight;
+  if (msg.role === "assistant") {
+    requestAnimationFrame(() => {
+      card.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  } else {
+    feed.scrollTop = feed.scrollHeight;
+  }
 }
 
 function renderMessages(messages) {

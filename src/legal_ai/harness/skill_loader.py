@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
 from typing import Callable
 
@@ -68,14 +69,26 @@ class SkillLoader:
         base_skill_id: str | None = None,
         role_appendix: str = "",
         inject_gate_errors: bool = False,
+        state_injections: list[tuple[str, str]] | None = None,
     ) -> Callable[[ReadonlyContext], str]:
         def _provider(ctx: ReadonlyContext) -> str:
             dom = ctx.state.get("active_domain_skill")
             errs = ctx.state.get("gate:errors") if inject_gate_errors else None
+            extra_blocks: list[str] = []
+            for label, key in state_injections or []:
+                val = ctx.state.get(key)
+                if val is not None and val != "" and val != []:
+                    rendered = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False, indent=2)
+                    if len(rendered) > 14000:
+                        rendered = rendered[:14000] + "\n... (truncated)"
+                    extra_blocks.append(f"## {label} (`state['{key}']`)\n```json\n{rendered}\n```")
+            appendix = role_appendix
+            if extra_blocks:
+                appendix = (appendix + "\n\n" + "\n\n".join(extra_blocks)).strip()
             return self.compose(
                 base_skill_id=base_skill_id,
                 domain_skill_id=dom,
-                role_appendix=role_appendix,
+                role_appendix=appendix,
                 gate_errors=errs if isinstance(errs, list) and errs else None,
             )
 

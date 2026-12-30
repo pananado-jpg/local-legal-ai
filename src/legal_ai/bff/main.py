@@ -334,15 +334,28 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         adk_app_holder["instance"] = LegalAiApp(runtime_cfg)
                         adk_app_holder["model_key"] = active_key
                     adk_app = adk_app_holder["instance"]
-                    result = await adk_app.ask(req.message, session_id=session_id)
+                    result: dict[str, Any] = {}
+                    async for ev in adk_app.ask_stream(req.message, session_id=session_id):
+                        if ev["type"] == "step":
+                            yield _pack(
+                                "step_update",
+                                {"step": ev["step"], "status": ev["status"], "label": ev["label"]},
+                            )
+                        elif ev["type"] == "result":
+                            result = ev["data"]
                     pkt = result.get("research_packet") or {}
                     citations = [
                         {"uri": a["uri"], "title": a.get("title", a["uri"]), "source_type": a.get("source_type", "law")}
                         for a in (pkt.get("authorities") or [])
                     ]
+                    gate_st = result.get("gate_status") or "unknown"
                     yield _pack(
                         "step_update",
-                        {"step": "gate1", "status": "done", "label": f"関所1: {result.get('gate_status')}"},
+                        {
+                            "step": "gate1",
+                            "status": "done",
+                            "label": f"関所1: {gate_st}（検証済み引用 {len(citations)}件）",
+                        },
                     )
                     assistant_msg = {
                         "role": "assistant",
@@ -350,7 +363,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         "at": _now_iso(),
                         "mode": "adk",
                         "citations": citations,
-                        "gate_status": result.get("gate_status"),
+                        "gate_status": gate_st,
                         "research_packet": pkt,
                     }
                     rec.messages.append(assistant_msg)

@@ -101,8 +101,27 @@ class MultiSourceRetrieverAgent(BaseAgent):
                 date_from=plan.date_from,
                 limit=self._max_per_source,
             )
-            # キーワードで0件だった場合は law_id のみでフォールバック検索
-            if res.get("available") and res.get("total", 0) == 0 and primary_law_id:
+            # 複数論点AND検索で0件だった場合は、各キーワード個別検索の結果をマージして網羅確保
+            merged_items = list(res.get("items", []))
+            total_hits = int(res.get("total", 0))
+            if res.get("available") and total_hits == 0 and len(all_keywords) >= 2:
+                seen_uris: set[str] = set()
+                per_kw = max(4, self._max_per_source // min(len(all_keywords), 3))
+                for kw in all_keywords[:4]:
+                    sub = await asyncio.to_thread(
+                        self._service.fsa_pc.search,
+                        keywords=[kw],
+                        category=plan.fsa_category,
+                        date_from=plan.date_from,
+                        limit=per_kw,
+                    )
+                    total_hits += int(sub.get("total", 0))
+                    for it in sub.get("items", []):
+                        if it["uri"] not in seen_uris:
+                            seen_uris.add(it["uri"])
+                            merged_items.append(it)
+            # それでも0件なら law_id のみでフォールバック検索
+            if res.get("available") and not merged_items and primary_law_id:
                 res = await asyncio.to_thread(
                     self._service.fsa_pc.search,
                     law_id=primary_law_id,
@@ -110,6 +129,8 @@ class MultiSourceRetrieverAgent(BaseAgent):
                     date_from=plan.date_from,
                     limit=self._max_per_source,
                 )
+                merged_items = list(res.get("items", []))
+                total_hits = int(res.get("total", 0))
             hits = [
                 CandidateHit(
                     uri=it["uri"],
@@ -120,12 +141,12 @@ class MultiSourceRetrieverAgent(BaseAgent):
                     snippet=it.get("snippet", "")[:200],
                     score=1.0,
                 )
-                for it in res.get("items", [])
+                for it in merged_items[: self._max_per_source]
             ]
             trace = SearchTraceItem(
                 source="pub:fsa_pc",
-                queries=all_keywords[:3] or ([f"law:{primary_law_id}"] if primary_law_id else []),
-                hits_total=int(res.get("total", 0)),
+                queries=all_keywords[:4] or ([f"law:{primary_law_id}"] if primary_law_id else []),
+                hits_total=total_hits,
                 coverage_note=res.get("coverage_note", ""),
             )
             return hits, trace
@@ -343,9 +364,13 @@ def build_research_pipeline(
     plan_structurer = LlmAgent(
         name="PlanStructurer",
         model=model,
-        instruction=(
-            "Step 1a の調査メモ（state['plan:raw_notes']）のみを入力とし、"
-            "厳密に SearchPlan JSON スキーマへ整形して出力せよ。ツールは使わず、推測で存在しない law_id を作らないこと。"
+        instruction=skill_loader.make_instruction_provider(
+            base_skill_id=None,
+            role_appendix=(
+                "Step 1a の調査メモ（下の `plan:raw_notes`）のみを入力とし、"
+                "厳密に SearchPlan JSON スキーマへ整形して出力せよ。ツールは使わず、推測で存在しない law_id を作らないこと。"
+            ),
+            state_injections=[("Step 1a 調査メモ", "plan:raw_notes")],
         ),
         output_schema=SearchPlan,
         output_key="plan:search_plan",
@@ -367,11 +392,12 @@ def build_research_pipeline(
             base_skill_id="core/01_research_base",
             role_appendix=(
                 f"## あなたの担当：Step 3 TriageSelector（2段階トリアージ）\n"
-                f"state['hits:candidates'] に並んだ見出し・要旨一覧を俯瞰し、"
+                f"下の `hits:candidates` に並んだ見出し・要旨一覧を俯瞰し、"
                 f"本当に原文を精読すべき **上位最大 {cfg.guards.max_triage_items} 件の統一URI** を厳選せよ。\n"
                 "選定基準：①権威・新しさ（最高裁・最新改正パブコメ・現行条文優先）、②論点網羅バランス、③重複除去。\n"
-                "必ず hits:candidates に実在する uri のみを選ぶこと。"
+                "必ず `hits:candidates` に実在する uri のみをそのまま一字一句違わず選ぶこと。"
             ),
+            state_injections=[("Step 2 並列検索候補一覧", "hits:candidates")],
         ),
         output_schema=TriageList,
         output_key="triage:list",
@@ -386,12 +412,13 @@ def build_research_pipeline(
             base_skill_id="core/01_research_base",
             role_appendix=(
                 "## あなたの担当：Step 4a DeepReader（原文精読係）\n"
-                "1. state['triage:list'] で選ばれた URI のみ `pub_get_text` で原文を取得して精読する。\n"
+                "1. 下の `triage:list` で選ばれた URI のみ `pub_get_text` で原文を取得して精読する。\n"
                 "2. 重要な判例があれば `pub_hanrei_citations` を1ホップ辿り、後続の最高裁判例による変更・限定がないか確認する。\n"
-                "3. もし state['gate:errors'] に差し戻しエラーがあれば、そのURI・抜粋を `pub_get_text` で再取得して正確に確認する。\n"
-                "4. 各URIについて「正確な原文からの連続抜粋（コピペ）」と「本件への関連性」を簡潔にメモして出力せよ。"
+                "3. もし関所1からの差し戻し指摘があれば、そのURI・抜粋を `pub_get_text` で再取得して正確に確認する。\n"
+                "4. 各URIについて「正確な原文からの連続抜粋（コピペ、改変禁止）」と「本件への関連性」を簡潔にメモして出力せよ。"
             ),
             inject_gate_errors=True,
+            state_injections=[("Step 3 厳選URIリスト", "triage:list")],
         ),
         tools=[pub_get_text, pub_hanrei_citations, pub_law_get_article, pub_coverage_status],
         output_key="evidence:deep_notes",
@@ -408,12 +435,16 @@ def build_research_pipeline(
             base_skill_id="core/01_research_base",
             role_appendix=(
                 "## あなたの担当：Step 4b PacketSynthesizer（検証用インデックス清書係）\n"
-                "ツールは使わない。state['evidence:deep_notes'] と state['hits:search_trace'] のみを根拠に、"
+                "ツールは使わない。下の `evidence:deep_notes` と `hits:search_trace` のみを根拠に、"
                 "ResearchPacket JSON を出力せよ。\n"
                 "- `full_text` は null のままでよい（直後の関所1がDBから原文全文を自動添付する）。\n"
-                "- `excerpt` は必ず原文の正確な連続部分文字列をそのまま抜き出すこと（要約・言い換え厳禁）。"
+                "- `excerpt` は必ず原文の正確な連続部分文字列をそのまま抜き出すこと（要約・言い換え・記号改変厳禁）。"
             ),
             inject_gate_errors=True,
+            state_injections=[
+                ("Step 4a 精読メモ", "evidence:deep_notes"),
+                ("Step 2 検索証跡", "hits:search_trace"),
+            ],
         ),
         output_schema=ResearchPacket,
         output_key="artifact:research_packet_raw",

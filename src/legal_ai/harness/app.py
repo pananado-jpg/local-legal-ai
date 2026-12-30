@@ -6,7 +6,7 @@ import argparse
 import asyncio
 import json
 import sys
-from typing import Any
+from typing import Any, AsyncGenerator
 
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
@@ -14,6 +14,17 @@ from google.genai import types
 
 from legal_ai.config import RuntimeConfig, load_config
 from legal_ai.harness.agents.orchestrator import build_orchestrator
+
+AGENT_STEP_LABELS: dict[str, str] = {
+    "LegalOrchestrator": "⑤ 司令塔 (意図分類・最終回答統合)",
+    "QueryPlanner": "Step 1a: 法務翻訳・シソーラス展開・法令ID解決",
+    "PlanStructurer": "Step 1b: SearchPlan 構造化",
+    "MultiSourceRetriever": "Step 2: 公開DB・e-Gov 並列直接検索（非AI）",
+    "TriageSelector": "Step 3: 候補トリアージ（精読対象厳選）",
+    "DeepReader": "Step 4a: 一次資料の原文精読",
+    "PacketSynthesizer": "Step 4b: 検証用 ResearchPacket 清書",
+    "CitationGate1": "Step 4c: 関所1（非AI 実在検証＆原文自動添付）",
+}
 
 
 class LegalAiApp:
@@ -27,12 +38,12 @@ class LegalAiApp:
             session_service=self.session_service,
         )
 
-    async def ask(
+    async def ask_stream(
         self,
         user_text: str,
         user_id: str = "inhouse-user",
         session_id: str = "default-session",
-    ) -> dict[str, Any]:
+    ) -> AsyncGenerator[dict[str, Any], None]:
         session = await self.session_service.get_session(
             app_name="legal-ai-runtime", user_id=user_id, session_id=session_id
         )
@@ -46,27 +57,64 @@ class LegalAiApp:
         final_text = ""
 
         async for event in self.runner.run_async(user_id=user_id, session_id=session_id, new_message=content):
+            author = event.author or "agent"
             text_parts = []
+            fn_calls = []
             if event.content and event.content.parts:
                 for p in event.content.parts:
                     if getattr(p, "text", None):
                         text_parts.append(p.text)
+                    fc = getattr(p, "function_call", None)
+                    if fc and getattr(fc, "name", None):
+                        fn_calls.append(fc.name)
             joined = "\n".join(text_parts).strip()
-            if joined:
-                events_trace.append({"author": event.author, "text": joined[:300]})
-                if event.author == self.root_agent.name:
+            base_label = AGENT_STEP_LABELS.get(author, author)
+            if fn_calls:
+                yield {
+                    "type": "step",
+                    "step": author,
+                    "status": "running",
+                    "label": f"{base_label} → ツール実行: {', '.join(fn_calls[:3])}",
+                }
+            elif joined:
+                events_trace.append({"author": author, "text": joined[:300]})
+                if author == self.root_agent.name:
                     final_text = joined
+                short_note = (
+                    joined.splitlines()[0][:80] if author in ("MultiSourceRetriever", "CitationGate1") else "完了"
+                )
+                yield {
+                    "type": "step",
+                    "step": author,
+                    "status": "done",
+                    "label": f"{base_label}：{short_note}",
+                }
 
         updated = await self.session_service.get_session(
             app_name="legal-ai-runtime", user_id=user_id, session_id=session_id
         )
         state = dict(updated.state) if updated else {}
-        return {
-            "final_text": final_text,
-            "gate_status": state.get("gate:status"),
-            "research_packet": state.get("artifact:research_packet"),
-            "events": events_trace,
+        yield {
+            "type": "result",
+            "data": {
+                "final_text": final_text,
+                "gate_status": state.get("gate:status"),
+                "research_packet": state.get("artifact:research_packet"),
+                "events": events_trace,
+            },
         }
+
+    async def ask(
+        self,
+        user_text: str,
+        user_id: str = "inhouse-user",
+        session_id: str = "default-session",
+    ) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        async for ev in self.ask_stream(user_text, user_id=user_id, session_id=session_id):
+            if ev["type"] == "result":
+                result = ev["data"]
+        return result
 
 
 def main() -> None:

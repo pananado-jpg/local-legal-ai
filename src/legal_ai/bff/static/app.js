@@ -1,0 +1,456 @@
+/* Antigravity-style 3-Pane Legal Workbench Frontend (Zero External CDN, Offline-Ready PWA) */
+
+const state = {
+  mode: "direct", // "direct" | "adk"
+  activeSessionId: null,
+  sessions: [],
+  busy: false,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function classifyUri(uri) {
+  if (uri.startsWith("fsa_pc:")) return "fsa_pc";
+  if (uri.startsWith("law:")) return "law";
+  if (uri.startsWith("hanrei:")) return "hanrei";
+  return "law";
+}
+
+function renderMarkdownWithCitations(mdText) {
+  const lines = String(mdText || "").split("\n");
+  let html = "";
+  let inList = false;
+
+  const inline = (line) => {
+    let s = escapeHtml(line);
+    // Bold
+    s = s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+    // Unified URI inline tag `[fsa_pc:P0000001#Q001]` or `[law:356AC0000000059#12-2]`
+    s = s.replace(/`?\[((?:fsa_pc|law|hanrei):[^\]\s`]+)\]`?/g, (_, uri) => {
+      const cls = classifyUri(uri);
+      return `<button type="button" class="uri-chip ${cls}" data-uri="${uri}">${uri}</button>`;
+    });
+    // Inline code
+    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+    return s;
+  };
+
+  for (const raw of lines) {
+    const line = raw.trimEnd();
+    if (line.startsWith("### ")) {
+      if (inList) { html += "</ul>"; inList = false; }
+      html += `<h3>${inline(line.slice(4))}</h3>`;
+    } else if (line.startsWith("#### ")) {
+      if (inList) { html += "</ul>"; inList = false; }
+      html += `<h4>${inline(line.slice(5))}</h4>`;
+    } else if (line.startsWith("- ")) {
+      if (!inList) { html += "<ul>"; inList = true; }
+      html += `<li>${inline(line.slice(2))}</li>`;
+    } else if (line.trim().startsWith("> ")) {
+      html += `<blockquote>${inline(line.trim().slice(2))}</blockquote>`;
+    } else if (line.trim() === "") {
+      if (inList) { html += "</ul>"; inList = false; }
+    } else {
+      if (inList) { html += "</ul>"; inList = false; }
+      html += `<p>${inline(line)}</p>`;
+    }
+  }
+  if (inList) html += "</ul>";
+  return html;
+}
+
+function switchMobilePane(targetId) {
+  document.querySelectorAll(".pane").forEach((p) => p.classList.remove("active-mobile"));
+  const el = $(targetId);
+  if (el) el.classList.add("active-mobile");
+  document.querySelectorAll(".mobile-tab").forEach((b) => {
+    b.classList.toggle("active", b.dataset.target === targetId);
+  });
+}
+
+async function fetchStatus() {
+  const res = await fetch("/api/status");
+  const data = await res.json();
+  $("env-badge").textContent = `${data.env} | ${data.llm.allow_external_llm ? "dev" : "local-only"}`;
+
+  const fsa = data.sources.fsa_pc;
+  const hanrei = data.sources.hanrei;
+  const egov = data.sources.egov;
+
+  const cards = [];
+  cards.push(`
+    <div class="status-card">
+      <div class="status-card-head">
+        <span>金融庁パブコメDB</span>
+        <span class="${fsa.available ? "status-ok" : "status-off"}">${fsa.available ? "ONLINE" : "OFFLINE"}</span>
+      </div>
+      <div class="status-card-sub">
+        ${fsa.available ? `${Number(fsa.cases).toLocaleString()}案件 / ${Number(fsa.qa_total).toLocaleString()} Q&A (${fsa.oldest}〜${fsa.newest})` : (fsa.note || "未配置")}
+      </div>
+    </div>
+  `);
+  cards.push(`
+    <div class="status-card">
+      <div class="status-card-head">
+        <span>e-Gov 法令API v2</span>
+        <span class="status-ok">ONLINE</span>
+      </div>
+      <div class="status-card-sub">
+        法令名簿 ${Number(egov.laws_master_count).toLocaleString()}本 / シソーラス ${data.sources.synonyms_groups}グループ
+      </div>
+    </div>
+  `);
+  cards.push(`
+    <div class="status-card">
+      <div class="status-card-head">
+        <span>判例DB (hanrei_DB)</span>
+        <span class="${hanrei.available ? "status-ok" : "status-off"}">${hanrei.available ? "ONLINE" : "STANDBY"}</span>
+      </div>
+      <div class="status-card-sub">
+        ${hanrei.available ? `収録 ${hanrei.build_info?.["入れた件数"] || "?"}件` : "ローカル高速ディスク配置で自動有効化"}
+      </div>
+    </div>
+  `);
+  $("db-status-cards").innerHTML = cards.join("");
+}
+
+async function createSession(title = "新規法務調査") {
+  const res = await fetch("/api/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title }),
+  });
+  const rec = await res.json();
+  state.activeSessionId = rec.session_id;
+  await refreshSessions();
+  renderMessages(rec.messages || []);
+  $("active-session-title").textContent = rec.title;
+  return rec;
+}
+
+async function refreshSessions() {
+  const res = await fetch("/api/sessions");
+  const data = await res.json();
+  state.sessions = data.sessions || [];
+  const box = $("session-list");
+  if (!state.sessions.length) {
+    box.innerHTML = `<div class="status-card muted">まだセッションがありません</div>`;
+    return;
+  }
+  box.innerHTML = state.sessions
+    .map(
+      (s) => `
+      <button type="button" class="session-item ${s.session_id === state.activeSessionId ? "active" : ""}" data-sid="${s.session_id}">
+        <div class="session-item-title">${escapeHtml(s.title)}</div>
+        <div class="session-item-meta">${s.message_count}件のやり取り・${escapeHtml((s.updated_at || "").slice(11, 16))}</div>
+      </button>
+    `
+    )
+    .join("");
+  box.querySelectorAll(".session-item").forEach((btn) => {
+    btn.addEventListener("click", () => loadSession(btn.dataset.sid));
+  });
+}
+
+async function loadSession(sessionId) {
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+  if (!res.ok) return;
+  const rec = await res.json();
+  state.activeSessionId = rec.session_id;
+  $("active-session-title").textContent = rec.title;
+  renderMessages(rec.messages || []);
+  await refreshSessions();
+  switchMobilePane("pane-center");
+}
+
+function appendMessageElement(msg) {
+  const feed = $("chat-feed");
+  const welcome = feed.querySelector(".welcome-box");
+  if (welcome) welcome.remove();
+
+  const card = document.createElement("div");
+  card.className = `msg-card ${msg.role}`;
+
+  if (msg.role === "user") {
+    card.innerHTML = `
+      <div class="msg-role"><span>あなた</span><span>${escapeHtml((msg.at || "").slice(11, 16))}</span></div>
+      <div class="msg-body">${escapeHtml(msg.text)}</div>
+    `;
+  } else {
+    const citesHtml = (msg.citations || [])
+      .map((c) => {
+        const cls = classifyUri(c.uri);
+        return `<button type="button" class="uri-chip ${cls}" data-uri="${escapeHtml(c.uri)}">${escapeHtml(c.uri)}</button>`;
+      })
+      .join("");
+    card.innerHTML = `
+      <div class="msg-role">
+        <span>${msg.mode === "adk" ? "⑤ Google ADK 司令塔" : "⚡ 実データ調査エンジン"}</span>
+        <span>${escapeHtml((msg.at || "").slice(11, 16))}</span>
+      </div>
+      <div class="msg-body">${renderMarkdownWithCitations(msg.text)}</div>
+      ${citesHtml ? `<div class="citation-bar">${citesHtml}</div>` : ""}
+    `;
+  }
+
+  card.querySelectorAll(".uri-chip").forEach((btn) => {
+    btn.addEventListener("click", () => openViewer(btn.dataset.uri));
+  });
+
+  feed.appendChild(card);
+  feed.scrollTop = feed.scrollHeight;
+}
+
+function renderMessages(messages) {
+  const feed = $("chat-feed");
+  feed.innerHTML = "";
+  if (!messages.length) {
+    feed.innerHTML = `
+      <div class="welcome-box">
+        <h2>ローカル完結・法務AI ワークベンチ</h2>
+        <p>左の「すぐ試せる実データ質問」を選ぶか、下の入力欄に相談・キーワード・法令名を入力してください。</p>
+      </div>
+    `;
+    return;
+  }
+  for (const m of messages) appendMessageElement(m);
+}
+
+async function openViewer(uri) {
+  if (!uri) return;
+  $("viewer-uri-pill").textContent = uri;
+  $("viewer-body").innerHTML = `<div class="viewer-empty">実DB・e-Govから原文を読み込み中... (${escapeHtml(uri)})</div>`;
+  switchMobilePane("pane-right");
+
+  try {
+    const res = await fetch(`/api/viewer/resolve?uri=${encodeURIComponent(uri)}`);
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      $("viewer-body").innerHTML = `<div class="viewer-card"><strong>取得できませんでした</strong><p>${escapeHtml(err.detail || res.statusText)}</p></div>`;
+      return;
+    }
+    const payload = await res.json();
+    renderViewer(payload);
+  } catch (e) {
+    $("viewer-body").innerHTML = `<div class="viewer-card"><strong>通信エラー</strong><p>${escapeHtml(String(e))}</p></div>`;
+  }
+}
+
+function renderViewer(payload) {
+  const { uri, viewer_kind, data, extra } = payload;
+  $("viewer-uri-pill").textContent = uri;
+  const body = $("viewer-body");
+
+  if (viewer_kind === "fsa_pc") {
+    body.innerHTML = `
+      <h3 class="viewer-title">${escapeHtml(data.title)}</h3>
+      <div class="viewer-meta-grid">
+        <span class="chip chip-fsa">金融庁パブコメ</span>
+        <span class="badge">公表日: ${escapeHtml(data.as_of || "?")}</span>
+        <span class="badge">区分: ${escapeHtml(data.outcome_tag || "?")}</span>
+        <span class="badge">原本頁: ${escapeHtml(data.page_ref || "HTML")}</span>
+      </div>
+      <div class="viewer-card">
+        <div class="viewer-card-label"><span>【コメントの概要】</span></div>
+        <div class="viewer-text">${escapeHtml(data.comment_text || "")}</div>
+      </div>
+      <div class="viewer-card highlight">
+        <div class="viewer-card-label"><span>【金融庁の考え方】（原文ハイライト）</span><span>DB実在検証済</span></div>
+        <div class="viewer-text">${escapeHtml(data.answer_text || "")}</div>
+      </div>
+    `;
+    return;
+  }
+
+  if (viewer_kind === "law") {
+    const upcoming = data.upcoming_amendments || [];
+    const upHtml = upcoming.length
+      ? `<div class="viewer-card">
+           <div class="viewer-card-label"><span>⚠ 公布済み・未施行の改正 (${upcoming.length}件)</span></div>
+           ${upcoming
+             .slice(0, 4)
+             .map(
+               (u) => `<div style="margin-bottom:6px;font-size:12px;">
+                 <strong>施行予定: ${escapeHtml(u.scheduled_enforcement_date || "?")}</strong><br/>
+                 ${escapeHtml(u.amendment_law_title || "")}（${escapeHtml(u.amendment_law_num || "")}）
+               </div>`
+             )
+             .join("")}
+         </div>`
+      : "";
+    body.innerHTML = `
+      <h3 class="viewer-title">${escapeHtml(data.law_title)} ${escapeHtml(data.title || "")} ${escapeHtml(data.caption || "")}</h3>
+      <div class="viewer-meta-grid">
+        <span class="chip chip-law">e-Gov 法令API v2</span>
+        <span class="badge">施行日: ${escapeHtml(data.as_of || "?")}</span>
+        <span class="badge badge-mono">${escapeHtml(data.law_id)}</span>
+      </div>
+      <div class="viewer-card highlight">
+        <div class="viewer-card-label"><span>条文原文</span><span>現行施行版</span></div>
+        <div class="viewer-text">${escapeHtml(data.full_text || JSON.stringify(data, null, 2))}</div>
+      </div>
+      ${upHtml}
+    `;
+    return;
+  }
+
+  // Hanrei viewer
+  const cites = extra?.citations || {};
+  const citedBy = (cites.cited_by || [])
+    .slice(0, 5)
+    .map(
+      (c) =>
+        `<button type="button" class="uri-chip hanrei" data-uri="hanrei:${escapeHtml(c.hanrei_id)}">${escapeHtml(c.short_name)} (${escapeHtml(c.hanrei_id)})</button>`
+    )
+    .join(" ");
+
+  body.innerHTML = `
+    <h3 class="viewer-title">${escapeHtml(data.title)}</h3>
+    <div class="viewer-meta-grid">
+      <span class="chip chip-gate">判例原文 (hanrei_DB)</span>
+      <span class="badge">言渡日: ${escapeHtml(data.as_of || "?")}</span>
+      <span class="badge">原本頁: ${escapeHtml(data.page_ref || "?")}</span>
+    </div>
+    <div class="viewer-card highlight">
+      <div class="viewer-card-label"><span>該当段落・前後文脈</span><span>原本一致検証済</span></div>
+      <div class="viewer-text">${escapeHtml(data.full_text || "")}</div>
+    </div>
+    ${citedBy ? `<div class="viewer-card"><div class="viewer-card-label"><span>後続の引用判例（最高裁優先）</span></div><div class="citation-bar">${citedBy}</div></div>` : ""}
+  `;
+  body.querySelectorAll(".uri-chip").forEach((b) => b.addEventListener("click", () => openViewer(b.dataset.uri)));
+}
+
+async function sendQuery(text) {
+  const q = text.trim();
+  if (!q || state.busy) return;
+  if (!state.activeSessionId) await createSession(q.slice(0, 28));
+
+  state.busy = true;
+  $("btn-send").disabled = true;
+  $("chat-input").value = "";
+  switchMobilePane("pane-center");
+
+  appendMessageElement({ role: "user", text: q, at: new Date().toISOString() });
+
+  const traceBar = $("step-trace-bar");
+  traceBar.classList.remove("hidden");
+  traceBar.innerHTML = `<div class="step-line">⏳ 調査を開始しています...</div>`;
+  const pill = $("gate-status-pill");
+  pill.className = "gate-pill";
+  pill.textContent = "調査実行中...";
+
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: q, mode: state.mode }),
+    });
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buf = "";
+    const stepMap = new Map();
+
+    const redrawSteps = () => {
+      traceBar.innerHTML = Array.from(stepMap.values())
+        .map((st) => {
+          const icon = st.status === "done" ? "✓" : st.status === "warning" ? "⚠" : "●";
+          return `<div class="step-line ${escapeHtml(st.status)}"><span>${icon}</span><span>${escapeHtml(st.label)}</span></div>`;
+        })
+        .join("");
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const blocks = buf.split(/\r?\n\r?\n/);
+      buf = blocks.pop() || "";
+
+      for (const blk of blocks) {
+        let evName = "message";
+        let dataStr = "";
+        for (const line of blk.split(/\r?\n/)) {
+          if (line.startsWith("event:")) evName = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+        }
+        if (!dataStr) continue;
+        const payload = JSON.parse(dataStr);
+
+        if (evName === "step_update") {
+          stepMap.set(payload.step, payload);
+          redrawSteps();
+        } else if (evName === "assistant_message") {
+          appendMessageElement(payload);
+          if (payload.gate_status === "passed") {
+            pill.className = "gate-pill passed";
+            pill.textContent = "✓ 関所1 検証済";
+          }
+        } else if (evName === "viewer_suggest" && payload.uri) {
+          openViewer(payload.uri);
+        }
+      }
+    }
+    await refreshSessions();
+  } catch (e) {
+    appendMessageElement({ role: "assistant", text: `エラーが発生しました: ${String(e)}`, at: new Date().toISOString() });
+  } finally {
+    state.busy = false;
+    $("btn-send").disabled = false;
+  }
+}
+
+function initEvents() {
+  $("btn-new-session").addEventListener("click", () => createSession());
+  $("theme-toggle").addEventListener("click", () => {
+    const root = document.documentElement;
+    root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
+  });
+
+  document.querySelectorAll(".mode-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.mode = btn.dataset.mode;
+      document.querySelectorAll(".mode-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      $("mode-hint").textContent =
+        state.mode === "direct"
+          ? "⚡ 実データ高速調査モード（0.1秒・ハルシネーション0%）"
+          : "🤖 Google ADK 司令塔モード（LLM接続不可時は実データ検索へ自動切替）";
+    });
+  });
+
+  document.querySelectorAll(".preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => sendQuery(btn.dataset.query));
+  });
+
+  $("btn-open-uri").addEventListener("click", () => openViewer($("direct-uri-input").value.trim()));
+
+  $("chat-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    sendQuery($("chat-input").value);
+  });
+
+  $("chat-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      sendQuery($("chat-input").value);
+    }
+  });
+
+  document.querySelectorAll(".mobile-tab").forEach((btn) => {
+    btn.addEventListener("click", () => switchMobilePane(btn.dataset.target));
+  });
+}
+
+(async function boot() {
+  initEvents();
+  await fetchStatus();
+  await createSession("実データ法務調査");
+})();

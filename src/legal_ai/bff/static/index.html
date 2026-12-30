@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="ja" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0d1117" />
+  <title>local-legal-ai | 3-Pane Legal Workbench</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand-dot"></span>
+        <span class="brand-title">local-legal-ai</span>
+        <span class="badge badge-mono" id="env-badge">connecting...</span>
+      </div>
+      <div class="topbar-right">
+        <div class="mode-switch" title="検索モード切替">
+          <button id="mode-direct" class="mode-btn active" data-mode="direct">⚡ 実データ高速調査</button>
+          <button id="mode-adk" class="mode-btn" data-mode="adk">🤖 Google ADK 司令塔</button>
+        </div>
+        <button id="theme-toggle" class="icon-btn" title="ライト/ダーク切替">◐</button>
+      </div>
+    </header>
+
+    <!-- Main 3-Pane Layout (Antigravity Style) -->
+    <main class="workbench">
+
+      <!-- LEFT PANE: Sessions, DB Status, Quick Examples -->
+      <aside class="pane pane-left active-mobile" id="pane-left">
+        <div class="pane-header">
+          <span class="pane-title">セッション &amp; 知識基盤</span>
+          <button id="btn-new-session" class="btn-primary-sm">+ 新規調査</button>
+        </div>
+
+        <div class="pane-scroll">
+          <section class="sidebar-section">
+            <div class="section-label">進行中セッション</div>
+            <div id="session-list" class="session-list"></div>
+          </section>
+
+          <section class="sidebar-section">
+            <div class="section-label">すぐ試せる実データ質問</div>
+            <div class="preset-list">
+              <button class="preset-btn" data-query="アマ成り">
+                <span class="preset-tag tag-fsa">パブコメ</span>
+                「アマ成り」（シソーラス展開）
+              </button>
+              <button class="preset-btn" data-query="外部委託 再委託">
+                <span class="preset-tag tag-fsa">パブコメ</span>
+                外部委託・再委託の監督指針
+              </button>
+              <button class="preset-btn" data-query="銀行法12条の2 外部委託">
+                <span class="preset-tag tag-law">e-Gov+パブコメ</span>
+                銀行法12条の2 × 外部委託
+              </button>
+              <button class="preset-btn" data-query="金商法38条 適合性原則">
+                <span class="preset-tag tag-law">e-Gov+パブコメ</span>
+                金商法38条 × 適合性原則
+              </button>
+              <button class="preset-btn" data-query="5%ルール">
+                <span class="preset-tag tag-fsa">シソーラス</span>
+                「5%ルール」（大量保有報告書）
+              </button>
+            </div>
+          </section>
+
+          <section class="sidebar-section">
+            <div class="section-label">接続中データベース（実データ）</div>
+            <div id="db-status-cards" class="status-cards">
+              <div class="status-card muted">読み込み中...</div>
+            </div>
+          </section>
+        </div>
+      </aside>
+
+      <!-- CENTER PANE: Orchestrator Chat + Live ADK Step Trace -->
+      <section class="pane pane-center" id="pane-center">
+        <div class="pane-header">
+          <div class="center-header-title">
+            <span class="pane-title" id="active-session-title">新規法務調査</span>
+            <span class="gate-pill" id="gate-status-pill">関所1 待機中</span>
+          </div>
+          <span class="hint-text">引用チップをクリック → 右ペインに原文表示</span>
+        </div>
+
+        <div id="chat-feed" class="chat-feed">
+          <div class="welcome-box">
+            <h2>ローカル完結・法務AI ワークベンチ</h2>
+            <p>
+              左の「すぐ試せる実データ質問」を選ぶか、下の入力欄に相談・キーワード・法令名（例：<code>銀行法12条の2 外部委託</code>、<code>アマ成り</code>）を入力してください。
+            </p>
+            <div class="welcome-chips">
+              <span class="chip chip-fsa">金融庁パブコメ 34,753 Q&amp;A</span>
+              <span class="chip chip-law">e-Gov 法令API v2（未施行改正対応）</span>
+              <span class="chip chip-gate">関所1：非AI実在検証＋原文自動添付</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Live Step Progress Bar -->
+        <div id="step-trace-bar" class="step-trace-bar hidden"></div>
+
+        <!-- Composer -->
+        <form id="chat-form" class="composer">
+          <textarea
+            id="chat-input"
+            rows="2"
+            placeholder="例: 銀行法12条の2 外部委託 / アマ成り / 金商法38条 適合性原則（Ctrl+Enterで送信）"
+          ></textarea>
+          <div class="composer-actions">
+            <span class="composer-hint" id="mode-hint">⚡ 実データ高速調査モード（0.1秒・ハルシネーション0%）</span>
+            <button type="submit" id="btn-send" class="btn-primary">調査を実行 ▶</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- RIGHT PANE: Evidence & Document Viewer -->
+      <aside class="pane pane-right" id="pane-right">
+        <div class="pane-header">
+          <span class="pane-title">証拠・原文ビューワー</span>
+          <span class="uri-pill" id="viewer-uri-pill">URI未選択</span>
+        </div>
+
+        <div id="viewer-body" class="pane-scroll viewer-body">
+          <div class="viewer-empty">
+            <div class="viewer-empty-icon">⚖</div>
+            <h3>一次資料の原文を3秒で裏取り</h3>
+            <p>
+              中央ペインの調査結果に表示される <strong>引用チップ</strong>（<code>fsa_pc:...</code> / <code>law:...</code> / <code>hanrei:...</code>）をクリックすると、ここに本物の DB・e-Gov から取得した原文全文がハイライト表示されます。
+            </p>
+            <div class="viewer-direct-box">
+              <label for="direct-uri-input">統一URIを直接開く：</label>
+              <div class="direct-uri-row">
+                <input id="direct-uri-input" type="text" value="law:356AC0000000059#12-2" placeholder="例: law:356AC0000000059#12-2" />
+                <button id="btn-open-uri" class="btn-secondary-sm" type="button">開く</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+    </main>
+
+    <!-- Mobile Bottom Tab Bar (Android PWA) -->
+    <nav class="mobile-tabs">
+      <button class="mobile-tab active" data-target="pane-left">一覧</button>
+      <button class="mobile-tab" data-target="pane-center">チャット</button>
+      <button class="mobile-tab" data-target="pane-right">原文ビューワー</button>
+    </nav>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -82,6 +82,9 @@ uv run python -m legal_ai.harness.app --status
 2. `LEGAL_AI_CONFIG=config/runtime.local.yaml` を指定して起動します：
 
 ```bash
+# 3-ペイン WebApp / Android PWA ワークベンチを起動（ブラウザで http://127.0.0.1:8088）
+LEGAL_AI_CONFIG=config/runtime.local.yaml uv run python -m legal_ai.bff.main --host 127.0.0.1 --port 8088
+
 # CLI から調査実行
 LEGAL_AI_CONFIG=config/runtime.local.yaml uv run python -m legal_ai.harness.app "銀行のクラウド外部委託における再委託先監査の許容範囲を調べて"
 
@@ -103,7 +106,7 @@ LEGAL_AI_CONFIG=config/runtime.local.yaml uv run adk web src
 - [x] **Phase 1**：Google ADK 独自ハーネス骨格（⑤司令塔 ＋ ①調査パイプライン ＋ 非AI関所1 ＋ 原文自動添付 ＋ e-Gov API v2 キャッシュ ＋ `public-legal-mcp`）
 - [ ] **Phase 2**：ローカル日本語 Embedding（`ruri-v3-310m`）＋ ローカル Reranker の外付けハイブリッド検索統合
 - [ ] **Phase 3**：④法的分析（要件事実論・三段論法）・②書く（社内意見書等）・③レビュー（外部委託プレイブック等）パイプライン
-- [ ] **Phase 4**：FastAPI BFF ＋ 3ペイン Web/PWA UI（左:セッション / 中:チャット / 右:証拠ハイライトビューワー）
+- [x] **Phase 4 (MVP)**：FastAPI BFF ＋ 3ペイン Web/PWA UI（左:セッション / 中:チャット＆SSEトレース / 右:証拠・原文ビューワー）
 
 ## Security & License
 

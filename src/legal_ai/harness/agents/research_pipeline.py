@@ -146,8 +146,18 @@ class EvidenceHydratorAgent(BaseAgent):
             selected_uris.append(uri)
             full_t = doc.get("full_text") or ""
             clip_t = full_t[:850] + ("…" if len(full_t) > 850 else "")
+            up_list = doc.get("upcoming_amendments") or []
+            up_line = ""
+            if up_list:
+                up_items = "; ".join(
+                    f"施行予定{u.get('scheduled_enforcement_date') or '?'}: {u.get('amendment_law_title') or ''}"
+                    for u in up_list[:3]
+                )
+                up_line = f"\n- 公布済み未施行改正({len(up_list)}件): {up_items}"
+            elif doc.get("source_type") == "law":
+                up_line = "\n- 公布済み未施行改正: なし（e-Gov API v2確認済）"
             blocks.append(
-                f"### [{uri}] {doc.get('title') or c.get('title')}（基準日: {doc.get('as_of') or '?'}）\n{clip_t}"
+                f"### [{uri}] {doc.get('title') or c.get('title')}（基準日: {doc.get('as_of') or '?'}）{up_line}\n{clip_t}"
             )
             hydrated_authorities.append(
                 {
@@ -352,6 +362,30 @@ class MultiSourceRetrieverAgent(BaseAgent):
             return hits, trace
 
         async def _search_fsa_pc() -> tuple[list[CandidateHit], SearchTraceItem]:
+            merged_items: list[dict[str, Any]] = []
+            seen_uris: set[str] = set()
+            total_hits = 0
+            cov_note = ""
+
+            # 1. 条文指定がある場合は、その法令・条文に直結するパブコメを最優先で上位に確保
+            if primary_law_id:
+                law_res = await asyncio.to_thread(
+                    self._service.fsa_pc.search,
+                    law_id=primary_law_id,
+                    article=primary_article,
+                    category=plan.fsa_category,
+                    date_from=plan.date_from,
+                    limit=min(4, self._max_per_source),
+                    sort="newest",
+                )
+                cov_note = law_res.get("coverage_note", "")
+                total_hits += int(law_res.get("total", 0))
+                for it in law_res.get("items", []):
+                    if it["uri"] not in seen_uris:
+                        seen_uris.add(it["uri"])
+                        merged_items.append(it)
+
+            # 2. キーワード検索（最新順＋関連度バランス）を合流
             res = await asyncio.to_thread(
                 self._service.fsa_pc.search,
                 keywords=all_keywords[:3] if all_keywords else None,
@@ -362,11 +396,17 @@ class MultiSourceRetrieverAgent(BaseAgent):
                 date_from=plan.date_from,
                 limit=self._max_per_source,
             )
-            # 複数論点AND検索で0件だった場合は、各キーワード個別検索の結果をマージして網羅確保
-            merged_items = list(res.get("items", []))
-            total_hits = int(res.get("total", 0))
-            if res.get("available") and total_hits == 0 and len(all_keywords) >= 2:
-                seen_uris: set[str] = set()
+            if not cov_note:
+                cov_note = res.get("coverage_note", "")
+            kw_total = int(res.get("total", 0))
+            total_hits = max(total_hits, kw_total)
+            for it in res.get("items", []):
+                if it["uri"] not in seen_uris:
+                    seen_uris.add(it["uri"])
+                    merged_items.append(it)
+
+            # 3. 複数論点AND検索で0件だった場合は、各キーワード個別検索の結果をマージして網羅確保
+            if res.get("available") and kw_total == 0 and len(all_keywords) >= 2:
                 per_kw = max(4, self._max_per_source // min(len(all_keywords), 3))
                 for kw in all_keywords[:4]:
                     sub = await asyncio.to_thread(
@@ -381,17 +421,7 @@ class MultiSourceRetrieverAgent(BaseAgent):
                         if it["uri"] not in seen_uris:
                             seen_uris.add(it["uri"])
                             merged_items.append(it)
-            # それでも0件なら law_id のみでフォールバック検索
-            if res.get("available") and not merged_items and primary_law_id:
-                res = await asyncio.to_thread(
-                    self._service.fsa_pc.search,
-                    law_id=primary_law_id,
-                    article=primary_article,
-                    date_from=plan.date_from,
-                    limit=self._max_per_source,
-                )
-                merged_items = list(res.get("items", []))
-                total_hits = int(res.get("total", 0))
+
             hits = [
                 CandidateHit(
                     uri=it["uri"],
@@ -406,9 +436,11 @@ class MultiSourceRetrieverAgent(BaseAgent):
             ]
             trace = SearchTraceItem(
                 source="pub:fsa_pc",
-                queries=all_keywords[:4] or ([f"law:{primary_law_id}"] if primary_law_id else []),
+                queries=(
+                    ([f"law:{primary_law_id}#{primary_article or ''}"] if primary_law_id else []) + all_keywords[:4]
+                ),
                 hits_total=total_hits,
-                coverage_note=res.get("coverage_note", ""),
+                coverage_note=cov_note,
             )
             return hits, trace
 

@@ -52,7 +52,10 @@ function renderMarkdownWithCitations(mdText) {
 
   for (const raw of lines) {
     const line = raw.trimEnd();
-    if (line.startsWith("### ")) {
+    if (line.startsWith("## ")) {
+      if (inList) { html += "</ul>"; inList = false; }
+      html += `<h3>${inline(line.slice(3))}</h3>`;
+    } else if (line.startsWith("### ")) {
       if (inList) { html += "</ul>"; inList = false; }
       html += `<h3>${inline(line.slice(4))}</h3>`;
     } else if (line.startsWith("#### ")) {

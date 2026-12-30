@@ -83,6 +83,8 @@ class LegalAiApp:
             fn_calls = []
             if event.content and event.content.parts:
                 for p in event.content.parts:
+                    if getattr(p, "thought", False):
+                        continue
                     if getattr(p, "text", None):
                         text_parts.append(p.text)
                     fc = getattr(p, "function_call", None)

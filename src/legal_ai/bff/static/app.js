@@ -31,30 +31,40 @@ function classifyUri(uri) {
   return "law";
 }
 
-function renderMarkdownWithCitations(mdText) {
-  const lines = String(mdText || "").split("\n");
-  let html = "";
-  let inList = false;
+function sanitizeHtml(html) {
+  return String(html || "")
+    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
+    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+}
 
-  const inline = (line) => {
-    let s = escapeHtml(line);
-    // Bold
-    s = s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
-    // Unified URI inline tag `[fsa_pc:P0000001#Q001]` or `[law:356AC0000000059#12-2]`
-    s = s.replace(/`?\[((?:fsa_pc|law|hanrei):[^\]\s`]+)\]`?/g, (_, uri) => {
+function replaceUnifiedUrisWithChips(html) {
+  // Replace `<code>[law:...]</code>` or `[fsa_pc:...]` or bare `[hanrei:...]` cleanly
+  return String(html || "")
+    .replace(/<code>\[((?:fsa_pc|law|hanrei):[^\]\s<]+)\]<\/code>/g, (_, uri) => {
+      const cls = classifyUri(uri);
+      return `<button type="button" class="uri-chip ${cls}" data-uri="${uri}">${uri}</button>`;
+    })
+    .replace(/\[((?:fsa_pc|law|hanrei):[^\]\s<]+)\]/g, (_, uri) => {
       const cls = classifyUri(uri);
       return `<button type="button" class="uri-chip ${cls}" data-uri="${uri}">${uri}</button>`;
     });
-    // Inline code
+}
+
+function fallbackMarkdown(mdText) {
+  const lines = String(mdText || "").split("\n");
+  let html = "";
+  let inList = false;
+  const inline = (line) => {
+    let s = escapeHtml(line);
+    s = s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
     s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
     return s;
   };
-
   for (const raw of lines) {
     const line = raw.trimEnd();
     if (line.startsWith("## ")) {
       if (inList) { html += "</ul>"; inList = false; }
-      html += `<h3>${inline(line.slice(3))}</h3>`;
+      html += `<h2>${inline(line.slice(3))}</h2>`;
     } else if (line.startsWith("### ")) {
       if (inList) { html += "</ul>"; inList = false; }
       html += `<h3>${inline(line.slice(4))}</h3>`;
@@ -75,6 +85,116 @@ function renderMarkdownWithCitations(mdText) {
   }
   if (inList) html += "</ul>";
   return html;
+}
+
+function renderMarkdownWithCitations(mdText, opts = {}) {
+  const { allowMermaid = true } = opts;
+  let src = String(mdText || "");
+
+  // 1. Protect fenced code blocks (extracting mermaid blocks separately)
+  const codePlaceholders = [];
+  const mermaidBlocks = [];
+  src = src.replace(/```([a-zA-Z0-9_-]*)\r?\n([\s\S]*?)```/g, (full, lang, body) => {
+    const l = String(lang || "").trim().toLowerCase();
+    if (allowMermaid && (l === "mermaid" || l === "mmd")) {
+      const idx = mermaidBlocks.length;
+      mermaidBlocks.push(body.trim());
+      return `\n\n@@MERMAID_BLOCK_${idx}@@\n\n`;
+    }
+    const idx = codePlaceholders.length;
+    codePlaceholders.push(full);
+    return `@@CODE_BLOCK_${idx}@@`;
+  });
+
+  // 2. Protect inline code so `$` inside code spans isn't treated as math
+  const inlineCodes = [];
+  src = src.replace(/`[^`\n]+`/g, (full) => {
+    const idx = inlineCodes.length;
+    inlineCodes.push(full);
+    return `@@INLINE_CODE_${idx}@@`;
+  });
+
+  // 3. Extract LaTeX math (block $$...$$ / \[...\] and inline $...$ / \(...\))
+  const mathBlocks = [];
+  const mathInlines = [];
+  src = src.replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, (_, a, b) => {
+    const idx = mathBlocks.length;
+    mathBlocks.push((a ?? b ?? "").trim());
+    return `\n\n@@MATH_BLOCK_${idx}@@\n\n`;
+  });
+  src = src.replace(/(?<!\\)\$([^\s$][^$\n]*?[^\s$]|[^\s$])\$|\\\(([\s\S]+?)\\\)/g, (_, a, b) => {
+    const expr = (a ?? b ?? "").trim();
+    // Skip pure currency like $100 without math operators if ambiguous
+    if (/^\d[\d,.]*$/.test(expr)) return `$${expr}$`;
+    const idx = mathInlines.length;
+    mathInlines.push(expr);
+    return `@@MATH_INLINE_${idx}@@`;
+  });
+
+  // 4. Restore code placeholders before Markdown parsing
+  src = src.replace(/@@INLINE_CODE_(\d+)@@/g, (_, i) => inlineCodes[Number(i)]);
+  src = src.replace(/@@CODE_BLOCK_(\d+)@@/g, (_, i) => codePlaceholders[Number(i)]);
+
+  // 5. Parse Markdown (GFM tables, nested lists, code blocks) via marked or fallback
+  let html = "";
+  if (window.marked && typeof window.marked.parse === "function") {
+    html = window.marked.parse(src, { gfm: true, breaks: true });
+  } else {
+    html = fallbackMarkdown(src);
+  }
+  html = sanitizeHtml(html);
+
+  // 6. Convert unified URIs into interactive viewer chips BEFORE restoring math/mermaid blocks
+  html = replaceUnifiedUrisWithChips(html);
+
+  // 7. Restore & render KaTeX math
+  const renderMath = (expr, displayMode) => {
+    if (window.katex && typeof window.katex.renderToString === "function") {
+      try {
+        return window.katex.renderToString(expr, { displayMode, throwOnError: false, strict: false });
+      } catch {
+        // fall through
+      }
+    }
+    return displayMode ? `<pre>${escapeHtml(expr)}</pre>` : `<code>${escapeHtml(expr)}</code>`;
+  };
+  html = html.replace(/(?:<p>)?@@MATH_BLOCK_(\d+)@@(?:<\/p>)?/g, (_, i) => {
+    return `<div class="math-block">${renderMath(mathBlocks[Number(i)], true)}</div>`;
+  });
+  html = html.replace(/@@MATH_INLINE_(\d+)@@/g, (_, i) => renderMath(mathInlines[Number(i)], false));
+
+  // 8. Restore Mermaid containers for async SVG rendering
+  html = html.replace(/(?:<p>)?@@MERMAID_BLOCK_(\d+)@@(?:<\/p>)?/g, (_, i) => {
+    const code = escapeHtml(mermaidBlocks[Number(i)]);
+    return `<div class="mermaid-wrap" data-mermaid-src="${code}"><div class="mermaid">${code}</div></div>`;
+  });
+
+  return html;
+}
+
+let mermaidSeq = 0;
+async function renderMermaidDiagrams(rootEl) {
+  if (!window.mermaid || !rootEl) return;
+  const wraps = rootEl.querySelectorAll(".mermaid-wrap");
+  if (!wraps.length) return;
+  const isDark = document.documentElement.dataset.theme !== "light";
+  window.mermaid.initialize({
+    startOnLoad: false,
+    theme: isDark ? "dark" : "default",
+    securityLevel: "loose",
+    fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN", sans-serif',
+  });
+  for (const wrap of wraps) {
+    const src = wrap.dataset.mermaidSrc || "";
+    if (!src) continue;
+    try {
+      const id = `mmd-svg-${++mermaidSeq}`;
+      const { svg } = await window.mermaid.render(id, src);
+      wrap.innerHTML = svg;
+    } catch (err) {
+      wrap.innerHTML = `<div class="mermaid-err">Mermaid図の描画エラー:\n${escapeHtml(src)}</div>`;
+    }
+  }
 }
 
 function switchMobilePane(targetId) {
@@ -566,11 +686,21 @@ function appendMessageElement(msg) {
             return `<button type="button" class="uri-chip ${cls}" data-uri="${escapeHtml(c.uri)}">${escapeHtml(c.uri)}</button>`;
           })
           .join("");
+    const thoughtHtml = msg.thought_text
+      ? `<details class="thinking-panel done">
+           <summary>
+             <span class="thinking-summary-left">💭 推論プロセス（${msg.thought_text.length.toLocaleString()}文字）</span>
+             <span class="thinking-summary-hint">クリックで展開</span>
+           </summary>
+           <div class="thinking-body">${escapeHtml(msg.thought_text)}</div>
+         </details>`
+      : "";
     card.innerHTML = `
       <div class="msg-role">
         <span>${msg.mode === "adk" ? "⑤ Google ADK 司令塔" : "⚡ 実データ調査エンジン"}</span>
         <span>${escapeHtml((msg.at || "").slice(11, 16))}</span>
       </div>
+      ${thoughtHtml}
       <div class="msg-body">${isDirectCards ? "" : renderMarkdownWithCitations(msg.text)}</div>
       ${citesHtml ? `<div class="citation-bar">${citesHtml}</div>` : ""}
     `;
@@ -582,6 +712,7 @@ function appendMessageElement(msg) {
   });
 
   feed.appendChild(card);
+  renderMermaidDiagrams(card);
   if (msg.role === "assistant") {
     requestAnimationFrame(() => {
       card.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -765,13 +896,68 @@ async function sendQuery(text) {
     let buf = "";
     const stepMap = new Map();
 
+    // Live ADK streaming card (thinking + answer)
+    let liveCard = null;
+    let liveThoughtText = "";
+    let liveAnswerText = "";
+    let thinkStartedAt = null;
+    let thinkElapsedSec = null;
+    let thinkTimer = null;
+    let autoCollapsed = false;
+
+    const ensureLiveCard = () => {
+      if (liveCard) return liveCard;
+      const feed = $("chat-feed");
+      const welcome = feed.querySelector(".welcome-box");
+      if (welcome) welcome.remove();
+      liveCard = document.createElement("div");
+      liveCard.className = "msg-card assistant streaming";
+      liveCard.innerHTML = `
+        <div class="msg-role">
+          <span>⑤ Google ADK 司令塔（リアルタイム推論中）</span>
+          <span class="live-clock">0.0s</span>
+        </div>
+        <details class="thinking-panel" open>
+          <summary>
+            <span class="thinking-summary-left"><span class="pulse-dot"></span><span class="thinking-label">推論プロセス...</span></span>
+            <span class="thinking-summary-hint">折りたたみ可</span>
+          </summary>
+          <div class="thinking-body"></div>
+        </details>
+        <div class="msg-body live-answer-body"></div>
+      `;
+      feed.appendChild(liveCard);
+      requestAnimationFrame(() => liveCard.scrollIntoView({ behavior: "smooth", block: "start" }));
+      thinkStartedAt = performance.now();
+      thinkTimer = setInterval(() => {
+        if (!liveCard || !thinkStartedAt) return;
+        const sec = ((performance.now() - thinkStartedAt) / 1000).toFixed(1);
+        const clk = liveCard.querySelector(".live-clock");
+        if (clk) clk.textContent = `${sec}s`;
+        if (!autoCollapsed) {
+          const lbl = liveCard.querySelector(".thinking-label");
+          if (lbl) lbl.textContent = `推論中...（${sec}s・${liveThoughtText.length.toLocaleString()}文字）`;
+        }
+      }, 200);
+      return liveCard;
+    };
+
+    const cleanupLiveTimer = () => {
+      if (thinkTimer) {
+        clearInterval(thinkTimer);
+        thinkTimer = null;
+      }
+    };
+
     const redrawSteps = () => {
       traceBar.innerHTML = Array.from(stepMap.values())
         .map((st) => {
           const icon = st.status === "done" ? "✓" : st.status === "warning" ? "⚠" : "●";
-          return `<div class="step-line ${escapeHtml(st.status)}"><span>${icon}</span><span>${escapeHtml(st.label)}</span></div>`;
+          const lbl = escapeHtml(st.label);
+          return `<div class="step-line ${escapeHtml(st.status)}" title="${lbl}"><span>${icon}</span><span>${lbl}</span></div>`;
         })
         .join("");
+      traceBar.scrollTop = traceBar.scrollHeight;
     };
 
     while (true) {
@@ -792,9 +978,48 @@ async function sendQuery(text) {
         const payload = JSON.parse(dataStr);
 
         if (evName === "step_update") {
+          if (payload.step !== "orchestrator" && stepMap.has("orchestrator")) {
+            stepMap.delete("orchestrator");
+          }
           stepMap.set(payload.step, payload);
           redrawSteps();
+        } else if (evName === "thought_delta") {
+          const cardEl = ensureLiveCard();
+          liveThoughtText += payload.delta || "";
+          const tb = cardEl.querySelector(".thinking-body");
+          if (tb) {
+            tb.textContent = liveThoughtText;
+            tb.scrollTop = tb.scrollHeight;
+          }
+        } else if (evName === "text_delta") {
+          const cardEl = ensureLiveCard();
+          if (!autoCollapsed) {
+            autoCollapsed = true;
+            thinkElapsedSec = thinkStartedAt ? ((performance.now() - thinkStartedAt) / 1000).toFixed(1) : "0.0";
+            const det = cardEl.querySelector(".thinking-panel");
+            if (det) {
+              det.classList.add("done");
+              det.open = false;
+              const sum = det.querySelector(".thinking-summary-left");
+              if (sum) {
+                sum.innerHTML = `💭 推論プロセス完了（${thinkElapsedSec}s・${liveThoughtText.length.toLocaleString()}文字）`;
+              }
+            }
+          }
+          liveAnswerText += payload.delta || "";
+          const ab = cardEl.querySelector(".live-answer-body");
+          if (ab) {
+            ab.innerHTML = renderMarkdownWithCitations(liveAnswerText, { allowMermaid: false }) + `<span class="live-cursor"></span>`;
+          }
         } else if (evName === "assistant_message") {
+          cleanupLiveTimer();
+          if (liveCard) {
+            liveCard.remove();
+            liveCard = null;
+          }
+          if (!payload.thought_text && liveThoughtText) {
+            payload.thought_text = liveThoughtText;
+          }
           appendMessageElement(payload);
           if (payload.gate_status === "passed") {
             pill.className = "gate-pill passed";
@@ -805,6 +1030,7 @@ async function sendQuery(text) {
         }
       }
     }
+    cleanupLiveTimer();
     await refreshSessions();
   } catch (e) {
     appendMessageElement({ role: "assistant", text: `エラーが発生しました: ${String(e)}`, at: new Date().toISOString() });
@@ -819,6 +1045,7 @@ function initEvents() {
   $("theme-toggle").addEventListener("click", () => {
     const root = document.documentElement;
     root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
+    renderMermaidDiagrams($("chat-feed"));
   });
 
   document.querySelectorAll(".mode-btn").forEach((btn) => {

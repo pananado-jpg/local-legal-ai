@@ -335,13 +335,46 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         adk_app_holder["model_key"] = active_key
                     adk_app = adk_app_holder["instance"]
                     result: dict[str, Any] = {}
+                    thought_buf: list[str] = []
+                    text_buf: list[str] = []
+                    last_flush = asyncio.get_running_loop().time()
+
                     async for ev in adk_app.ask_stream(req.message, session_id=session_id):
-                        if ev["type"] == "step":
+                        now_t = asyncio.get_running_loop().time()
+                        ev_type = ev["type"]
+                        if ev_type == "thought_delta":
+                            thought_buf.append(ev["delta"])
+                            if len("".join(thought_buf)) >= 12 or (now_t - last_flush) >= 0.08:
+                                yield _pack("thought_delta", {"author": ev["author"], "delta": "".join(thought_buf)})
+                                thought_buf.clear()
+                                last_flush = now_t
+                        elif ev_type == "text_delta":
+                            if thought_buf:
+                                yield _pack("thought_delta", {"author": ev["author"], "delta": "".join(thought_buf)})
+                                thought_buf.clear()
+                            text_buf.append(ev["delta"])
+                            if len("".join(text_buf)) >= 8 or (now_t - last_flush) >= 0.06:
+                                yield _pack("text_delta", {"author": ev["author"], "delta": "".join(text_buf)})
+                                text_buf.clear()
+                                last_flush = now_t
+                        elif ev_type == "step":
+                            if thought_buf:
+                                yield _pack("thought_delta", {"author": ev["step"], "delta": "".join(thought_buf)})
+                                thought_buf.clear()
+                            if text_buf:
+                                yield _pack("text_delta", {"author": ev["step"], "delta": "".join(text_buf)})
+                                text_buf.clear()
                             yield _pack(
                                 "step_update",
                                 {"step": ev["step"], "status": ev["status"], "label": ev["label"]},
                             )
-                        elif ev["type"] == "result":
+                        elif ev_type == "result":
+                            if thought_buf:
+                                yield _pack("thought_delta", {"author": "agent", "delta": "".join(thought_buf)})
+                                thought_buf.clear()
+                            if text_buf:
+                                yield _pack("text_delta", {"author": "agent", "delta": "".join(text_buf)})
+                                text_buf.clear()
                             result = ev["data"]
                     pkt = result.get("research_packet") or {}
                     citations = [
@@ -360,6 +393,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     assistant_msg = {
                         "role": "assistant",
                         "text": result.get("final_text") or "調査が完了しました。",
+                        "thought_text": result.get("thought_text") or "",
                         "at": _now_iso(),
                         "mode": "adk",
                         "citations": citations,

@@ -8,6 +8,7 @@ import json
 import sys
 from typing import Any, AsyncGenerator
 
+from google.adk.agents.run_config import RunConfig, StreamingMode
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
@@ -76,14 +77,36 @@ class LegalAiApp:
         content = types.Content(role="user", parts=[types.Part(text=user_text)])
         events_trace: list[dict[str, Any]] = []
         final_text = ""
+        thought_chunks: list[str] = []
 
-        async for event in self.runner.run_async(user_id=user_id, session_id=session_id, new_message=content):
+        async for event in self.runner.run_async(
+            user_id=user_id,
+            session_id=session_id,
+            new_message=content,
+            run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+        ):
             author = event.author or "agent"
+            is_partial = bool(getattr(event, "partial", False))
+            if is_partial:
+                if event.content and event.content.parts:
+                    for p in event.content.parts:
+                        ptxt = getattr(p, "text", None)
+                        if not ptxt:
+                            continue
+                        if getattr(p, "thought", False):
+                            thought_chunks.append(ptxt)
+                            yield {"type": "thought_delta", "author": author, "delta": ptxt}
+                        elif author in self._final_authors:
+                            yield {"type": "text_delta", "author": author, "delta": ptxt}
+                continue
+
             text_parts = []
             fn_calls = []
             if event.content and event.content.parts:
                 for p in event.content.parts:
                     if getattr(p, "thought", False):
+                        if getattr(p, "text", None) and not thought_chunks:
+                            thought_chunks.append(p.text)
                         continue
                     if getattr(p, "text", None):
                         text_parts.append(p.text)
@@ -123,6 +146,7 @@ class LegalAiApp:
             "type": "result",
             "data": {
                 "final_text": final_text,
+                "thought_text": "".join(thought_chunks).strip(),
                 "gate_status": state.get("gate:status"),
                 "research_packet": state.get("artifact:research_packet"),
                 "events": events_trace,

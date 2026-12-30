@@ -472,6 +472,14 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 "mode": "direct",
                 "citations": citations,
                 "gate_status": "passed",
+                "direct_results": {
+                    "query": req.message,
+                    "sort": active_sort,
+                    "synonyms_expanded": syn_hits,
+                    "law": law_items,
+                    "fsa_pc": fsa_items_shown,
+                    "hanrei": hanrei_items_shown,
+                },
                 "search_meta": {
                     "query": req.message,
                     "sort": active_sort,

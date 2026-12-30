@@ -141,19 +141,30 @@ class FsaPcAdapter:
                     pg = f"p{r['page_from']}" + (
                         f"-{r['page_to']}" if r["page_to"] and r["page_to"] != r["page_from"] else ""
                     )
-                head = r["target_ref"] or r["section_heading"] or ""
-                ans_clip = (r["answer_text"] or "").replace("\n", " ")[:180]
+                raw_ref = (r["target_ref"] or "").strip()
+                raw_head = (r["section_heading"] or "").strip()
+                # 古いHTML案件で本文が section_heading に混入している場合は見出しとして扱わない
+                clean_head = raw_ref or (raw_head if len(raw_head) <= 50 and "。" not in raw_head else "")
+                clean_head = clean_head[:50]
+                comment_clip = re.sub(r"\s+", " ", (r["comment_text"] or "")).strip()[:240]
+                ans_clip = re.sub(r"\s+", " ", (r["answer_text"] or "")).strip()[:280]
+                suffix = f" ({clean_head})" if clean_head else (f" (No.{r['orig_no']})" if r["orig_no"] else "")
                 items.append(
                     {
                         "uri": f"fsa_pc:{r['qa_id']}",
                         "qa_id": r["qa_id"],
                         "source_type": "fsa_pc",
-                        "title": f"{r['published_on']} {r['title']} ({head or 'No.' + (r['orig_no'] or '')})".strip(),
+                        "title": f"{r['published_on']} {r['title']}{suffix}".strip(),
+                        "case_title": r["title"],
+                        "target_ref": clean_head or None,
+                        "orig_no": r["orig_no"],
                         "date": r["published_on"],
                         "category": r["category"],
                         "outcome_tag": r["outcome_tag"],
                         "page_ref": pg,
-                        "snippet": ans_clip,
+                        "comment_snippet": comment_clip,
+                        "answer_snippet": ans_clip,
+                        "snippet": ans_clip[:180],
                     }
                 )
             cov = self.coverage()

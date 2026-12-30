@@ -145,7 +145,16 @@ class EvidenceHydratorAgent(BaseAgent):
                 continue
             selected_uris.append(uri)
             full_t = doc.get("full_text") or ""
-            clip_t = full_t[:850] + ("…" if len(full_t) > 850 else "")
+            if doc.get("source_type") == "fsa_pc":
+                c_txt = (doc.get("comment_text") or "").strip()
+                a_txt = (doc.get("answer_text") or "").strip()
+                c_clip = c_txt[:350] + ("…" if len(c_txt) > 350 else "")
+                a_clip = a_txt[:900] + ("…" if len(a_txt) > 900 else "")
+                clip_t = (
+                    f"区分: {doc.get('outcome_tag') or '?'}\n【コメントの概要】\n{c_clip}\n【金融庁の考え方】\n{a_clip}"
+                )
+            else:
+                clip_t = full_t[:1200] + ("…" if len(full_t) > 1200 else "")
             up_list = doc.get("upcoming_amendments") or []
             up_line = ""
             if up_list:

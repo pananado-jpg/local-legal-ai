@@ -264,7 +264,7 @@ async function fetchStatus() {
         <span class="${hanrei.available ? "status-ok" : "status-off"}">${hanrei.available ? "ONLINE" : "STANDBY"}</span>
       </div>
       <div class="status-card-sub">
-        ${hanrei.available ? `収録 ${hanrei.build_info?.["入れた件数"] || "?"}件` : "ローカル高速ディスク配置で自動有効化"}
+        ${hanrei.available ? `収録 ${Number(hanrei.total || hanrei.build_info?.["入れた件数"] || 0).toLocaleString()}件 (${hanrei.oldest || "?"}〜${hanrei.newest || "?"})` : "ローカル高速ディスク配置で自動有効化"}
       </div>
     </div>
   `);
@@ -384,12 +384,17 @@ function renderHanreiHitCardsHtml(items, startIndex, hlTerms) {
       const n = startIndex + i;
       const uri = escapeHtml(it.uri);
       const snip = highlightText(it.snippet || "", hlTerms);
+      const divTag = it.division ? `<span class="hit-outcome">${escapeHtml(it.division)}</span>` : "";
+      const courtTag = it.court_level ? `<span class="hit-outcome">${escapeHtml(it.court_level)}</span>` : "";
+      const resTag = it.result ? `<span class="hit-ref">${escapeHtml(it.result)}</span>` : "";
       return `
         <article class="qa-hit-card" data-uri="${uri}">
           <div class="qa-hit-head">
             <span class="hit-num">#${n}</span>
             <span class="hit-date">${escapeHtml(it.date || "")}</span>
+            ${courtTag}${divTag}
             <button type="button" class="uri-chip hanrei" data-uri="${uri}">${uri}</button>
+            ${resTag}
           </div>
           <div class="qa-hit-case" title="${escapeHtml(it.title)}">${escapeHtml(it.title)}</div>
           <div class="qa-row qa-a">
@@ -855,14 +860,23 @@ function renderViewer(payload) {
         `<button type="button" class="uri-chip hanrei" data-uri="hanrei:${escapeHtml(c.hanrei_id)}">${escapeHtml(c.short_name)} (${escapeHtml(c.hanrei_id)})</button>`
     )
     .join(" ");
+  const hanreiLinksHtml = data.source_url
+    ? `<div class="viewer-links"><a class="ext-link-btn primary" href="${escapeHtml(data.source_url)}" target="_blank" rel="noopener noreferrer">📄 裁判所 原本PDFを開く (${escapeHtml(data.page_ref || "p1")}) ↗</a></div>`
+    : "";
+  const hanreiLoc = [data.court_name, (data.case_numbers || []).join("・"), data.case_type, data.result]
+    .filter(Boolean)
+    .join(" / ");
 
   body.innerHTML = `
     <h3 class="viewer-title">${escapeHtml(data.title)}</h3>
     <div class="viewer-meta-grid">
       <span class="chip chip-gate">判例原文 (hanrei_DB)</span>
+      ${data.division ? `<span class="badge">${escapeHtml(data.division)}</span>` : ""}
       <span class="badge">言渡日: ${escapeHtml(data.as_of || "?")}</span>
       <span class="badge">原本頁: ${escapeHtml(data.page_ref || "?")}</span>
     </div>
+    ${hanreiLinksHtml}
+    ${hanreiLoc ? `<div class="viewer-loc-note">📍 ${escapeHtml(hanreiLoc)}</div>` : ""}
     <div class="viewer-card highlight">
       <div class="viewer-card-label"><span>該当段落・前後文脈</span><span>原本一致検証済</span></div>
       <div class="viewer-text">${escapeHtml(data.full_text || "")}</div>

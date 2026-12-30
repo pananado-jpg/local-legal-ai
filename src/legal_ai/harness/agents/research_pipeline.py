@@ -211,6 +211,7 @@ class AnswerCitationGateAgent(BaseAgent):
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         attempt = int(ctx.session.state.get("gate:attempt") or 0) + 1
         answer_text = str(ctx.session.state.get("artifact:final_answer_draft") or "").strip()
+        used_tools = bool(ctx.session.state.get("research:used_tools"))
         hydrated_auths: list[dict[str, Any]] = list(ctx.session.state.get("evidence:hydrated_authorities") or [])
         allowed_map = {a["uri"]: a for a in hydrated_auths}
         traces = list(ctx.session.state.get("hits:search_trace") or [])
@@ -221,12 +222,39 @@ class AnswerCitationGateAgent(BaseAgent):
             errors.append("回答本文が空です。一次資料に基づき日本語で回答を作成してください。")
 
         cited_uris = list(dict.fromkeys(re.findall(r"(?:law|fsa_pc|hanrei):[^\]\s`\)）」>]+", answer_text)))
+
+        # 🔴 要確認（聞き返し応答）：ツール未使用かつURI引用なしの場合は正常な確認質問として素通し
+        if answer_text and not used_tools and not hydrated_auths and not cited_uris:
+            yield Event(
+                author=self.name,
+                content=types.Content(
+                    role="model",
+                    parts=[types.Part(text="[関所1 確認質問モード] 前提確認のためユーザーへ質問を返します。")],
+                ),
+                actions=EventActions(
+                    escalate=True,
+                    state_delta={
+                        "gate:attempt": attempt,
+                        "gate:errors": [],
+                        "gate:status": "clarification",
+                        "artifact:research_packet": {
+                            "query_summary": "",
+                            "search_trace": [],
+                            "authorities": [],
+                            "missing_or_uncertain": [],
+                            "hydrated": True,
+                        },
+                    },
+                ),
+            )
+            return
+
         verified_auths: list[dict[str, Any]] = []
         for uri in cited_uris:
             if uri in allowed_map:
                 verified_auths.append(allowed_map[uri])
             else:
-                # 念のため実DBにも問い合わせて実在確認（存在すれば許容＆原文添付、不実在なら即ブロック）
+                # 実DB/e-Govに問い合わせて実在確認（存在すれば許容＆原文添付、不実在なら即ブロック）
                 doc = await asyncio.to_thread(self._service.get_text, uri, 1)
                 if doc.get("found"):
                     verified_auths.append(
@@ -244,7 +272,7 @@ class AnswerCitationGateAgent(BaseAgent):
                     )
                 else:
                     errors.append(
-                        f"URI不実在（捏造疑い）: `{uri}` はDBに存在しません。提示された一次資料のURIのみ引用してください。"
+                        f"URI不実在（捏造疑い）: `{uri}` はDBに存在しません。ツールで取得した実在URIのみ引用してください。"
                     )
 
         if hydrated_auths and not verified_auths:
@@ -773,46 +801,150 @@ def build_research_pipeline(
     )
 
 
-def build_fast_research_workflow(
+class TurnResetAgent(BaseAgent):
+    """各ターンの開始時にツール呼び出し回数と関所1状態をリセットする軽量非AIエージェント。"""
+
+    def __init__(self, name: str = "TurnReset") -> None:
+        super().__init__(name=name, description="ターン状態リセット")
+
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        yield Event(
+            author=self.name,
+            actions=EventActions(
+                state_delta={
+                    "research:tool_calls": 0,
+                    "research:used_tools": False,
+                    "gate:attempt": 0,
+                    "gate:errors": [],
+                    "gate:status": "pending",
+                    "evidence:hydrated_authorities": [],
+                }
+            ),
+        )
+
+
+def build_autonomous_research_workflow(
     cfg: RuntimeConfig,
     service: PublicLegalService,
     skill_loader: SkillLoader,
     override_model: Any = None,
 ) -> SequentialAgent:
-    """ローカル推論モデル（nemochonk-nano 等）向けに最適化された1-LLMターン＋関所1ループADKワークフロー。
-    Step 1(非AI計画) -> Step 2(非AI並列検索) -> Step 3(非AI原文取得) ->
-    Step 4(LoopAgent: LegalAnswerSynthesizer[LLM] + AnswerCitationGate1[非AI 全引用URI実在検証＆捏造ブロック])。
+    """自律法務リサーチャー（1体）＋ 非AI 関所1 ループ（Google ADK）。
+    ① 目的推論（🟢明確 / 🟡とっかかり / 🔴要確認）＆俗語展開
+    ② 並列ツール実行ループ（法令・金融庁パブコメ・判例DB）＆十分性判断＆関連性リランキング
+    ③ レポート執筆（MD・表・数式・Mermaid図）
+    🛡 関所1（非AI）：全引用URIの実在を100%機械検算・捏造ブロック・原本自動紐付け
     """
     model = build_model(cfg, override_model=override_model)
     before_model = make_before_model_guard(cfg)
+    before_tool = make_before_tool_guard(cfg, max_tool_calls=14)
+    after_tool = make_after_tool_guard(cfg)
 
-    auto_planner = AutoQueryPlannerAgent(name="AutoQueryPlanner", service=service)
-    multi_retriever = MultiSourceRetrieverAgent(name="MultiSourceRetriever", service=service, max_per_source=10)
-    hydrator = EvidenceHydratorAgent(name="EvidenceHydrator", service=service, max_items=5)
+    def pub_expand_synonyms(query_text: str) -> dict[str, Any]:
+        """金融・法務の実務俗語（例: アマ成り, 5%ルール, 銀証ファイアウォール）を synonyms.yaml で正式表記へ展開する。"""
+        return service.synonyms.expand_text(query_text)
 
-    answer_synthesizer = LlmAgent(
-        name="LegalAnswerSynthesizer",
+    def pub_fsa_search(
+        keywords: list[str] | None = None,
+        law_id: str | None = None,
+        article: str | None = None,
+        sort: str = "relevance",
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        """金融庁パブコメDB（1,394案件 / 34,753 Q&A）を検索する。
+        戻り値の `related_laws` にヒット群が参照する頻出法令・条文ヒントが付くため、必要に応じ pub_law_get_article で条文確認せよ。
+        """
+        return service.fsa_pc.search(
+            keywords=keywords,
+            law_id=law_id,
+            article=article,
+            sort=sort,
+            limit=min(max(limit, 1), 15),
+        )
+
+    def pub_hanrei_search(
+        keywords: list[str] | None = None,
+        court: str | None = None,
+        division: str | None = None,
+        law_id: str | None = None,
+        article: str | None = None,
+        sort: str = "relevance",
+        limit: int = 8,
+    ) -> dict[str, Any]:
+        """判例DB（最高裁・高裁・地裁等 68,000件超）を検索する。
+        division: '民事' / '刑事' / '行政' / 'その他'。court: '最高裁' 等。
+        戻り値の `related_laws` に頻出参照条文ヒントが付く。
+        """
+        return service.hanrei.search(
+            keywords=keywords,
+            court=court,
+            division=division,
+            law_id=law_id,
+            article=article,
+            sort=sort,
+            limit=min(max(limit, 1), 15),
+        )
+
+    def pub_hanrei_citations(hanrei_id: str) -> dict[str, Any]:
+        """判例（例: 'H0000001'）の引用グラフ（先例・後続の最高裁判例・原審リンク）を取得する。"""
+        return service.hanrei.get_citations(hanrei_id, max_items=10)
+
+    def pub_law_resolve(name_or_id: str) -> dict[str, Any]:
+        """法令名・略称（例: 金商法38条, 銀行法12条の2, 金商業等府令123条, 民法709条）をローカル名簿から e-Gov law_id へ解決する。"""
+        return service.egov.resolve(name_or_id)
+
+    def pub_law_get_article(law_id: str, article: str | None = None) -> dict[str, Any]:
+        """e-Gov 法令API v2（ローカルキャッシュ）から law_id 指定で現行条文全文と公布済み未施行改正一覧を取得する。"""
+        return service.egov.get_article(law_id=law_id, article=article, include_unenforced=True)
+
+    def pub_get_text(uri: str, context_window: int = 1) -> dict[str, Any]:
+        """統一URI（law:... / fsa_pc:... / hanrei:...）の完全な原文を取得する。重要な資料は必ず精読すること。"""
+        return service.get_text(uri, context_window=context_window)
+
+    def pub_coverage_status() -> dict[str, Any]:
+        """判例DB・金融庁パブコメDBの収録状況（件数・期間・利用可否）を返す。"""
+        return {"hanrei": service.hanrei.coverage(), "fsa_pc": service.fsa_pc.coverage()}
+
+    researcher = LlmAgent(
+        name="AutonomousLegalResearcher",
         model=model,
+        description="企業法務・金融機関インハウス向け自律法務リサーチャー",
         instruction=skill_loader.make_instruction_provider(
-            base_skill_id=None,
+            base_skill_id="core/01_research_base",
             role_appendix=(
-                "## あなたの担当：企業法務・金融機関インハウス法務AI（一次資料に基づく法務調査レポート作成）\n"
-                "内部思考は要点のみ極めて簡潔にし、下の取得済み一次資料原文（`evidence:deep_notes`）のみを根拠として、"
-                "実務担当者向けの明快な日本語レポートを作成せよ。\n"
-                "【絶対厳守ルール】\n"
-                "1. 構成：①結論・要点、②根拠法令と金融庁パブコメの整理、③実務上の留意点・検索範囲と未確認事項。\n"
-                "2. 根拠となる一次資料を引用するときは、必ず資料見出しにある統一URIをそのまま `[law:...]` `[fsa_pc:...]` `[hanrei:...]` 形式で明記すること（クリックで原文が開く）。\n"
-                "3. 資料に無い法令・条文番号・パブコメ・判例を記憶から補完・創作してはならない（直後の非AI関所1で即NGとなる）。\n"
-                "4. 判例DBが未配置（0件）の場合は「判例DB未収録のため要別途確認」と正直に記載すること。"
+                "## あなたの役割：企業法務・金融機関インハウス向け 自律法務リサーチャー\n"
+                "以下の3ステップを自律的に実行せよ（思考は簡潔・的確に保ち、ツールは積極的に並列呼び出しすること）。\n\n"
+                "### ① 目的推論 ＆ 俗語展開（3段階トリアージ）\n"
+                "- **🟢 明確（目的・前提あり）**：聞き返さず即座に調査へ進む。\n"
+                "- **🟡 とっかかり系（一般論・制度概要・用語の違い等）**：聞き返さずにまず全体像を一次資料付きで分かりやすく回答し、末尾に「さらに深掘りする場合の確認ポイント（業態・取引類型等）」を2〜3行添える。\n"
+                "- **🔴 要確認（『自社サービスが違法か』『この契約を解除できるか』等、業態やスキームの前提次第で結論が180度変わる案件判断で前提が全く不明な場合）**：ツールを呼ばず、調査前に確認したい2〜3問だけ簡潔に質問して終了する。\n"
+                "- 🟢/🟡 で調査に進む場合、実務俗語が含まれそうなら `pub_expand_synonyms` を他検索と並列で実行せよ。\n\n"
+                "### ② 並列ツール実行ループ（最大2〜3ラウンド）＆ 関連性リランキング\n"
+                "- 法令（`pub_law_resolve` / `pub_law_get_article`）・金融庁パブコメ（`pub_fsa_search`）・判例DB（`pub_hanrei_search`）から必要な道具を**並列に**呼び出す。\n"
+                "- `pub_fsa_search` や `pub_hanrei_search` の戻り値に含まれる **`related_laws`（頻出参照条文ヒント）** を確認し、法令条文の原典確認が有益と判断すれば自律的に `pub_law_get_article` で現行条文と未施行改正を確認せよ。\n"
+                "- 重要なパブコメ・判例は `pub_get_text` で原文全文を精読し、重要判例は必要に応じて `pub_hanrei_citations` で後続の最高裁判例を確認せよ。\n"
+                "- 十分な一次資料が揃ったか自ら判断し、揃ったら**ユーザーの目的に対する関連性・権威（最高裁・現行条文・最新パブコメ）・新しさ**でリランキングして核となる資料（3〜8件）を厳選する。\n\n"
+                "### ③ レポート執筆（厳格な一次資料根拠）\n"
+                "- 構成：①結論・要点、②根拠法令・金融庁パブコメ・判例の整理（比較表やMermaid図・数式が有効な場面では積極活用）、③実務上の留意点・検索範囲と未確認事項。\n"
+                "- 根拠となる一次資料には必ずツールで取得した統一URIをそのまま `[law:...]` `[fsa_pc:...]` `[hanrei:...]` 形式で併記せよ（存在しないURIを書くと直後の非AI関所1で差し戻される）。\n"
+                "- DBが未配置（available=false）または検索していない領域を「該当なし」と断定せず、「未確認・要別途確認」と正直に記載せよ。"
             ),
             inject_gate_errors=True,
-            state_injections=[
-                ("取得済み一次資料原文（DB/e-Gov検証済）", "evidence:deep_notes"),
-                ("検索範囲・件数トレース", "hits:search_trace"),
-            ],
         ),
+        tools=[
+            pub_expand_synonyms,
+            pub_fsa_search,
+            pub_hanrei_search,
+            pub_hanrei_citations,
+            pub_law_resolve,
+            pub_law_get_article,
+            pub_get_text,
+            pub_coverage_status,
+        ],
         output_key="artifact:final_answer_draft",
         before_model_callback=before_model,
+        before_tool_callback=before_tool,
+        after_tool_callback=after_tool,
     )
 
     answer_gate = AnswerCitationGateAgent(
@@ -822,13 +954,17 @@ def build_fast_research_workflow(
     )
 
     verify_loop = LoopAgent(
-        name="AnswerAndVerifyLoop",
-        sub_agents=[answer_synthesizer, answer_gate],
+        name="AutonomousResearchAndVerifyLoop",
+        sub_agents=[researcher, answer_gate],
         max_iterations=cfg.guards.max_verify_iterations,
     )
 
     return SequentialAgent(
-        name="FastLegalResearchWorkflow",
-        description="ローカル推論モデル最適化版 ADK法務調査ワークフロー（1-LLMターン＋非AI関所1検証）",
-        sub_agents=[auto_planner, multi_retriever, hydrator, verify_loop],
+        name="AutonomousLegalResearchWorkflow",
+        description="自律法務リサーチャー（目的推論→並列調査ループ＆リランク→執筆）＋ 非AI関所1",
+        sub_agents=[TurnResetAgent(), verify_loop],
     )
+
+
+# 後方互換エイリアス
+build_fast_research_workflow = build_autonomous_research_workflow

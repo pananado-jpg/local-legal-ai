@@ -167,6 +167,26 @@ class FsaPcAdapter:
                         "snippet": ans_clip[:180],
                     }
                 )
+            # ヒットしたQ&Aに紐づく頻出法令・条文ヒント（AIが自律的にe-Govを確認するか判断するためのメタ情報）
+            related_laws: list[dict[str, Any]] = []
+            matched_qids = [it["qa_id"] for it in items[:20]]
+            if matched_qids:
+                try:
+                    ph = ",".join("?" for _ in matched_qids)
+                    rl_rows = con.execute(
+                        f"SELECT s.law_id, coalesce(l.title, s.law_title) AS law_title, s.article, count(*) AS cnt "
+                        f"FROM statute_ref s LEFT JOIN law l USING (law_id) "
+                        f"WHERE s.qa_id IN ({ph}) AND s.law_id IS NOT NULL "
+                        f"GROUP BY s.law_id, s.article ORDER BY cnt DESC LIMIT 4",
+                        matched_qids,
+                    ).fetchall()
+                    related_laws = [
+                        {"law_id": x["law_id"], "law_title": x["law_title"], "article": x["article"], "count": x["cnt"]}
+                        for x in rl_rows
+                    ]
+                except sqlite3.OperationalError:
+                    pass
+
             cov = self.coverage()
             cov_note = f"fsa_pc_DB 収録 {cov.get('cases')}案件 / {cov.get('qa_total')}Q&A ({cov.get('oldest')}〜{cov.get('newest')})"
             return {
@@ -178,6 +198,7 @@ class FsaPcAdapter:
                 "has_more": (offset + len(items)) < total,
                 "expanded": expanded_log,
                 "items": items,
+                "related_laws": related_laws,
                 "coverage_note": cov_note,
             }
 

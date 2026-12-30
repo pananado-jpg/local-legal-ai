@@ -25,8 +25,8 @@ def make_before_model_guard(cfg: RuntimeConfig):
     return _before_model
 
 
-def make_before_tool_guard(cfg: RuntimeConfig):
-    """外部系ツールへ機密固有名詞が漏れようとした場合に即ブロックする。"""
+def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 14):
+    """外部系ツールへの機密固有名詞漏洩ブロック＋ローカルLLM無限ツール呼び出し防止ガード。"""
     blocked = [t for t in cfg.guards.blocked_private_terms if t]
 
     def _before_tool(tool: BaseTool, args: dict[str, Any], tool_context: ToolContext) -> dict[str, Any] | None:
@@ -38,6 +38,14 @@ def make_before_tool_guard(cfg: RuntimeConfig):
                     "blocked": True,
                     "error": f"[関所3 固有名詞検出ブロック] 外部検索クエリに機密語 {found} が含まれています。一般論へ置き換えてください。",
                 }
+        cnt = int(tool_context.state.get("research:tool_calls") or 0) + 1
+        tool_context.state["research:tool_calls"] = cnt
+        tool_context.state["research:used_tools"] = True
+        if cnt > max_tool_calls:
+            return {
+                "blocked": True,
+                "error": f"ツール呼び出し上限({max_tool_calls}回)に達しました。これまでに取得した一次資料のみで回答を執筆してください。",
+            }
         return None
 
     return _before_tool

@@ -8,7 +8,7 @@
   <link rel="icon" type="image/svg+xml" href="/static/icon-brand.svg" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="/static/vendor/katex.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=17" />
+  <link rel="stylesheet" href="/static/styles.css?v=18" />
   <script defer src="/static/vendor/marked.min.js"></script>
   <script defer src="/static/vendor/purify.min.js"></script>
   <script defer src="/static/vendor/katex.min.js"></script>
@@ -51,10 +51,15 @@
       <aside class="pane pane-left" id="pane-left">
         <div class="pane-header">
           <span class="pane-title">履歴</span>
-          <button id="btn-new-session" class="btn-primary-sm">
-            <svg class="ico ico-xs" aria-hidden="true"><use href="/static/icons.svg#ico-plus"></use></svg>
-            <span>新規</span>
-          </button>
+          <div class="pane-header-actions">
+            <button id="btn-refresh-sessions" class="icon-btn-sm" type="button" title="履歴と開いているセッションを最新に同期">
+              <svg class="ico ico-xs" aria-hidden="true"><use href="/static/icons.svg#ico-refresh"></use></svg>
+            </button>
+            <button id="btn-new-session" class="btn-primary-sm">
+              <svg class="ico ico-xs" aria-hidden="true"><use href="/static/icons.svg#ico-plus"></use></svg>
+              <span>新規</span>
+            </button>
+          </div>
         </div>
 
         <div class="pane-scroll">
@@ -70,6 +75,11 @@
           <div class="center-header-title">
             <span class="pane-title" id="active-session-title">新規調査</span>
             <span class="gate-pill" id="gate-status-pill">待機中</span>
+          </div>
+          <div class="pane-header-actions">
+            <button id="btn-reload-active" class="icon-btn-sm hidden" type="button" title="このセッションを最新状態に再読込">
+              <svg class="ico ico-xs" aria-hidden="true"><use href="/static/icons.svg#ico-refresh"></use></svg>
+            </button>
           </div>
         </div>
 
@@ -94,6 +104,10 @@
                 <option value="newest">新しい順</option>
                 <option value="oldest">古い順</option>
               </select>
+              <button type="button" id="btn-stop" class="btn-stop hidden" title="このセッションの実行を停止">
+                <svg class="ico ico-xs" aria-hidden="true"><use href="/static/icons.svg#ico-stop"></use></svg>
+                <span>停止</span>
+              </button>
               <button type="submit" id="btn-send" class="btn-primary">
                 <span>送信</span>
                 <svg class="ico ico-xs" aria-hidden="true"><use href="/static/icons.svg#ico-send"></use></svg>
@@ -166,6 +180,8 @@
     </div>
   </div>
 
-  <script defer src="/static/app.js?v=17"></script>
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script defer src="/static/app.js?v=18"></script>
 </body>
 </html>

@@ -514,6 +514,24 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
 
         return EventSourceResponse(_reattach_gen())
 
+    @app.post("/api/sessions/{session_id}/cancel")
+    async def cancel_session_job(session_id: str) -> dict[str, Any]:
+        """実行中の調査ジョブだけを安全に停止する（セッション履歴は消さない）。"""
+        _validate_session_id(session_id)
+        if session_id not in sessions:
+            raise HTTPException(status_code=404, detail="session_not_found")
+        cancelled = False
+        for task in list(active_jobs.pop(session_id, ())):
+            task.cancel()
+            cancelled = True
+        job = session_jobs.pop(session_id, None)
+        if job:
+            job["running"] = False
+            for q in list(job.get("subscribers") or ()):
+                q.put_nowait(None)
+            cancelled = True
+        return {"cancelled": cancelled, "session_id": session_id}
+
     @app.delete("/api/sessions/{session_id}")
     async def delete_session(session_id: str) -> dict[str, Any]:
         _validate_session_id(session_id)

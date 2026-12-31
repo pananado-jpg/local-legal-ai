@@ -4,12 +4,110 @@ const state = {
   mode: "direct", // "direct" | "adk"
   sort: "relevance", // "relevance" | "newest" | "oldest"
   activeSessionId: null,
+  activeUpdatedAt: null,
+  activeMessageCount: 0,
   sessions: [],
   statusData: null,
   knownSchemes: ["law", "fsa_pc", "hanrei"],
   liveRuns: new Map(), // sessionId -> { controller, steps: Map, thoughtText, answerText, startedAt, autoCollapsed, thinkElapsedSec }
+  drafts: new Map(), // sessionId | "__new__" -> unsent textarea text
+  unreadDone: new Set(), // background sessions that completed while viewing another session
+  confirmDeleteSid: null,
+  confirmDeleteTimer: null,
   uiClockTimer: null,
+  syncPollTimer: null,
+  lastViewerText: "",
 };
+
+const DRAFT_NEW_KEY = "__new__";
+const STORAGE_ACTIVE_SID = "local_legal_ai_active_sid";
+const STORAGE_THEME = "local_legal_ai_theme";
+
+function showToast(message, kind = "info") {
+  const wrap = $("toast-container");
+  if (!wrap) return;
+  const el = document.createElement("div");
+  el.className = `toast toast-${kind}`;
+  el.textContent = message;
+  wrap.appendChild(el);
+  requestAnimationFrame(() => el.classList.add("show"));
+  setTimeout(() => {
+    el.classList.remove("show");
+    setTimeout(() => el.remove(), 220);
+  }, 2400);
+}
+
+async function copyToClipboard(text, label = "コピーしました") {
+  const content = String(text || "").trim();
+  if (!content) return;
+  try {
+    await navigator.clipboard.writeText(content);
+    showToast(label, "ok");
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = content;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+    showToast(label, "ok");
+  }
+}
+
+function autoResizeComposer() {
+  const inp = $("chat-input");
+  if (!inp) return;
+  inp.style.height = "auto";
+  inp.style.height = `${Math.min(Math.max(inp.scrollHeight, 44), 168)}px`;
+}
+
+function saveCurrentDraft() {
+  const inp = $("chat-input");
+  if (!inp) return;
+  const key = state.activeSessionId || DRAFT_NEW_KEY;
+  if (inp.value) state.drafts.set(key, inp.value);
+  else state.drafts.delete(key);
+}
+
+function restoreDraftFor(sessionId) {
+  const inp = $("chat-input");
+  if (!inp) return;
+  const key = sessionId || DRAFT_NEW_KEY;
+  inp.value = state.drafts.get(key) || "";
+  autoResizeComposer();
+}
+
+function persistActiveSessionPointer(sessionId) {
+  try {
+    if (sessionId) {
+      sessionStorage.setItem(STORAGE_ACTIVE_SID, sessionId);
+      if (location.hash !== `#s=${sessionId}`) {
+        history.replaceState(null, "", `#s=${encodeURIComponent(sessionId)}`);
+      }
+    } else {
+      sessionStorage.removeItem(STORAGE_ACTIVE_SID);
+      if (location.hash) {
+        history.replaceState(null, "", location.pathname + location.search);
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function getInitialSessionIdFromLocation() {
+  const m = /^#s=(S-[0-9a-f]{8,32})$/.exec(location.hash || "");
+  if (m) return m[1];
+  try {
+    const saved = sessionStorage.getItem(STORAGE_ACTIVE_SID);
+    if (saved && /^S-[0-9a-f]{8,32}$/.test(saved)) return saved;
+  } catch {
+    // ignore
+  }
+  return null;
+}
 
 const SORT_LABELS = {
   relevance: "関連度順",
@@ -318,7 +416,7 @@ function switchMobilePane(targetId) {
 }
 
 async function fetchStatus() {
-  const res = await fetch("/api/status");
+  const res = await fetch("/api/status", { cache: "no-store" });
   if (!res.ok) return;
   const data = await res.json();
   state.statusData = data;
@@ -465,8 +563,33 @@ function isSessionRunning(sessionId) {
 
 function syncComposerState() {
   const running = isSessionRunning(state.activeSessionId);
-  const btn = $("btn-send");
-  if (btn) btn.disabled = running;
+  const btnSend = $("btn-send");
+  const btnStop = $("btn-stop");
+  const btnReload = $("btn-reload-active");
+  if (btnSend) {
+    btnSend.disabled = running;
+    btnSend.classList.toggle("hidden", running);
+  }
+  if (btnStop) {
+    btnStop.classList.toggle("hidden", !running);
+  }
+  if (btnReload) {
+    btnReload.classList.toggle("hidden", !state.activeSessionId);
+  }
+}
+
+async function stopActiveSession() {
+  const sid = state.activeSessionId;
+  if (!sid || !isSessionRunning(sid)) return;
+  abortSessionStream(sid);
+  try {
+    await fetch(`/api/sessions/${encodeURIComponent(sid)}/cancel`, { method: "POST" });
+  } catch {
+    // ignore
+  }
+  renderActiveRunOverlay(sid);
+  showToast("実行を停止しました", "info");
+  await loadSession(sid, { preserveScroll: true });
 }
 
 function ensureUiClockLoop() {
@@ -617,12 +740,17 @@ function updateGatePill(gateStatus) {
 }
 
 function startDraftSession() {
+  saveCurrentDraft();
   // Never abort running background sessions when starting a new parallel session!
   state.activeSessionId = null;
+  state.activeUpdatedAt = null;
+  state.activeMessageCount = 0;
+  persistActiveSessionPointer(null);
   $("active-session-title").textContent = "新規調査";
   updateGatePill(null);
   renderMessages([]);
   renderActiveRunOverlay(null);
+  restoreDraftFor(null);
   document.querySelectorAll(".session-item.active").forEach((el) => el.classList.remove("active"));
   switchMobilePane("pane-center");
   const inp = $("chat-input");
@@ -638,25 +766,44 @@ async function createSession(title = "新規法務調査") {
   if (!res.ok) throw new Error(`セッション作成に失敗しました (HTTP ${res.status})`);
   const rec = await res.json();
   state.activeSessionId = rec.session_id;
+  state.activeUpdatedAt = rec.updated_at;
+  state.activeMessageCount = 0;
+  persistActiveSessionPointer(rec.session_id);
   $("active-session-title").textContent = rec.title;
   return rec;
 }
 
+function requestDeleteSession(sessionId) {
+  if (state.confirmDeleteSid === sessionId) {
+    if (state.confirmDeleteTimer) clearTimeout(state.confirmDeleteTimer);
+    state.confirmDeleteSid = null;
+    deleteSession(sessionId);
+    return;
+  }
+  state.confirmDeleteSid = sessionId;
+  if (state.confirmDeleteTimer) clearTimeout(state.confirmDeleteTimer);
+  state.confirmDeleteTimer = setTimeout(() => {
+    state.confirmDeleteSid = null;
+    renderSessionList();
+  }, 3000);
+  renderSessionList();
+}
+
 async function deleteSession(sessionId) {
   abortSessionStream(sessionId);
+  state.drafts.delete(sessionId);
+  state.unreadDone.delete(sessionId);
   await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+  showToast("セッションを削除しました", "info");
   if (state.activeSessionId === sessionId) {
     startDraftSession();
   }
   await refreshSessions();
 }
 
-async function refreshSessions() {
-  const res = await fetch("/api/sessions?non_empty=true");
-  if (!res.ok) return;
-  const data = await res.json();
-  state.sessions = data.sessions || [];
+function renderSessionList() {
   const box = $("session-list");
+  if (!box) return;
   if (!state.sessions.length) {
     box.innerHTML = `<div class="status-card muted">質問を送信すると、ここに履歴が保存されます</div>`;
     return;
@@ -665,14 +812,20 @@ async function refreshSessions() {
     .map((s) => {
       const safeSid = escapeHtml(s.session_id);
       const running = Boolean(s.running || state.liveRuns.has(s.session_id));
-      const runBadge = running ? `<span class="session-running-tag"><span class="pulse-dot"></span>実行中</span>` : "";
+      const isUnread = !running && state.unreadDone.has(s.session_id);
+      const isConfirming = state.confirmDeleteSid === s.session_id;
+      const runBadge = running
+        ? `<span class="session-running-tag"><span class="pulse-dot"></span>実行中</span>`
+        : isUnread
+          ? `<span class="session-done-tag"><span class="done-dot"></span>完了</span>`
+          : "";
       return `
       <div class="session-row">
         <button type="button" class="session-item ${s.session_id === state.activeSessionId ? "active" : ""}" data-sid="${safeSid}">
           <div class="session-item-title">${escapeHtml(s.title)}</div>
           <div class="session-item-meta">${runBadge}<span>${s.message_count}件・${escapeHtml(formatLocalTime(s.updated_at))}</span></div>
         </button>
-        <button type="button" class="session-del-btn" data-del-sid="${safeSid}" title="削除">${ico("close", "ico-xs")}</button>
+        <button type="button" class="session-del-btn ${isConfirming ? "confirming" : ""}" data-del-sid="${safeSid}" title="${isConfirming ? "もう一度クリックで削除" : "削除"}">${isConfirming ? "削除?" : ico("close", "ico-xs")}</button>
       </div>
     `;
     })
@@ -683,29 +836,109 @@ async function refreshSessions() {
   box.querySelectorAll(".session-del-btn").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
-      deleteSession(btn.dataset.delSid);
+      requestDeleteSession(btn.dataset.delSid);
     });
   });
 }
 
-async function loadSession(sessionId) {
-  // Never abort running background sessions when switching!
-  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
-  if (!res.ok) return;
+async function refreshSessions() {
+  const prevById = new Map(state.sessions.map((s) => [s.session_id, s]));
+  const res = await fetch("/api/sessions?non_empty=true", { cache: "no-store" });
+  if (!res.ok) return null;
+  const data = await res.json();
+  state.sessions = data.sessions || [];
+
+  // Detect background sessions that transitioned from running -> completed on another tab/device
+  for (const s of state.sessions) {
+    const prev = prevById.get(s.session_id);
+    if (prev && prev.running && !s.running && s.session_id !== state.activeSessionId) {
+      state.unreadDone.add(s.session_id);
+    }
+  }
+  renderSessionList();
+  return state.sessions;
+}
+
+async function loadSession(sessionId, opts = {}) {
+  const { preserveScroll = false, silent = false } = opts;
+  const switching = state.activeSessionId !== sessionId;
+  if (switching) {
+    saveCurrentDraft();
+  }
+  const feed = $("chat-feed");
+  const prevScrollTop = preserveScroll && feed ? feed.scrollTop : 0;
+
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { cache: "no-store" });
+  if (!res.ok) {
+    if (!silent) showToast("セッションが見つかりません", "warn");
+    return false;
+  }
   const rec = await res.json();
   state.activeSessionId = rec.session_id;
+  state.activeUpdatedAt = rec.updated_at;
+  state.activeMessageCount = (rec.messages || []).length;
+  state.unreadDone.delete(rec.session_id);
+  persistActiveSessionPointer(rec.session_id);
+
   $("active-session-title").textContent = rec.title;
   const lastAssistant = [...(rec.messages || [])].reverse().find((m) => m.role === "assistant");
   updateGatePill(lastAssistant ? lastAssistant.gate_status : null);
-  renderMessages(rec.messages || []);
+  renderMessages(rec.messages || [], { skipScroll: preserveScroll });
+  if (preserveScroll && feed) {
+    feed.scrollTop = prevScrollTop;
+  }
+  if (switching) {
+    restoreDraftFor(rec.session_id);
+  }
   if (rec.running && !state.liveRuns.has(rec.session_id)) {
-    // Re-attach to an in-flight server job (e.g. after page reload)
     attachToRunningSession(rec.session_id);
   } else {
     renderActiveRunOverlay(rec.session_id);
   }
-  await refreshSessions();
-  switchMobilePane("pane-center");
+  renderSessionList();
+  if (!silent) switchMobilePane("pane-center");
+  return true;
+}
+
+async function syncLatest({ forceActive = false, showFeedback = false } = {}) {
+  const btnSide = $("btn-refresh-sessions");
+  const btnTop = $("btn-reload-active");
+  if (showFeedback) {
+    if (btnSide) btnSide.classList.add("spinning");
+    if (btnTop) btnTop.classList.add("spinning");
+  }
+  try {
+    const list = await refreshSessions();
+    if (!list) return;
+    if (state.activeSessionId) {
+      const serverMeta = list.find((s) => s.session_id === state.activeSessionId);
+      const changedOnServer =
+        serverMeta &&
+        (serverMeta.updated_at !== state.activeUpdatedAt ||
+          serverMeta.message_count !== state.activeMessageCount ||
+          (serverMeta.running && !state.liveRuns.has(state.activeSessionId)));
+      if (forceActive || (changedOnServer && !state.liveRuns.has(state.activeSessionId))) {
+        await loadSession(state.activeSessionId, { preserveScroll: true, silent: true });
+      }
+    }
+    if (showFeedback) {
+      showToast("最新状態に同期しました", "ok");
+    }
+  } finally {
+    if (btnSide) btnSide.classList.remove("spinning");
+    if (btnTop) btnTop.classList.remove("spinning");
+  }
+}
+
+function startBackgroundSyncLoop() {
+  if (state.syncPollTimer) return;
+  state.syncPollTimer = setInterval(() => {
+    if (document.hidden) return;
+    const anyServerRunning = state.sessions.some((s) => s.running);
+    if (state.liveRuns.size > 0 || anyServerRunning) {
+      syncLatest({ forceActive: false, showFeedback: false });
+    }
+  }, 4000);
 }
 
 function buildHighlightTerms(query, synonymsExpanded = []) {
@@ -1055,7 +1288,8 @@ function attachDirectSearchControls(card, msg) {
   renderControls();
 }
 
-function appendMessageElement(msg) {
+function appendMessageElement(msg, opts = {}) {
+  const { skipScroll = false } = opts;
   const feed = $("chat-feed");
   const welcome = feed.querySelector(".welcome-hero, .welcome-box");
   if (welcome) welcome.remove();
@@ -1105,10 +1339,14 @@ function appendMessageElement(msg) {
              }
            </div>`
         : "";
+    card.dataset.rawText = msg.text || "";
     card.innerHTML = `
       <div class="msg-role">
         <span class="with-ico">${msg.mode === "adk" ? `${ico("agent", "ico-xs")}<span>AI調査</span>` : `${ico("flash", "ico-xs")}<span>高速調査</span>`}</span>
-        <span>${escapeHtml(formatLocalTime(msg.at))}</span>
+        <span class="msg-role-right">
+          <button type="button" class="msg-copy-btn" title="回答テキストをコピー">${ico("copy", "ico-xs")}</button>
+          <span>${escapeHtml(formatLocalTime(msg.at))}</span>
+        </span>
       </div>
       ${gateWarnHtml}
       ${thoughtHtml}
@@ -1120,16 +1358,19 @@ function appendMessageElement(msg) {
 
   feed.appendChild(card);
   renderMermaidDiagrams(card);
-  if (msg.role === "assistant") {
-    requestAnimationFrame(() => {
-      card.scrollIntoView({ behavior: "smooth", block: "start" });
-    });
-  } else {
-    feed.scrollTop = feed.scrollHeight;
+  if (!skipScroll) {
+    if (msg.role === "assistant") {
+      requestAnimationFrame(() => {
+        card.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+    } else {
+      feed.scrollTop = feed.scrollHeight;
+    }
   }
 }
 
-function renderMessages(messages) {
+function renderMessages(messages, opts = {}) {
+  const { skipScroll = false } = opts;
   const feed = $("chat-feed");
   feed.innerHTML = "";
   if (!messages.length) {
@@ -1143,7 +1384,10 @@ function renderMessages(messages) {
     });
     return;
   }
-  for (const m of messages) appendMessageElement(m);
+  for (const m of messages) appendMessageElement(m, { skipScroll: true });
+  if (!skipScroll) {
+    feed.scrollTop = feed.scrollHeight;
+  }
 }
 
 async function openViewer(uri) {
@@ -1411,6 +1655,11 @@ async function consumeSessionSse(streamSessionId, fetchPromise, run, originalQue
             if (liveCard) liveCard.remove();
             appendMessageElement(payload);
             updateGatePill(payload.gate_status);
+            state.activeMessageCount += 1;
+            if (payload.at) state.activeUpdatedAt = payload.at;
+          } else {
+            state.unreadDone.add(streamSessionId);
+            showToast("バックグラウンド調査が完了しました", "ok");
           }
         } else if (evName === "viewer_suggest" && payload.uri) {
           if (isCurrent()) openViewer(payload.uri);
@@ -1500,6 +1749,10 @@ async function sendQuery(text) {
   state.liveRuns.set(streamSessionId, run);
 
   $("chat-input").value = "";
+  autoResizeComposer();
+  state.drafts.delete(streamSessionId);
+  state.drafts.delete(DRAFT_NEW_KEY);
+  state.activeMessageCount += 1;
   switchMobilePane("pane-center");
   appendMessageElement({ role: "user", text: q, at: new Date().toISOString() });
   renderActiveRunOverlay(streamSessionId);
@@ -1529,6 +1782,9 @@ function closeStatusModal() {
 
 function initEvents() {
   $("btn-new-session").addEventListener("click", () => startDraftSession());
+  $("btn-refresh-sessions").addEventListener("click", () => syncLatest({ forceActive: true, showFeedback: true }));
+  $("btn-reload-active").addEventListener("click", () => syncLatest({ forceActive: true, showFeedback: true }));
+  $("btn-stop").addEventListener("click", () => stopActiveSession());
   $("btn-open-status").addEventListener("click", () => openStatusModal());
   $("btn-close-status").addEventListener("click", () => closeStatusModal());
   $("btn-refresh-status").addEventListener("click", () => fetchStatus());
@@ -1540,7 +1796,13 @@ function initEvents() {
   });
   $("theme-toggle").addEventListener("click", () => {
     const root = document.documentElement;
-    root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
+    const next = root.dataset.theme === "dark" ? "light" : "dark";
+    root.dataset.theme = next;
+    try {
+      localStorage.setItem(STORAGE_THEME, next);
+    } catch {
+      // ignore
+    }
     renderMermaidDiagrams($("chat-feed"));
   });
 
@@ -1552,14 +1814,14 @@ function initEvents() {
     state.sort = e.target.value;
   });
 
-  const openUriBtn = $("btn-open-uri");
-  if (openUriBtn) {
-    openUriBtn.addEventListener("click", () => openViewer($("direct-uri-input").value.trim()));
-  }
-
   $("chat-form").addEventListener("submit", (e) => {
     e.preventDefault();
     sendQuery($("chat-input").value);
+  });
+
+  $("chat-input").addEventListener("input", () => {
+    autoResizeComposer();
+    saveCurrentDraft();
   });
 
   $("chat-input").addEventListener("keydown", (e) => {
@@ -1573,8 +1835,23 @@ function initEvents() {
     btn.addEventListener("click", () => switchMobilePane(btn.dataset.target));
   });
 
-  // S-5: Single delegated click handler for all URI chips & Q&A hit cards inside #chat-feed
+  // Auto-sync latest session state whenever user returns to this tab/window
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) syncLatest({ forceActive: false, showFeedback: false });
+  });
+  window.addEventListener("focus", () => {
+    syncLatest({ forceActive: false, showFeedback: false });
+  });
+
+  // S-5: Single delegated click handler for all URI chips, Q&A hit cards, and copy buttons inside #chat-feed
   $("chat-feed").addEventListener("click", (e) => {
+    const copyBtn = e.target.closest(".msg-copy-btn");
+    if (copyBtn) {
+      e.stopPropagation();
+      const card = copyBtn.closest(".msg-card");
+      copyToClipboard(card?.dataset.rawText || card?.querySelector(".msg-body")?.innerText || "", "回答をコピーしました");
+      return;
+    }
     const chip = e.target.closest(".uri-chip");
     if (chip && chip.dataset.uri) {
       e.stopPropagation();
@@ -1591,7 +1868,21 @@ function initEvents() {
 }
 
 (async function boot() {
+  try {
+    const savedTheme = localStorage.getItem(STORAGE_THEME);
+    if (savedTheme === "light" || savedTheme === "dark") {
+      document.documentElement.dataset.theme = savedTheme;
+    }
+  } catch {
+    // ignore
+  }
   initEvents();
   await Promise.all([fetchStatus(), refreshSessions()]);
-  startDraftSession();
+  const initialSid = getInitialSessionIdFromLocation();
+  if (initialSid && (await loadSession(initialSid, { silent: true }))) {
+    // Restored last active session seamlessly across reloads
+  } else {
+    startDraftSession();
+  }
+  startBackgroundSyncLoop();
 })();

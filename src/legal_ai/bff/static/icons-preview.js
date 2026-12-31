@@ -4,7 +4,7 @@ const ICONS = [
   "shield", "check", "warn", "info", "think", "link",
   "pin", "plus", "close", "settings", "theme", "send",
   "sort", "up", "history", "chat", "doc", "refresh",
-  "search", "database",
+  "search", "database", "copy", "stop",
 ];
 
 document.getElementById("grid").innerHTML = ICONS.map(

@@ -223,4 +223,15 @@
     <rect x="4" y="10" width="16" height="4.2" rx="2.1" fill="currentColor" fill-opacity="0.62"/>
     <rect x="4" y="15.5" width="16" height="4.2" rx="2.1" fill="currentColor" fill-opacity="0.32"/>
   </symbol>
+
+  <!-- 33. Copy: Offset flat sheets -->
+  <symbol id="ico-copy" viewBox="0 0 24 24">
+    <rect x="8.5" y="4" width="11" height="13" rx="2" fill="currentColor" fill-opacity="0.28"/>
+    <rect x="4.5" y="7.5" width="11" height="13" rx="2" fill="currentColor"/>
+  </symbol>
+
+  <!-- 34. Stop: Flat rounded square -->
+  <symbol id="ico-stop" viewBox="0 0 24 24">
+    <rect x="5.5" y="5.5" width="13" height="13" rx="2.6" fill="currentColor"/>
+  </symbol>
 </svg>

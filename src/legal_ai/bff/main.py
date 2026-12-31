@@ -43,7 +43,7 @@ _CSP_HEADER = (
 
 class QuickSearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=4000)
-    sources: list[str] = Field(default_factory=lambda: ["fsa_pc", "law", "hanrei"])
+    sources: list[str] = Field(default_factory=lambda: ["law", "fsa_gl", "fsa_qa", "fsa_pc", "hanrei"])
     category: str | None = None
     outcome_tag: str | None = None
     date_from: str | None = None
@@ -378,7 +378,83 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     )
             return out, egov_errs
 
-        fsa_res, hanrei_res, (law_items, egov_errors) = await asyncio.gather(_fsa(), _hanrei(), _laws())
+        async def _fsa_gl() -> dict[str, Any]:
+            if "fsa_gl" not in sources:
+                return {
+                    "available": False,
+                    "total": 0,
+                    "items": [],
+                    "note": "source_excluded",
+                }
+            use_kw = search_words if not (law_refs and len(tokens) <= 1) else None
+            r = await asyncio.to_thread(
+                svc.search_fsa_gl,
+                actor="ui_direct",
+                matter_id=matter_id,
+                session_id=session_id,
+                keywords=use_kw,
+                law_id=primary_law_id if not use_kw else None,
+                article=primary_article if not use_kw else None,
+                limit=limit,
+                offset=offset,
+                sort=sort,
+            )
+            if r.get("available") and r.get("total", 0) == 0 and primary_law_id:
+                r = await asyncio.to_thread(
+                    svc.search_fsa_gl,
+                    actor="ui_direct",
+                    matter_id=matter_id,
+                    session_id=session_id,
+                    law_id=primary_law_id,
+                    article=primary_article,
+                    limit=limit,
+                    offset=offset,
+                    sort=sort,
+                )
+            return r
+
+        async def _fsa_qa() -> dict[str, Any]:
+            if "fsa_qa" not in sources:
+                return {
+                    "available": False,
+                    "total": 0,
+                    "items": [],
+                    "note": "source_excluded",
+                }
+            use_kw = search_words if not (law_refs and len(tokens) <= 1) else None
+            r = await asyncio.to_thread(
+                svc.search_fsa_qa,
+                actor="ui_direct",
+                matter_id=matter_id,
+                session_id=session_id,
+                keywords=use_kw,
+                law_id=primary_law_id if not use_kw else None,
+                article=primary_article if not use_kw else None,
+                limit=limit,
+                offset=offset,
+                sort=sort,
+            )
+            if r.get("available") and r.get("total", 0) == 0 and primary_law_id:
+                r = await asyncio.to_thread(
+                    svc.search_fsa_qa,
+                    actor="ui_direct",
+                    matter_id=matter_id,
+                    session_id=session_id,
+                    law_id=primary_law_id,
+                    article=primary_article,
+                    limit=limit,
+                    offset=offset,
+                    sort=sort,
+                )
+            return r
+
+        (
+            fsa_res,
+            fsa_gl_res,
+            fsa_qa_res,
+            hanrei_res,
+            (law_items, egov_errors),
+        ) = await asyncio.gather(_fsa(), _fsa_gl(), _fsa_qa(), _hanrei(), _laws())
         return {
             "query": raw_q,
             "synonyms_expanded": syn_res["hits"],
@@ -386,6 +462,8 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             "egov_errors": egov_errors,
             "results": {
                 "law": law_items,
+                "fsa_gl": fsa_gl_res,
+                "fsa_qa": fsa_qa_res,
                 "fsa_pc": fsa_res,
                 "hanrei": hanrei_res,
             },
@@ -393,8 +471,12 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
 
     @app.get("/api/status")
     async def api_status() -> dict[str, Any]:
-        fsa_cov = await asyncio.to_thread(svc.fsa_pc.coverage)
-        hanrei_cov = await asyncio.to_thread(svc.hanrei.coverage)
+        fsa_cov, fsa_gl_cov, fsa_qa_cov, hanrei_cov = await asyncio.gather(
+            asyncio.to_thread(svc.fsa_pc.coverage),
+            asyncio.to_thread(svc.fsa_gl.coverage),
+            asyncio.to_thread(svc.fsa_qa.coverage),
+            asyncio.to_thread(svc.hanrei.coverage),
+        )
         llm_probe = (
             await asyncio.to_thread(probe_local_openai_model, runtime_cfg.llm.api_base, 0.8)
             if runtime_cfg.llm.provider == "openai" and runtime_cfg.llm.api_base
@@ -416,6 +498,8 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             "sources": {
                 "schemes": sorted(svc.registry.schemes()),
                 "fsa_pc": fsa_cov,
+                "fsa_gl": fsa_gl_cov,
+                "fsa_qa": fsa_qa_cov,
                 "hanrei": hanrei_cov,
                 "egov": {
                     "available": True,
@@ -831,8 +915,8 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 active_sort = req.sort if req.sort in ("relevance", "newest", "oldest") else "relevance"
                 q_res = await _run_quick_search(
                     query=req.message,
-                    sources=["fsa_pc", "law", "hanrei"],
-                    limit=20,
+                    sources=["law", "fsa_gl", "fsa_qa", "fsa_pc", "hanrei"],
+                    limit=15,
                     offset=0,
                     sort=active_sort,
                     matter_id=req.matter_id,
@@ -860,8 +944,12 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 )
 
                 law_items = q_res["results"]["law"]
+                fsa_gl_res = q_res["results"]["fsa_gl"]
+                fsa_qa_res = q_res["results"]["fsa_qa"]
                 fsa_res = q_res["results"]["fsa_pc"]
                 hanrei_res = q_res["results"]["hanrei"]
+                fsa_gl_avail = bool(fsa_gl_res.get("available"))
+                fsa_qa_avail = bool(fsa_qa_res.get("available"))
                 fsa_avail = bool(fsa_res.get("available"))
                 hanrei_avail = bool(hanrei_res.get("available"))
 
@@ -871,8 +959,10 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         "step": "retrieve",
                         "status": "warning" if egov_errors else "done",
                         "label": (
-                            f"Step 2 並列検索完了: e-Gov条文 {len(law_items)}件"
-                            + (f"（エラー{len(egov_errors)}件）" if egov_errors else "")
+                            f"Step 2 並列検索完了: 条文 {len(law_items)}"
+                            + (f"（エラー{len(egov_errors)}）" if egov_errors else "")
+                            + f" / 監督指針 {fsa_gl_res.get('total', 0) if fsa_gl_avail else '未接続'}"
+                            + f" / 公式Q&A {fsa_qa_res.get('total', 0) if fsa_qa_avail else '未接続'}"
                             + f" / パブコメ {fsa_res.get('total', 0) if fsa_avail else '未接続'}"
                             + f" / 判例 {hanrei_res.get('total', 0) if hanrei_avail else '未接続'}"
                         ),
@@ -901,14 +991,44 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         up = f" ※未施行改正 {it['upcoming_count']}件あり" if it.get("upcoming_count") else ""
                         lines.append(f"- **{it['title']}**（施行日: {it.get('as_of') or '?'}{up}） `[{it['uri']}]`")
 
-                fsa_items_shown = (fsa_res.get("items") or [])[:20]
+                fsa_gl_shown = (fsa_gl_res.get("items") or [])[:15]
+                if fsa_gl_avail and fsa_gl_shown:
+                    lines.append(
+                        f"\n#### 2. 監督指針・ガイドライン（全 {fsa_gl_res['total']} 件ヒット / 1〜{len(fsa_gl_shown)} 件表示）"
+                    )
+                    for idx, it in enumerate(fsa_gl_shown, 1):
+                        citations.append(
+                            {
+                                "uri": it["uri"],
+                                "title": it["title"],
+                                "source_type": "fsa_gl",
+                            }
+                        )
+                        lines.append(f"- **{idx}. {it['title']}** `[{it['uri']}]`\n  > {it['snippet'][:180]}…")
+
+                fsa_qa_shown = (fsa_qa_res.get("items") or [])[:15]
+                if fsa_qa_avail and fsa_qa_shown:
+                    lines.append(
+                        f"\n#### 3. 金融庁公式Q&A / FAQ（全 {fsa_qa_res['total']} 件ヒット / 1〜{len(fsa_qa_shown)} 件表示）"
+                    )
+                    for idx, it in enumerate(fsa_qa_shown, 1):
+                        citations.append(
+                            {
+                                "uri": it["uri"],
+                                "title": it["title"],
+                                "source_type": "fsa_qa",
+                            }
+                        )
+                        lines.append(f"- **{idx}. {it['title']}** `[{it['uri']}]`\n  > {it['snippet'][:180]}…")
+
+                fsa_items_shown = (fsa_res.get("items") or [])[:15]
                 if not fsa_avail:
                     lines.append(
-                        f"\n#### 2. 金融庁パブコメDB\n- データベース未接続（{fsa_res.get('note', 'unavailable')}）"
+                        f"\n#### 4. 金融庁パブコメDB\n- データベース未接続（{fsa_res.get('note', 'unavailable')}）"
                     )
                 elif fsa_items_shown:
                     lines.append(
-                        f"\n#### 2. 金融庁パブコメ回答（全 {fsa_res['total']} 件ヒット / 1〜{len(fsa_items_shown)} 件表示）"
+                        f"\n#### 4. 金融庁パブコメ回答（全 {fsa_res['total']} 件ヒット / 1〜{len(fsa_items_shown)} 件表示）"
                     )
                     for idx, it in enumerate(fsa_items_shown, 1):
                         citations.append(
@@ -923,15 +1043,15 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         )
                 else:
                     lines.append(
-                        f"\n#### 2. 金融庁パブコメ回答\n- 該当なし（範囲: {fsa_res.get('coverage_note', '不明')}）"
+                        f"\n#### 4. 金融庁パブコメ回答\n- 該当なし（範囲: {fsa_res.get('coverage_note', '不明')}）"
                     )
 
                 hanrei_items_shown = (hanrei_res.get("items") or [])[:15]
                 if not hanrei_avail:
-                    lines.append(f"\n#### 3. 判例DB\n- データベース未接続（{hanrei_res.get('note', '未配置')}）")
+                    lines.append(f"\n#### 5. 判例DB\n- データベース未接続（{hanrei_res.get('note', '未配置')}）")
                 elif hanrei_items_shown:
                     lines.append(
-                        f"\n#### 3. 関連判例（全 {hanrei_res['total']} 件ヒット / 1〜{len(hanrei_items_shown)} 件表示）"
+                        f"\n#### 5. 関連判例（全 {hanrei_res['total']} 件ヒット / 1〜{len(hanrei_items_shown)} 件表示）"
                     )
                     for idx, it in enumerate(hanrei_items_shown, 1):
                         citations.append(
@@ -974,8 +1094,12 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         "synonyms_expanded": syn_hits,
                         "law": law_items,
                         "egov_errors": egov_errors,
+                        "fsa_gl": fsa_gl_shown,
+                        "fsa_qa": fsa_qa_shown,
                         "fsa_pc": fsa_items_shown,
                         "hanrei": hanrei_items_shown,
+                        "fsa_gl_available": fsa_gl_avail,
+                        "fsa_qa_available": fsa_qa_avail,
                         "fsa_available": fsa_avail,
                         "fsa_note": fsa_res.get("note", ""),
                         "hanrei_available": hanrei_avail,
@@ -985,6 +1109,12 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         "query": req.message,
                         "sort": active_sort,
                         "egov_errors": egov_errors,
+                        "fsa_gl_available": fsa_gl_avail,
+                        "fsa_gl_total": fsa_gl_res.get("total", 0),
+                        "fsa_gl_shown": len(fsa_gl_shown),
+                        "fsa_qa_available": fsa_qa_avail,
+                        "fsa_qa_total": fsa_qa_res.get("total", 0),
+                        "fsa_qa_shown": len(fsa_qa_shown),
                         "fsa_available": fsa_avail,
                         "fsa_note": fsa_res.get("note", ""),
                         "fsa_total": fsa_res.get("total", 0),
@@ -994,6 +1124,8 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         "hanrei_total": hanrei_res.get("total", 0),
                         "hanrei_shown": len(hanrei_items_shown),
                         "law_count": len(law_items),
+                        "fsa_gl_coverage": fsa_gl_res.get("coverage_note", ""),
+                        "fsa_qa_coverage": fsa_qa_res.get("coverage_note", ""),
                         "fsa_coverage": fsa_res.get("coverage_note", ""),
                         "hanrei_coverage": hanrei_res.get("coverage_note", ""),
                     },

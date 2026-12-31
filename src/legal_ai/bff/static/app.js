@@ -8,7 +8,7 @@ const state = {
   activeMessageCount: 0,
   sessions: [],
   statusData: null,
-  knownSchemes: ["law", "fsa_pc", "hanrei"],
+  knownSchemes: ["law", "fsa_gl", "fsa_qa", "fsa_pc", "hanrei"],
   liveRuns: new Map(), // sessionId -> { controller, steps: Map, thoughtText, answerText, startedAt, autoCollapsed, thinkElapsedSec }
   drafts: new Map(), // sessionId | "__new__" -> unsent textarea text
   unreadDone: new Set(), // background sessions that completed while viewing another session
@@ -142,6 +142,8 @@ function formatLocalTime(isoStr) {
 function classifyUri(uri) {
   const scheme = String(uri || "").split(":", 1)[0].toLowerCase();
   if (scheme === "fsa_pc") return "fsa_pc";
+  if (scheme === "fsa_gl") return "fsa_gl";
+  if (scheme === "fsa_qa") return "fsa_qa";
   if (scheme === "hanrei") return "hanrei";
   return "law";
 }
@@ -427,6 +429,8 @@ async function fetchStatus() {
   $("env-badge").textContent = `${data.env} | ${data.llm.allow_external_llm ? "dev" : "local-only"}`;
 
   const fsa = data.sources.fsa_pc;
+  const fsaGl = data.sources.fsa_gl || { available: false };
+  const fsaQa = data.sources.fsa_qa || { available: false };
   const hanrei = data.sources.hanrei;
   const egov = data.sources.egov;
   const llm = data.llm || {};
@@ -440,6 +444,28 @@ async function fetchStatus() {
       </div>
       <div class="status-card-sub">
         ${llm.online ? escapeHtml(llm.active_model || llm.model) : "未起動（高速調査は利用可）"}
+      </div>
+    </div>
+  `);
+  cards.push(`
+    <div class="status-card">
+      <div class="status-card-head">
+        <span>監督指針・ガイドラインDB</span>
+        <span class="${fsaGl.available ? "status-ok" : "status-off"}">${fsaGl.available ? "ONLINE" : "OFFLINE"}</span>
+      </div>
+      <div class="status-card-sub">
+        ${fsaGl.available ? `${Number(fsaGl.docs).toLocaleString()}文書 / ${Number(fsaGl.sections).toLocaleString()}節（最新改訂 ${fsaGl.newest || "?"}）` : (fsaGl.note || "未配置")}
+      </div>
+    </div>
+  `);
+  cards.push(`
+    <div class="status-card">
+      <div class="status-card-head">
+        <span>金融庁公式 Q&amp;A / FAQ DB</span>
+        <span class="${fsaQa.available ? "status-ok" : "status-off"}">${fsaQa.available ? "ONLINE" : "OFFLINE"}</span>
+      </div>
+      <div class="status-card-sub">
+        ${fsaQa.available ? `${Number(fsaQa.docs).toLocaleString()}文書 / ${Number(fsaQa.qa_total).toLocaleString()}問（最新改訂 ${fsaQa.newest || "?"}）` : (fsaQa.note || "未配置")}
       </div>
     </div>
   `);
@@ -495,18 +521,20 @@ async function fetchStatus() {
 function buildWelcomeMetricsHtml() {
   const d = state.statusData;
   const lawCnt = d?.sources?.egov?.laws_master_count ? Number(d.sources.egov.laws_master_count).toLocaleString() : "9,594";
+  const glCnt = d?.sources?.fsa_gl?.sections ? Number(d.sources.fsa_gl.sections).toLocaleString() : null;
+  const qaCnt = d?.sources?.fsa_qa?.qa_total ? Number(d.sources.fsa_qa.qa_total).toLocaleString() : null;
   const fsaCnt = d?.sources?.fsa_pc?.qa_total ? Number(d.sources.fsa_pc.qa_total).toLocaleString() : "34,753";
   const hanCnt = d?.sources?.hanrei?.total ? Number(d.sources.hanrei.total).toLocaleString() : "68,045";
   const llmName = d?.llm?.online ? escapeHtml(d.llm.active_model || d.llm.model) : "STANDBY";
-  return `
-    <span><i class="metric-dot law"></i>法令 <b>${lawCnt}</b></span>
-    <span class="metric-sep">·</span>
-    <span><i class="metric-dot fsa"></i>パブコメ <b>${fsaCnt}</b></span>
-    <span class="metric-sep">·</span>
-    <span><i class="metric-dot hanrei"></i>判例 <b>${hanCnt}</b></span>
-    <span class="metric-sep">·</span>
-    <span><i class="metric-dot llm"></i>${llmName}</span>
-  `;
+  const parts = [
+    `<span><i class="metric-dot law"></i>法令 <b>${lawCnt}</b></span>`,
+    glCnt ? `<span><i class="metric-dot gl"></i>監督指針 <b>${glCnt}</b></span>` : null,
+    qaCnt ? `<span><i class="metric-dot qa"></i>公式Q&amp;A <b>${qaCnt}</b></span>` : null,
+    `<span><i class="metric-dot fsa"></i>パブコメ <b>${fsaCnt}</b></span>`,
+    `<span><i class="metric-dot hanrei"></i>判例 <b>${hanCnt}</b></span>`,
+    `<span><i class="metric-dot llm"></i>${llmName}</span>`,
+  ].filter(Boolean);
+  return parts.join(`<span class="metric-sep">·</span>`);
 }
 
 function setMode(newMode, opts = {}) {
@@ -986,6 +1014,80 @@ function highlightText(text, terms) {
   return html.replace(re, "<mark>$1</mark>");
 }
 
+const GL_ROLE_LABELS = {
+  checkpoints: "主な着眼点",
+  supervision_method: "監督手法・対応",
+  significance: "意義・基本",
+  notes: "留意事項",
+  appendix: "別紙",
+  chapter: "章",
+  topic: "節",
+  section: "項",
+};
+
+function renderFsaGlHitCardsHtml(items, startIndex, hlTerms) {
+  return items
+    .map((it, i) => {
+      const n = startIndex + i;
+      const uri = escapeHtml(it.uri);
+      const roleLbl = GL_ROLE_LABELS[it.node_role] || it.node_role || "";
+      const roleTag = roleLbl ? `<span class="hit-outcome">${escapeHtml(roleLbl)}</span>` : "";
+      const docTag = it.short_title ? `<span class="hit-outcome">${escapeHtml(it.short_title)}</span>` : "";
+      const pgTag = it.page_ref ? `<span class="hit-ref">${escapeHtml(it.page_ref)}</span>` : "";
+      const crumb = highlightText(it.breadcrumb || it.title || "", hlTerms);
+      const snip = highlightText(it.snippet || "", hlTerms);
+      return `
+        <article class="qa-hit-card" data-uri="${uri}" title="${escapeHtml(it.doc_title || it.title || "")}">
+          <div class="qa-hit-head">
+            <span class="hit-num">#${n}</span>
+            ${docTag}
+            ${roleTag}
+            <button type="button" class="uri-chip fsa_gl" data-uri="${uri}">${uri}</button>
+            ${pgTag}
+          </div>
+          <div class="gl-breadcrumb">${crumb}</div>
+          <div class="qa-row qa-a">
+            <span class="qa-badge gl">指針</span>
+            <div class="qa-text">${snip}</div>
+          </div>
+        </article>
+      `;
+    })
+    .join("");
+}
+
+function renderFsaQaHitCardsHtml(items, startIndex, hlTerms) {
+  return items
+    .map((it, i) => {
+      const n = startIndex + i;
+      const uri = escapeHtml(it.uri);
+      const docTag = it.short_title ? `<span class="hit-outcome">${escapeHtml(it.short_title)}</span>` : "";
+      const secTag = it.section_heading ? `<span class="hit-ref">${escapeHtml(it.section_heading)}</span>` : "";
+      const qText = highlightText(it.question_snippet || "", hlTerms);
+      const aText = highlightText(it.answer_snippet || it.snippet || "", hlTerms);
+      return `
+        <article class="qa-hit-card" data-uri="${uri}" title="${escapeHtml(it.doc_title || it.title || "")}">
+          <div class="qa-hit-head">
+            <span class="hit-num">#${n}</span>
+            ${docTag}
+            <span class="hit-date">${escapeHtml(it.orig_no || "")}</span>
+            <button type="button" class="uri-chip fsa_qa" data-uri="${uri}">${uri}</button>
+            ${secTag}
+          </div>
+          <div class="qa-row qa-q">
+            <span class="qa-badge q">Q</span>
+            <div class="qa-text">${qText}</div>
+          </div>
+          <div class="qa-row qa-a">
+            <span class="qa-badge qa">A</span>
+            <div class="qa-text">${aText}</div>
+          </div>
+        </article>
+      `;
+    })
+    .join("");
+}
+
 function renderFsaHitCardsHtml(items, startIndex, hlTerms) {
   return items
     .map((it, i) => {
@@ -1083,6 +1185,12 @@ function attachDirectSearchControls(card, msg) {
     query: meta.query,
     sort: meta.sort || "relevance",
     hlTerms: buildHighlightTerms(meta.query, dr.synonyms_expanded),
+    fsaGlAvailable: Boolean(meta.fsa_gl_available || dr.fsa_gl_available),
+    fsaGlTotal: Number(meta.fsa_gl_total || 0),
+    fsaGlShown: Number(meta.fsa_gl_shown || 0),
+    fsaQaAvailable: Boolean(meta.fsa_qa_available || dr.fsa_qa_available),
+    fsaQaTotal: Number(meta.fsa_qa_total || 0),
+    fsaQaShown: Number(meta.fsa_qa_shown || 0),
     fsaAvailable: meta.fsa_available !== false && dr.fsa_available !== false,
     fsaNote: meta.fsa_note || dr.fsa_note || "",
     fsaTotal: Number(meta.fsa_total || 0),
@@ -1108,7 +1216,7 @@ function attachDirectSearchControls(card, msg) {
   card.appendChild(extraWrap);
   card.appendChild(loadMoreBar);
 
-  const renderInitialDirectBody = (lawItems, fsaItems, hanItems, synHits) => {
+  const renderInitialDirectBody = (lawItems, glItems, qaItems, fsaItems, hanItems, synHits) => {
     let html = "";
     if (synHits && synHits.length) {
       html += `<div class="syn-banner">シソーラス展開: ${synHits
@@ -1116,12 +1224,20 @@ function attachDirectSearchControls(card, msg) {
         .join(" / ")}</div>`;
     }
     html += renderLawCardsHtml(lawItems);
+    if (ctrl.fsaGlAvailable && glItems && glItems.length) {
+      html += `<div class="hit-section-title">監督指針・ガイドライン（全 ${ctrl.fsaGlTotal} 件）</div>`;
+      html += `<div class="qa-hit-list" data-src="fsa_gl">${renderFsaGlHitCardsHtml(glItems, 1, ctrl.hlTerms)}</div>`;
+    }
+    if (ctrl.fsaQaAvailable && qaItems && qaItems.length) {
+      html += `<div class="hit-section-title">金融庁公式 Q&amp;A / FAQ（全 ${ctrl.fsaQaTotal} 件）</div>`;
+      html += `<div class="qa-hit-list" data-src="fsa_qa">${renderFsaQaHitCardsHtml(qaItems, 1, ctrl.hlTerms)}</div>`;
+    }
     if (!ctrl.fsaAvailable) {
       html += `<div class="hit-section-title">金融庁パブコメ Q&amp;A</div><div class="db-warn-note with-ico">${ico("warn", "ico-xs")}<span>データベース未接続（${escapeHtml(ctrl.fsaNote || "未配置")}）</span></div>`;
     } else if (fsaItems && fsaItems.length) {
       html += `<div class="hit-section-title">金融庁パブコメ Q&amp;A（全 ${ctrl.fsaTotal} 件）</div>`;
       html += `<div class="qa-hit-list" data-src="fsa_pc">${renderFsaHitCardsHtml(fsaItems, 1, ctrl.hlTerms)}</div>`;
-    } else {
+    } else if (!glItems?.length && !qaItems?.length && !hanItems?.length) {
       html += `<div class="hit-section-title">金融庁パブコメ Q&amp;A</div><div class="muted-note">該当なし</div>`;
     }
     if (!ctrl.hanreiAvailable) {
@@ -1134,15 +1250,26 @@ function attachDirectSearchControls(card, msg) {
   };
 
   if (msg.direct_results) {
-    renderInitialDirectBody(dr.law || [], dr.fsa_pc || [], dr.hanrei || [], dr.synonyms_expanded || []);
+    renderInitialDirectBody(
+      dr.law || [],
+      dr.fsa_gl || [],
+      dr.fsa_qa || [],
+      dr.fsa_pc || [],
+      dr.hanrei || [],
+      dr.synonyms_expanded || []
+    );
   }
 
   const renderControls = () => {
+    const glRem = Math.max(0, ctrl.fsaGlTotal - ctrl.fsaGlShown);
+    const qaRem = Math.max(0, ctrl.fsaQaTotal - ctrl.fsaQaShown);
     const fsaRem = Math.max(0, ctrl.fsaTotal - ctrl.fsaShown);
     const hanRem = Math.max(0, ctrl.hanreiTotal - ctrl.hanreiShown);
     const countSummary = [
-      ctrl.fsaTotal ? `パブコメ ${ctrl.fsaShown} / ${ctrl.fsaTotal}件` : null,
-      ctrl.hanreiTotal ? `判例 ${ctrl.hanreiShown} / ${ctrl.hanreiTotal}件` : null,
+      ctrl.fsaGlTotal ? `監督指針 ${ctrl.fsaGlShown}/${ctrl.fsaGlTotal}` : null,
+      ctrl.fsaQaTotal ? `公式Q&A ${ctrl.fsaQaShown}/${ctrl.fsaQaTotal}` : null,
+      ctrl.fsaTotal ? `パブコメ ${ctrl.fsaShown}/${ctrl.fsaTotal}` : null,
+      ctrl.hanreiTotal ? `判例 ${ctrl.hanreiShown}/${ctrl.hanreiTotal}` : null,
     ]
       .filter(Boolean)
       .join(" ・ ");
@@ -1174,8 +1301,8 @@ function attachDirectSearchControls(card, msg) {
       });
     }
 
-    if (fsaRem === 0 && hanRem === 0) {
-      if (ctrl.fsaTotal > 0 || ctrl.hanreiTotal > 0) {
+    if (glRem === 0 && qaRem === 0 && fsaRem === 0 && hanRem === 0) {
+      if (ctrl.fsaGlTotal > 0 || ctrl.fsaQaTotal > 0 || ctrl.fsaTotal > 0 || ctrl.hanreiTotal > 0) {
         loadMoreBar.style.display = "flex";
         loadMoreBar.innerHTML = `<span class="with-ico">${ico("check", "ico-xs")}<span>全件表示済み（${escapeHtml(countSummary)}）</span></span>`;
       } else {
@@ -1186,6 +1313,18 @@ function attachDirectSearchControls(card, msg) {
 
     loadMoreBar.style.display = "flex";
     const btns = [];
+    if (glRem > 0) {
+      const nextG = Math.min(20, glRem);
+      btns.push(
+        `<button type="button" class="btn-more" data-src="fsa_gl" data-batch="${nextG}" ${ctrl.loading ? "disabled" : ""}>＋ 監督指針をもっと見る（次${nextG}件 / 残${glRem}件）</button>`
+      );
+    }
+    if (qaRem > 0) {
+      const nextQ = Math.min(20, qaRem);
+      btns.push(
+        `<button type="button" class="btn-more" data-src="fsa_qa" data-batch="${nextQ}" ${ctrl.loading ? "disabled" : ""}>＋ 公式Q&amp;Aをもっと見る（次${nextQ}件 / 残${qaRem}件）</button>`
+      );
+    }
     if (fsaRem > 0) {
       const nextN = Math.min(20, fsaRem);
       btns.push(
@@ -1219,7 +1358,13 @@ function attachDirectSearchControls(card, msg) {
     ctrl.loading = true;
     renderControls();
     try {
-      const offset = src === "fsa_pc" ? ctrl.fsaShown : ctrl.hanreiShown;
+      const offsetMap = {
+        fsa_gl: ctrl.fsaGlShown,
+        fsa_qa: ctrl.fsaQaShown,
+        fsa_pc: ctrl.fsaShown,
+        hanrei: ctrl.hanreiShown,
+      };
+      const offset = offsetMap[src] || 0;
       const res = await fetch("/api/search/quick", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1245,14 +1390,20 @@ function attachDirectSearchControls(card, msg) {
           extraWrap.appendChild(listEl);
         }
         const frag = document.createElement("div");
-        frag.innerHTML =
-          src === "fsa_pc"
-            ? renderFsaHitCardsHtml(items, offset + 1, ctrl.hlTerms)
-            : renderHanreiHitCardsHtml(items, offset + 1, ctrl.hlTerms);
+        if (src === "fsa_gl") frag.innerHTML = renderFsaGlHitCardsHtml(items, offset + 1, ctrl.hlTerms);
+        else if (src === "fsa_qa") frag.innerHTML = renderFsaQaHitCardsHtml(items, offset + 1, ctrl.hlTerms);
+        else if (src === "fsa_pc") frag.innerHTML = renderFsaHitCardsHtml(items, offset + 1, ctrl.hlTerms);
+        else frag.innerHTML = renderHanreiHitCardsHtml(items, offset + 1, ctrl.hlTerms);
         while (frag.firstChild) {
           listEl.appendChild(frag.firstChild);
         }
-        if (src === "fsa_pc") {
+        if (src === "fsa_gl") {
+          ctrl.fsaGlShown += items.length;
+          if (typeof bucket.total === "number") ctrl.fsaGlTotal = bucket.total;
+        } else if (src === "fsa_qa") {
+          ctrl.fsaQaShown += items.length;
+          if (typeof bucket.total === "number") ctrl.fsaQaTotal = bucket.total;
+        } else if (src === "fsa_pc") {
           ctrl.fsaShown += items.length;
           if (typeof bucket.total === "number") ctrl.fsaTotal = bucket.total;
         } else {
@@ -1276,8 +1427,8 @@ function attachDirectSearchControls(card, msg) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           query: ctrl.query,
-          sources: ["fsa_pc", "law", "hanrei"],
-          limit: 20,
+          sources: ["law", "fsa_gl", "fsa_qa", "fsa_pc", "hanrei"],
+          limit: 15,
           offset: 0,
           sort: newSort,
           session_id: state.activeSessionId,
@@ -1286,18 +1437,28 @@ function attachDirectSearchControls(card, msg) {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       const lawItems = data.results?.law || [];
+      const gl = data.results?.fsa_gl || {};
+      const qa = data.results?.fsa_qa || {};
       const fsa = data.results?.fsa_pc || {};
       const han = data.results?.hanrei || {};
+      const glItems = gl.items || [];
+      const qaItems = qa.items || [];
       const fsaItems = fsa.items || [];
       const hanItems = han.items || [];
+      ctrl.fsaGlAvailable = Boolean(gl.available);
+      ctrl.fsaQaAvailable = Boolean(qa.available);
       ctrl.fsaAvailable = fsa.available !== false;
       ctrl.hanreiAvailable = han.available !== false;
+      ctrl.fsaGlTotal = Number(gl.total || 0);
+      ctrl.fsaGlShown = glItems.length;
+      ctrl.fsaQaTotal = Number(qa.total || 0);
+      ctrl.fsaQaShown = qaItems.length;
       ctrl.fsaTotal = Number(fsa.total || 0);
       ctrl.fsaShown = fsaItems.length;
       ctrl.hanreiTotal = Number(han.total || 0);
       ctrl.hanreiShown = hanItems.length;
       extraWrap.innerHTML = "";
-      renderInitialDirectBody(lawItems, fsaItems, hanItems, data.synonyms_expanded || []);
+      renderInitialDirectBody(lawItems, glItems, qaItems, fsaItems, hanItems, data.synonyms_expanded || []);
       card.scrollIntoView({ behavior: "smooth", block: "start" });
     } finally {
       ctrl.loading = false;
@@ -1434,6 +1595,109 @@ function renderViewer(payload) {
   const { uri, viewer_kind, data, extra } = payload;
   $("viewer-uri-pill").textContent = uri;
   const body = $("viewer-body");
+
+  if (viewer_kind === "fsa_gl") {
+    const links = [];
+    if (data.source_url) {
+      const pdfLabel = data.page_ref ? `原本PDF (${data.page_ref})` : "原本PDF";
+      links.push(
+        `<a class="ext-link-btn primary" href="${escapeHtml(data.source_url)}" target="_blank" rel="noopener noreferrer">${ico("pdf", "ico-xs")}<span>${escapeHtml(pdfLabel)}</span></a>`
+      );
+    }
+    if (data.page_url) {
+      links.push(
+        `<a class="ext-link-btn" href="${escapeHtml(data.page_url)}" target="_blank" rel="noopener noreferrer">${ico("link", "ico-xs")}<span>金融庁 一覧ページ</span></a>`
+      );
+    }
+    const linksHtml = links.length ? `<div class="viewer-links">${links.join("")}</div>` : "";
+    const roleLbl = GL_ROLE_LABELS[data.node_role] || data.node_role || "";
+    const parentBtn = data.parent_uid
+      ? `<button type="button" class="uri-chip fsa_gl" data-uri="${escapeHtml(data.parent_uid)}">↑ 親セクション (${escapeHtml(data.parent_uid)})</button>`
+      : "";
+    const childBtns = (data.children || [])
+      .slice(0, 12)
+      .map(
+        (c) =>
+          `<button type="button" class="uri-chip fsa_gl" data-uri="${escapeHtml(c.uri)}">${escapeHtml(c.section_raw)} ${escapeHtml(c.heading).slice(0, 22)}</button>`
+      )
+      .join(" ");
+    const navHtml =
+      parentBtn || childBtns
+        ? `<div class="viewer-card"><div class="viewer-card-label"><span>階層ナビゲーション</span></div><div class="citation-bar" style="margin-top:0;padding-top:0;border-top:none;">${parentBtn} ${childBtns}</div></div>`
+        : "";
+    const statuteBtns = (data.statute_refs || [])
+      .filter((s) => s.law_id)
+      .slice(0, 8)
+      .map((s) => {
+        const artPart = s.article ? `#${String(s.article).replace(/の/g, "-")}` : "";
+        const luri = `law:${s.law_id}${artPart}`;
+        return `<button type="button" class="uri-chip law" data-uri="${escapeHtml(luri)}">${escapeHtml(s.raw || s.law_title)}</button>`;
+      })
+      .join(" ");
+    const statuteHtml = statuteBtns
+      ? `<div class="viewer-card"><div class="viewer-card-label"><span>関連法令条文（クリックでe-Gov原文）</span></div><div class="citation-bar" style="margin-top:0;padding-top:0;border-top:none;">${statuteBtns}</div></div>`
+      : "";
+
+    body.innerHTML = `
+      <h3 class="viewer-title">${escapeHtml(data.doc_title || data.title)}</h3>
+      <div class="viewer-meta-grid">
+        <span class="chip chip-gl with-ico">${ico("guideline", "ico-xs")}<span>監督指針・GL</span></span>
+        ${roleLbl ? `<span class="badge">${escapeHtml(roleLbl)}</span>` : ""}
+        <span class="badge">原本項番: ${escapeHtml(data.section_raw || "")}</span>
+        ${data.as_of ? `<span class="badge">改訂日: ${escapeHtml(data.as_of)}</span>` : ""}
+        <span class="badge">頁: ${escapeHtml(data.page_ref || "?")}</span>
+      </div>
+      ${linksHtml}
+      ${data.breadcrumb ? `<div class="viewer-loc-note with-ico">${ico("pin", "ico-xs")}<span>${escapeHtml(data.breadcrumb)}</span></div>` : ""}
+      <div class="viewer-card highlight">
+        <div class="viewer-card-label"><span>${escapeHtml(data.section_raw || "")} ${escapeHtml(data.heading || "")}</span><span>原本実在検証済</span></div>
+        <div class="viewer-text">${escapeHtml(data.body_raw || data.full_text || "")}</div>
+      </div>
+      ${navHtml}
+      ${statuteHtml}
+    `;
+    body.querySelectorAll(".uri-chip").forEach((b) => b.addEventListener("click", () => openViewer(b.dataset.uri)));
+    return;
+  }
+
+  if (viewer_kind === "fsa_qa") {
+    const links = [];
+    if (data.source_url) {
+      const lbl = data.format === "xlsx" ? `原本Excel (${data.page_ref || ""})` : `原本PDF (${data.page_ref || ""})`;
+      links.push(
+        `<a class="ext-link-btn primary" href="${escapeHtml(data.source_url)}" target="_blank" rel="noopener noreferrer">${ico("pdf", "ico-xs")}<span>${escapeHtml(lbl)}</span></a>`
+      );
+    }
+    if (data.page_url) {
+      links.push(
+        `<a class="ext-link-btn" href="${escapeHtml(data.page_url)}" target="_blank" rel="noopener noreferrer">${ico("link", "ico-xs")}<span>金融庁 掲載ページ</span></a>`
+      );
+    }
+    const linksHtml = links.length ? `<div class="viewer-links">${links.join("")}</div>` : "";
+    const locMeta = [data.section_heading, data.target_ref].filter(Boolean).join(" / ");
+
+    body.innerHTML = `
+      <h3 class="viewer-title">${escapeHtml(data.doc_title || data.title)}</h3>
+      <div class="viewer-meta-grid">
+        <span class="chip chip-qa with-ico">${ico("fsa", "ico-xs")}<span>金融庁公式 Q&amp;A</span></span>
+        <span class="badge">${escapeHtml(data.orig_no || "")}</span>
+        ${data.sector ? `<span class="badge">${escapeHtml(data.sector)}</span>` : ""}
+        ${data.as_of ? `<span class="badge">改訂日: ${escapeHtml(data.as_of)}</span>` : ""}
+        <span class="badge">${escapeHtml(data.page_ref || "")}</span>
+      </div>
+      ${linksHtml}
+      ${locMeta ? `<div class="viewer-loc-note with-ico">${ico("pin", "ico-xs")}<span>${escapeHtml(locMeta)}</span></div>` : ""}
+      <div class="viewer-card">
+        <div class="viewer-card-label"><span>【質問】</span></div>
+        <div class="viewer-text">${escapeHtml(data.question_text || "")}</div>
+      </div>
+      <div class="viewer-card highlight">
+        <div class="viewer-card-label"><span>【回答】（金融庁公式見解）</span><span>DB実在検証済</span></div>
+        <div class="viewer-text">${escapeHtml(data.answer_text || "")}</div>
+      </div>
+    `;
+    return;
+  }
 
   if (viewer_kind === "fsa_pc") {
     const links = [];

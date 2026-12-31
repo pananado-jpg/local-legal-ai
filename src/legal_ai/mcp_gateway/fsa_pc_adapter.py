@@ -31,7 +31,11 @@ class FsaPcAdapter:
 
     def coverage(self) -> dict[str, Any]:
         if not self.available:
-            return {"available": False, "path": str(self.db_path), "note": "fsa_pc.sqlite 未配置"}
+            return {
+                "available": False,
+                "path": str(self.db_path),
+                "note": "fsa_pc.sqlite 未配置",
+            }
         with self._connect() as con:
             info = dict(con.execute("SELECT key, value FROM build_info").fetchall())
             totals = con.execute(
@@ -64,7 +68,12 @@ class FsaPcAdapter:
         sort: str = "relevance",
     ) -> dict[str, Any]:
         if not self.available:
-            return {"available": False, "total": 0, "items": [], "coverage_note": "fsa_pc.sqlite 未配置"}
+            return {
+                "available": False,
+                "total": 0,
+                "items": [],
+                "coverage_note": "fsa_pc.sqlite 未配置",
+            }
 
         where: list[str] = []
         args: list[Any] = []
@@ -181,7 +190,12 @@ class FsaPcAdapter:
                         matched_qids,
                     ).fetchall()
                     related_laws = [
-                        {"law_id": x["law_id"], "law_title": x["law_title"], "article": x["article"], "count": x["cnt"]}
+                        {
+                            "law_id": x["law_id"],
+                            "law_title": x["law_title"],
+                            "article": x["article"],
+                            "count": x["cnt"],
+                        }
                         for x in rl_rows
                     ]
                 except sqlite3.OperationalError:
@@ -216,7 +230,10 @@ class FsaPcAdapter:
                 # 案件単位IDのヒントを返す
                 cons_id = qa_id.split("#", 1)[0]
                 cnt = con.execute("SELECT count(*) FROM qa_item WHERE fsa_pc_id = ?", (cons_id,)).fetchone()[0]
-                return {"found": False, "error": f"qa_id_{qa_id}_not_found (case_qa_count={cnt})"}
+                return {
+                    "found": False,
+                    "error": f"qa_id_{qa_id}_not_found (case_qa_count={cnt})",
+                }
 
             pg = None
             if r["page_from"]:

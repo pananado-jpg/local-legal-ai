@@ -46,6 +46,8 @@ def sample_cfg(tmp_path: pathlib.Path) -> RuntimeConfig:
     cfg = load_config(REPO_ROOT / "config" / "runtime.example.yaml")
     cfg.paths.hanrei_db = str(sample_dir / "hanrei.sqlite")
     cfg.paths.fsa_pc_db = str(sample_dir / "fsa_pc.sqlite")
+    cfg.paths.fsa_gl_db = str(sample_dir / "fsa_gl.sqlite")
+    cfg.paths.fsa_qa_db = str(sample_dir / "fsa_qa.sqlite")
     cfg.paths.law_master_json = str(sample_dir / "laws_sample.json")
     cfg.paths.egov_cache_db = str(sample_dir / "egov_cache.sqlite")
     cfg.paths.audit_db = str(sample_dir / "audit_logs.sqlite")
@@ -80,6 +82,10 @@ def test_unified_uri_parser() -> None:
     assert h["scheme"] == "hanrei" and h["supported"] is True and h["hanrei_id"] == "H0000001" and h["para_seq"] == 1
     f = parse_unified_uri("fsa_pc:P0000001#Q001")
     assert f["scheme"] == "fsa_pc" and f["supported"] is True and f["qa_id"] == "P0000001#Q001"
+    g = parse_unified_uri("fsa_gl:city#III-3-3-4")
+    assert g["scheme"] == "fsa_gl" and g["supported"] is True and g["section_uid"] == "city#III-3-3-4"
+    q = parse_unified_uri("fsa_qa:tob_qa#Q001")
+    assert q["scheme"] == "fsa_qa" and q["supported"] is True and q["qa_uid"] == "tob_qa#Q001"
     p = parse_unified_uri("law:356AC0000000059@2026-04-01#12-2:p1")
     assert p["supported"] is True and p["law_id"] == "356AC0000000059" and p["as_of"] == "2026-04-01"
     assert p["article"] == "12-2" and p["paragraph"] == "1"
@@ -96,7 +102,8 @@ async def test_answer_citation_gate_blocks_bypasses_offline(service: PublicLegal
     runner = Runner(agent=gate, app_name="test-gate", session_service=session_service)
 
     cases = [
-        ("s-unk", True, "【fsa_gl:bank#III-3-3(1)】を参照。"),
+        ("s-unk", True, "【unknown_src:bank#III-3-3(1)】を参照。"),
+        ("s-fake-gl", True, "[fsa_gl:nonexistent#IX-9-9] を参照。"),
         ("s-claim", False, "民法第九百九十九条により適法です。ご確認ください。"),
         ("s-prefix", True, "したがって銀行法999条により適法です [law:356AC0000000059]。"),
         ("s-case", True, "最高裁平成99年1月1日判決により適法です [law:356AC0000000059]。"),
@@ -135,6 +142,14 @@ def test_offline_search_hanrei_fsa_and_egov_cache(service: PublicLegalService) -
     assert r_bank["found"] is True and r_bank["law_id"] == "356AC0000000059"
     art = service.egov.get_article("356AC0000000059", article="12の2")
     assert art["found"] is True and "第三者に委託" in art["full_text"]
+
+    # FSA Guidelines & Official Q&A search
+    gl_res = service.fsa_gl.search(keywords=["外部委託"], limit=5)
+    assert gl_res["total"] == 1
+    assert gl_res["items"][0]["uri"] == "fsa_gl:city#III-3-3-4"
+    qa_res = service.fsa_qa.search(keywords=["公開買付"], limit=5)
+    assert qa_res["total"] == 1
+    assert qa_res["items"][0]["uri"] == "fsa_qa:tob_qa#Q001"
 
     # FSA PubCom + synonym expansion
     fsa_res = service.fsa_pc.search(keywords=["アマ成り"], limit=5)

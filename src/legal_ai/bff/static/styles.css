@@ -13,6 +13,10 @@
   --error: #f85149;
   --fsa-bg: rgba(163, 113, 247, 0.16);
   --fsa-fg: #d2a8ff;
+  --gl-bg: rgba(210, 153, 34, 0.16);
+  --gl-fg: #f0b429;
+  --qa-bg: rgba(57, 197, 207, 0.16);
+  --qa-fg: #56d4dd;
   --law-bg: rgba(56, 139, 253, 0.16);
   --law-fg: #79c0ff;
   --hanrei-bg: rgba(63, 185, 80, 0.16);
@@ -38,6 +42,10 @@
   --error: #cf222e;
   --fsa-bg: rgba(130, 80, 223, 0.12);
   --fsa-fg: #6639ba;
+  --gl-bg: rgba(154, 103, 0, 0.12);
+  --gl-fg: #9a6700;
+  --qa-bg: rgba(14, 116, 144, 0.12);
+  --qa-fg: #0e7490;
   --law-bg: rgba(9, 105, 218, 0.12);
   --law-fg: #0969da;
   --hanrei-bg: rgba(26, 127, 55, 0.12);
@@ -342,6 +350,8 @@ html, body {
   margin-right: 5px; vertical-align: 1px;
 }
 .metric-dot.law { background: var(--law-fg); }
+.metric-dot.gl { background: var(--gl-fg); }
+.metric-dot.qa { background: var(--qa-fg); }
 .metric-dot.fsa { background: var(--fsa-fg); }
 .metric-dot.hanrei { background: var(--hanrei-fg); }
 .metric-dot.llm { background: var(--primary); }
@@ -402,6 +412,8 @@ html, body {
   cursor: pointer; vertical-align: baseline;
 }
 .uri-chip.fsa_pc { background: var(--fsa-bg); color: var(--fsa-fg); border-color: rgba(163, 113, 247, 0.35); }
+.uri-chip.fsa_gl { background: var(--gl-bg); color: var(--gl-fg); border-color: rgba(210, 153, 34, 0.38); }
+.uri-chip.fsa_qa { background: var(--qa-bg); color: var(--qa-fg); border-color: rgba(57, 197, 207, 0.38); }
 .uri-chip.law { background: var(--law-bg); color: var(--law-fg); border-color: rgba(56, 139, 253, 0.35); }
 .uri-chip.hanrei { background: var(--hanrei-bg); color: var(--hanrei-fg); border-color: rgba(63, 185, 80, 0.35); }
 .uri-chip:hover { filter: brightness(1.18); text-decoration: underline; }
@@ -413,6 +425,8 @@ html, body {
 
 .chip { font-size: 12px; padding: 3px 9px; border-radius: 999px; font-weight: 600; }
 .chip-fsa { background: var(--fsa-bg); color: var(--fsa-fg); }
+.chip-gl { background: var(--gl-bg); color: var(--gl-fg); }
+.chip-qa { background: var(--qa-bg); color: var(--qa-fg); }
 .chip-law { background: var(--law-bg); color: var(--law-fg); }
 .chip-gate { background: var(--hanrei-bg); color: var(--hanrei-fg); }
 
@@ -686,6 +700,12 @@ html, body {
 }
 .qa-badge.q { background: var(--surface-2); color: var(--muted); border: 1px solid var(--border); }
 .qa-badge.a { background: var(--fsa-bg); color: var(--fsa-fg); }
+.qa-badge.gl { background: var(--gl-bg); color: var(--gl-fg); }
+.qa-badge.qa { background: var(--qa-bg); color: var(--qa-fg); }
+.gl-breadcrumb {
+  font-size: 11.5px; color: var(--gl-fg); margin: 3px 0 6px 0;
+  line-height: 1.45; word-break: break-word;
+}
 .qa-text {
   font-size: 13px; line-height: 1.55; color: var(--fg);
   display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden;

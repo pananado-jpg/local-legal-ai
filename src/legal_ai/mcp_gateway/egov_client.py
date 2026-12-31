@@ -110,7 +110,14 @@ def _extract_text_from_egov_node(node: Any) -> str:
             return ""
         children = node.get("children") or []
         text = "".join(_extract_text_from_egov_node(c) for c in children)
-        if tag in ("Paragraph", "Item", "Subitem1", "Subitem2", "ArticleTitle", "ArticleCaption"):
+        if tag in (
+            "Paragraph",
+            "Item",
+            "Subitem1",
+            "Subitem2",
+            "ArticleTitle",
+            "ArticleCaption",
+        ):
             return text + "\n"
         return text
     return ""
@@ -273,7 +280,13 @@ class EgovLawClient:
         if m:
             art_raw = m.group(2) + (m.group(3) or "")
             para_raw = m.group(4)
-            candidates.append((m.group(1), normalize_article_key(art_raw), str(_knum(para_raw)) if para_raw else None))
+            candidates.append(
+                (
+                    m.group(1),
+                    normalize_article_key(art_raw),
+                    str(_knum(para_raw)) if para_raw else None,
+                )
+            )
 
         for name_cand, art_key, para_key in candidates:
             if name_cand in self._by_name:
@@ -305,7 +318,12 @@ class EgovLawClient:
     def get_revisions(self, law_id: str, force_refresh: bool = False) -> dict[str, Any]:
         """law_id 指定で改正履歴（現行施行版＋未施行改正含む）を取得（キャッシュ優先・障害時staleフォールバック）。"""
         if not re.fullmatch(r"[A-Za-z0-9_]+", law_id):
-            return {"law_id": law_id, "revisions": [], "error": f"invalid_law_id: {law_id}", "error_kind": "not_found"}
+            return {
+                "law_id": law_id,
+                "revisions": [],
+                "error": f"invalid_law_id: {law_id}",
+                "error_kind": "not_found",
+            }
 
         cached_payload: dict[str, Any] | None = None
         with sqlite3.connect(self.cache_db_path, timeout=5.0) as con:
@@ -319,7 +337,12 @@ class EgovLawClient:
                     return cached_payload
 
         if not self.allow_network:
-            return {"law_id": law_id, "revisions": [], "note": "offline_cache_miss", "error_kind": "offline"}
+            return {
+                "law_id": law_id,
+                "revisions": [],
+                "note": "offline_cache_miss",
+                "error_kind": "offline",
+            }
 
         url = f"{self.base_url}/law_revisions/{law_id}"
         try:
@@ -336,7 +359,11 @@ class EgovLawClient:
                 payload = resp.json()
         except httpx.HTTPStatusError as e:
             if cached_payload is not None:
-                return {**cached_payload, "stale": True, "warning": f"egov_http_{e.response.status_code}"}
+                return {
+                    **cached_payload,
+                    "stale": True,
+                    "warning": f"egov_http_{e.response.status_code}",
+                }
             return {
                 "law_id": law_id,
                 "revisions": [],
@@ -345,7 +372,11 @@ class EgovLawClient:
             }
         except (httpx.HTTPError, OSError, ValueError) as e:
             if cached_payload is not None:
-                return {**cached_payload, "stale": True, "warning": f"egov_network_error: {type(e).__name__}"}
+                return {
+                    **cached_payload,
+                    "stale": True,
+                    "warning": f"egov_network_error: {type(e).__name__}",
+                }
             return {
                 "law_id": law_id,
                 "revisions": [],
@@ -365,7 +396,10 @@ class EgovLawClient:
         self, law_id: str, revision_id: str, as_of: str | None
     ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
         if not re.fullmatch(r"[A-Za-z0-9_]+", revision_id):
-            return {}, {"error": f"invalid_revision_id: {revision_id}", "error_kind": "not_found"}
+            return {}, {
+                "error": f"invalid_revision_id: {revision_id}",
+                "error_kind": "not_found",
+            }
 
         cached_articles: dict[str, dict[str, Any]] | None = None
         with sqlite3.connect(self.cache_db_path, timeout=5.0) as con:
@@ -386,13 +420,22 @@ class EgovLawClient:
             with httpx.Client(timeout=self.timeout_sec) as client:
                 resp = client.get(url, headers={"User-Agent": "legal-ai-runtime/0.1"})
                 if resp.status_code in (400, 404):
-                    return {}, {"error": f"egov_http_{resp.status_code}", "error_kind": "not_found"}
+                    return {}, {
+                        "error": f"egov_http_{resp.status_code}",
+                        "error_kind": "not_found",
+                    }
                 resp.raise_for_status()
                 data = resp.json()
         except (httpx.HTTPError, OSError, ValueError) as e:
             if cached_articles is not None:
-                return cached_articles, {"stale": True, "warning": f"egov_network_error: {type(e).__name__}"}
-            return {}, {"error": f"egov_network_error: {type(e).__name__}", "error_kind": "network"}
+                return cached_articles, {
+                    "stale": True,
+                    "warning": f"egov_network_error: {type(e).__name__}",
+                }
+            return {}, {
+                "error": f"egov_network_error: {type(e).__name__}",
+                "error_kind": "network",
+            }
 
         articles: dict[str, dict[str, Any]] = {}
         _walk_articles(data.get("law_full_text"), articles)
@@ -402,7 +445,14 @@ class EgovLawClient:
             con.execute(
                 "INSERT OR REPLACE INTO law_data_cache(law_revision_id, law_id, as_of, fetched_at, articles_json, parser_version) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
-                (revision_id, law_id, as_of, now_iso, json.dumps(articles, ensure_ascii=False), PARSER_VERSION),
+                (
+                    revision_id,
+                    law_id,
+                    as_of,
+                    now_iso,
+                    json.dumps(articles, ensure_ascii=False),
+                    PARSER_VERSION,
+                ),
             )
         return articles, {}
 

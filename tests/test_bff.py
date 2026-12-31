@@ -30,6 +30,8 @@ def client(tmp_path: pathlib.Path) -> TestClient:
     cfg: RuntimeConfig = load_config(REPO_ROOT / "config" / "runtime.example.yaml")
     cfg.paths.hanrei_db = str(sample_dir / "hanrei.sqlite")
     cfg.paths.fsa_pc_db = str(sample_dir / "fsa_pc.sqlite")
+    cfg.paths.fsa_gl_db = str(sample_dir / "fsa_gl.sqlite")
+    cfg.paths.fsa_qa_db = str(sample_dir / "fsa_qa.sqlite")
     cfg.paths.law_master_json = str(sample_dir / "laws_sample.json")
     cfg.paths.egov_cache_db = str(sample_dir / "egov_cache.sqlite")
     cfg.paths.session_db = str(sample_dir / "adk_sessions.sqlite")
@@ -73,6 +75,8 @@ def test_api_status_and_quick_search_offline(client: TestClient) -> None:
     r_status = client.get("/api/status")
     assert r_status.status_code == 200
     sources = r_status.json()["sources"]
+    assert sources["fsa_gl"]["available"] is True
+    assert sources["fsa_qa"]["available"] is True
     assert sources["fsa_pc"]["available"] is True
     assert sources["hanrei"]["available"] is True
     assert sources["egov"]["available"] is True
@@ -81,13 +85,23 @@ def test_api_status_and_quick_search_offline(client: TestClient) -> None:
     assert r_search.status_code == 200
     body = r_search.json()
     assert any(it["uri"].startswith("law:356AC0000000059#12-2") for it in body["results"]["law"])
+    assert len(body["results"]["fsa_gl"]["items"]) >= 1
     assert len(body["results"]["fsa_pc"]["items"]) >= 1
 
-    # Resolve both e-Gov statute and FSA Q&A in right-pane viewer API
+    # Resolve e-Gov statute, FSA Guideline, Official Q&A, and PubCom in right-pane viewer API
     law_uri = body["results"]["law"][0]["uri"]
     r_law = client.get("/api/viewer/resolve", params={"uri": law_uri})
     assert r_law.status_code == 200
     assert r_law.json()["viewer_kind"] == "law"
+
+    gl_uri = body["results"]["fsa_gl"]["items"][0]["uri"]
+    r_gl = client.get("/api/viewer/resolve", params={"uri": gl_uri})
+    assert r_gl.status_code == 200
+    assert r_gl.json()["viewer_kind"] == "fsa_gl"
+
+    r_qa = client.get("/api/viewer/resolve", params={"uri": "fsa_qa:tob_qa#Q001"})
+    assert r_qa.status_code == 200
+    assert r_qa.json()["viewer_kind"] == "fsa_qa"
 
     fsa_uri = body["results"]["fsa_pc"]["items"][0]["uri"]
     r_fsa = client.get("/api/viewer/resolve", params={"uri": fsa_uri})

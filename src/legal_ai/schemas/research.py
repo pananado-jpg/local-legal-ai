@@ -72,7 +72,8 @@ class AuthorityItem(BaseModel):
     excerpt: str = Field(description="原文からの正確な連続部分文字列（要約・言い換え禁止）")
     relevance: str = Field(description="本件のどの論点にどう効くかの簡潔な説明")
     full_text: str | None = Field(
-        default=None, description="関所1（非AI）がDBから無改変で自動添付（ハイドレート）する原文全文"
+        default=None,
+        description="関所1（非AI）がDBから無改変で自動添付（ハイドレート）する原文全文",
     )
     citation_check: CitationCheck | None = None
 
@@ -92,7 +93,8 @@ class ResearchPacket(BaseModel):
     matter_id: str | None = None
     query_summary: str
     gate_status: str = Field(
-        default="pending", description="passed / clarification / verification_unavailable / escalated_to_human"
+        default="pending",
+        description="passed / clarification / verification_unavailable / escalated_to_human",
     )
     search_trace: list[SearchTraceItem] = Field(default_factory=list)
     authorities: list[AuthorityItem] = Field(default_factory=list)

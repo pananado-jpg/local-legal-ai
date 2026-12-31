@@ -170,6 +170,88 @@ def build_sample_data(out_dir: pathlib.Path) -> pathlib.Path:
         con.execute("INSERT INTO build_info VALUES ('作成', '2026-12-30'), ('入れた件数', '2')")
         con.execute("INSERT INTO paragraph_fts(paragraph_fts) VALUES ('rebuild')")
 
+    # 5. Sample fsa_gl.sqlite (matches fsa_gl_DB hierarchical tree schema)
+    gl_db = out_dir / "fsa_gl.sqlite"
+    if gl_db.exists():
+        gl_db.unlink()
+    with sqlite3.connect(gl_db) as con:
+        con.executescript(
+            """
+            CREATE TABLE build_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE guideline_doc (
+              doc_slug TEXT PRIMARY KEY, category TEXT NOT NULL, title TEXT NOT NULL, short_title TEXT NOT NULL,
+              sector TEXT, index_url TEXT NOT NULL, pdf_url TEXT NOT NULL, sha256 TEXT NOT NULL,
+              revision_date TEXT, pages INTEGER, toc_bookmarks INTEGER DEFAULT 0, parse_strategy TEXT NOT NULL,
+              parse_coverage REAL, section_count INTEGER DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', fetched_at TEXT NOT NULL
+            );
+            CREATE TABLE section (
+              rid INTEGER PRIMARY KEY AUTOINCREMENT, section_uid TEXT NOT NULL UNIQUE, doc_slug TEXT NOT NULL,
+              seq INTEGER NOT NULL, section_raw TEXT NOT NULL, section_norm TEXT NOT NULL, sort_key TEXT NOT NULL,
+              depth INTEGER NOT NULL, parent_uid TEXT, node_role TEXT NOT NULL, heading TEXT NOT NULL,
+              breadcrumb TEXT NOT NULL, page_from INTEGER NOT NULL, page_to INTEGER NOT NULL,
+              is_leaf INTEGER NOT NULL DEFAULT 1, body_raw TEXT NOT NULL, body_norm TEXT NOT NULL
+            );
+            CREATE VIRTUAL TABLE section_fts USING fts5(section_raw, heading, breadcrumb, body_norm, content='section', content_rowid='rid', tokenize='trigram');
+            CREATE TABLE internal_ref (ref_id INTEGER PRIMARY KEY AUTOINCREMENT, from_uid TEXT NOT NULL, raw_ref TEXT NOT NULL);
+            CREATE TABLE statute_ref (ref_id INTEGER PRIMARY KEY AUTOINCREMENT, section_uid TEXT NOT NULL, law_id TEXT, law_title TEXT NOT NULL, article TEXT, raw TEXT NOT NULL);
+            """
+        )
+        con.execute(
+            "INSERT INTO guideline_doc VALUES ('city','supervisory','【サンプル】主要行等向けの総合的な監督指針','主要行監督指針','銀行','https://example.invalid/fsa/guide.html','https://example.invalid/fsa/city.pdf','sample-sha','2026-12-11',500,400,'roman_dash_bm',0.999,1,'active',?)",
+            (now_iso,),
+        )
+        con.execute(
+            "INSERT INTO section(section_uid, doc_slug, seq, section_raw, section_norm, sort_key, depth, parent_uid, node_role, heading, breadcrumb, page_from, page_to, is_leaf, body_raw, body_norm) VALUES "
+            "('city#III-3-3-4','city',1,'Ⅲ－３－３－４','III-3-3-4','03.003.003.004',4,NULL,'checkpoints','外部委託管理','Ⅲ 主要行等監督上の評価項目 > Ⅲ－３ 業務の適切性等 > Ⅲ－３－３－４ 外部委託管理',210,212,1,"
+            "'銀行は、業務を第三者に外部委託する場合において、委託先の選定・定期的なモニタリング及び再委託管理の態勢を整備する必要がある。',"
+            "'銀行は、業務を第三者に外部委託する場合において、委託先の選定・定期的なモニタリング及び再委託管理の態勢を整備する必要がある。')"
+        )
+        con.execute(
+            "INSERT INTO statute_ref(section_uid, law_id, law_title, article, raw) VALUES ('city#III-3-3-4','356AC0000000059','銀行法','12の2','銀行法第12条の2')"
+        )
+        con.execute(
+            "INSERT INTO build_meta VALUES ('built_at', ?), ('doc_count', '1'), ('section_count', '1')", (now_iso,)
+        )
+        con.execute("INSERT INTO section_fts(section_fts) VALUES ('rebuild')")
+
+    # 6. Sample fsa_qa.sqlite (matches fsa_qa_DB official Q&A schema)
+    qa_db = out_dir / "fsa_qa.sqlite"
+    if qa_db.exists():
+        qa_db.unlink()
+    with sqlite3.connect(qa_db) as con:
+        con.executescript(
+            """
+            CREATE TABLE build_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE qa_doc (
+              doc_slug TEXT PRIMARY KEY, title TEXT NOT NULL, short_title TEXT NOT NULL, sector TEXT,
+              index_url TEXT NOT NULL, source_url TEXT NOT NULL, format TEXT NOT NULL DEFAULT 'pdf',
+              revision_date TEXT, sha256 TEXT NOT NULL, qa_count INTEGER DEFAULT 0, pages INTEGER, fetched_at TEXT NOT NULL
+            );
+            CREATE TABLE qa_item (
+              rid INTEGER PRIMARY KEY AUTOINCREMENT, qa_uid TEXT NOT NULL UNIQUE, doc_slug TEXT NOT NULL,
+              seq INTEGER NOT NULL, orig_no TEXT NOT NULL, section_heading TEXT, target_ref TEXT,
+              question_text TEXT NOT NULL, question_norm TEXT NOT NULL, answer_text TEXT NOT NULL,
+              answer_norm TEXT NOT NULL, page_from INTEGER NOT NULL, page_to INTEGER NOT NULL
+            );
+            CREATE VIRTUAL TABLE qa_fts USING fts5(section_heading, target_ref, question_norm, answer_norm, content='qa_item', content_rowid='rid', tokenize='trigram');
+            CREATE TABLE statute_ref (ref_id INTEGER PRIMARY KEY AUTOINCREMENT, qa_uid TEXT NOT NULL, law_id TEXT, law_title TEXT NOT NULL, article TEXT, raw TEXT NOT NULL);
+            """
+        )
+        con.execute(
+            "INSERT INTO qa_doc VALUES ('tob_qa','【サンプル】株券等の公開買付けに関するQ&A','公開買付（TOB）Q&A','開示・M&A','https://example.invalid/fsa/kaiji.html','https://example.invalid/fsa/tob.pdf','pdf','2026-05-01','sample-sha',1,40,?)",
+            (now_iso,),
+        )
+        con.execute(
+            "INSERT INTO qa_item(qa_uid, doc_slug, seq, orig_no, section_heading, target_ref, question_text, question_norm, answer_text, answer_norm, page_from, page_to) VALUES "
+            "('tob_qa#Q001','tob_qa',1,'（問１）','総則','金商法第27条の2','公開買付けの適用対象となる有価証券の範囲を確認したい。','公開買付けの適用対象となる有価証券の範囲を確認したい。',"
+            "'有価証券報告書の提出義務を負う発行者の株券等が原則として公開買付規制の対象となります。','有価証券報告書の提出義務を負う発行者の株券等が原則として公開買付規制の対象となります。',1,1)"
+        )
+        con.execute(
+            "INSERT INTO statute_ref(qa_uid, law_id, law_title, article, raw) VALUES ('tob_qa#Q001','323AC0000000025','金融商品取引法','27の2','金商法第27条の2')"
+        )
+        con.execute("INSERT INTO build_meta VALUES ('built_at', ?), ('doc_count', '1'), ('qa_count', '1')", (now_iso,))
+        con.execute("INSERT INTO qa_fts(qa_fts) VALUES ('rebuild')")
+
     print(f"Sample DBs built in {out_dir}")
     return out_dir
 

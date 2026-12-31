@@ -6,6 +6,8 @@ URI grammar:
     - Paragraph uses `:p<N>` (e.g. law:356AC0000000059#13:p2 = 第13条第2項; never collides with #13-2)
     - Historical point-in-time preserves `@YYYY-MM-DD` (e.g. law:356AC0000000059@2025-01-01#12-2:p2)
   fsa_pc:P0000001#Q001
+  fsa_gl:city#III-1-2
+  fsa_qa:tob_qa#Q001
   hanrei:H0000001[#24]
 """
 
@@ -14,11 +16,11 @@ from __future__ import annotations
 import re
 from typing import Any
 
-KNOWN_SCHEMES: frozenset[str] = frozenset({"law", "fsa_pc", "hanrei"})
+KNOWN_SCHEMES: frozenset[str] = frozenset({"law", "fsa_pc", "fsa_gl", "fsa_qa", "hanrei"})
 
 # Bracketed URI pattern (supports [...], 【...】, case-insensitive schemes, and balanced parens like #III-3-3(1))
 ANY_BRACKET_URI_RE = re.compile(r"[\[\【]\s*([A-Za-z][A-Za-z0-9_]{1,15}:[^\]\】\s`」>]+)\s*[\]\】]")
-KNOWN_URI_RE = re.compile(r"(?i)(?:law|fsa_pc|hanrei):[^\]\】\s`\)）」>,、。]+")
+KNOWN_URI_RE = re.compile(r"(?i)(?:law|fsa_pc|fsa_gl|fsa_qa|hanrei):[^\]\】\s`\)）」>,、。]+")
 
 
 def extract_uri_candidates(text: str) -> list[str]:
@@ -84,6 +86,30 @@ def parse_unified_uri(uri: str, allowed_schemes: frozenset[str] | set[str] | Non
         if not m:
             return {"scheme": "invalid", "supported": False, "raw": u}
         return {"scheme": "fsa_pc", "supported": True, "qa_id": m.group(1)}
+
+    if scheme == "fsa_gl":
+        m = re.fullmatch(r"([a-z0-9_]+)#([A-Za-z0-9_.\-~]+)", rest)
+        if not m:
+            return {"scheme": "invalid", "supported": False, "raw": u}
+        return {
+            "scheme": "fsa_gl",
+            "supported": True,
+            "section_uid": rest,
+            "doc_slug": m.group(1),
+            "section_norm": m.group(2),
+        }
+
+    if scheme == "fsa_qa":
+        m = re.fullmatch(r"([a-z0-9_]+)#(Q\d+)", rest)
+        if not m:
+            return {"scheme": "invalid", "supported": False, "raw": u}
+        return {
+            "scheme": "fsa_qa",
+            "supported": True,
+            "qa_uid": rest,
+            "doc_slug": m.group(1),
+            "qa_no": m.group(2),
+        }
 
     if scheme == "law":
         m = re.fullmatch(

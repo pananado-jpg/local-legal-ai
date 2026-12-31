@@ -590,16 +590,83 @@ class MultiSourceRetrieverAgent(BaseAgent):
             )
             return hits, trace
 
-        (h_hits, h_trace), (p_hits, p_trace), (l_hits, l_trace) = await asyncio.gather(
-            _search_hanrei(), _search_fsa_pc(), _search_laws()
+        async def _search_fsa_gl() -> tuple[list[CandidateHit], SearchTraceItem]:
+            res = await asyncio.to_thread(
+                self._service.fsa_gl.search,
+                keywords=all_keywords[:4] if all_keywords else None,
+                law_id=primary_law_id if not all_keywords else None,
+                article=primary_article if not all_keywords else None,
+                limit=min(8, self._max_per_source),
+            )
+            hits = [
+                CandidateHit(
+                    uri=it["uri"],
+                    source_type="fsa_gl",
+                    title=it["title"],
+                    date=it.get("date"),
+                    meta=f"{it.get('short_title', '')} / {it.get('node_role', '')}",
+                    snippet=it.get("snippet", "")[:200],
+                    score=1.0,
+                )
+                for it in res.get("items", [])
+            ]
+            trace = SearchTraceItem(
+                source="pub:fsa_gl",
+                queries=all_keywords[:4] or ([f"law:{primary_law_id}"] if primary_law_id else []),
+                hits_total=int(res.get("total", 0)),
+                coverage_note=res.get("coverage_note", ""),
+            )
+            return hits, trace
+
+        async def _search_fsa_qa() -> tuple[list[CandidateHit], SearchTraceItem]:
+            res = await asyncio.to_thread(
+                self._service.fsa_qa.search,
+                keywords=all_keywords[:4] if all_keywords else None,
+                law_id=primary_law_id if not all_keywords else None,
+                article=primary_article if not all_keywords else None,
+                limit=min(8, self._max_per_source),
+            )
+            hits = [
+                CandidateHit(
+                    uri=it["uri"],
+                    source_type="fsa_qa",
+                    title=it["title"],
+                    date=it.get("date"),
+                    meta=f"{it.get('short_title', '')} / {it.get('sector', '')}",
+                    snippet=it.get("snippet", "")[:200],
+                    score=1.0,
+                )
+                for it in res.get("items", [])
+            ]
+            trace = SearchTraceItem(
+                source="pub:fsa_qa",
+                queries=all_keywords[:4] or ([f"law:{primary_law_id}"] if primary_law_id else []),
+                hits_total=int(res.get("total", 0)),
+                coverage_note=res.get("coverage_note", ""),
+            )
+            return hits, trace
+
+        (
+            (h_hits, h_trace),
+            (p_hits, p_trace),
+            (l_hits, l_trace),
+            (g_hits, g_trace),
+            (q_hits, q_trace),
+        ) = await asyncio.gather(
+            _search_hanrei(),
+            _search_fsa_pc(),
+            _search_laws(),
+            _search_fsa_gl(),
+            _search_fsa_qa(),
         )
 
-        candidates = [c.model_dump() for c in (l_hits + p_hits + h_hits)]
-        traces = [t.model_dump() for t in (l_trace, p_trace, h_trace)]
+        candidates = [c.model_dump() for c in (l_hits + g_hits + q_hits + p_hits + h_hits)]
+        traces = [t.model_dump() for t in (l_trace, g_trace, q_trace, p_trace, h_trace)]
 
         summary_msg = (
-            f"[Step 2 並列検索完了] 法令={len(l_hits)}件 / パブコメ={len(p_hits)}件(総ヒット{p_trace.hits_total}) / "
-            f"判例={len(h_hits)}件(総ヒット{h_trace.hits_total})"
+            f"[Step 2 並列検索完了] 法令={len(l_hits)}件 / 監督指針={len(g_hits)}件(総{g_trace.hits_total}) / "
+            f"公式Q&A={len(q_hits)}件(総{q_trace.hits_total}) / パブコメ={len(p_hits)}件(総{p_trace.hits_total}) / "
+            f"判例={len(h_hits)}件(総{h_trace.hits_total})"
         )
         yield Event(
             author=self.name,
@@ -978,6 +1045,56 @@ def build_autonomous_research_workflow(
             limit=min(max(limit, 1), 15),
         )
 
+    def pub_fsa_gl_search(
+        keywords: list[str] | None = None,
+        doc_slug: str | None = None,
+        sector: str | None = None,
+        node_role: str | None = None,
+        law_id: str | None = None,
+        article: str | None = None,
+        sort: str = "relevance",
+        limit: int = 8,
+        tool_context: ToolContext | None = None,
+    ) -> dict[str, Any]:
+        """金融庁監督指針・事務ガイドライン・開示ガイドラインDB（57文書 / 5,376セクション）を検索する。
+        node_role: 'checkpoints'(主な着眼点) / 'supervision_method'(監督手法) / 'significance'(意義) / 'notes'(留意事項) 等で絞込可。
+        """
+        return service.search_fsa_gl(
+            actor="ai_researcher",
+            session_id=_session_id_from_tool_context(tool_context),
+            keywords=keywords,
+            doc_slug=doc_slug,
+            sector=sector,
+            node_role=node_role,
+            law_id=law_id,
+            article=article,
+            sort=sort,
+            limit=min(max(limit, 1), 15),
+        )
+
+    def pub_fsa_qa_search(
+        keywords: list[str] | None = None,
+        doc_slug: str | None = None,
+        sector: str | None = None,
+        law_id: str | None = None,
+        article: str | None = None,
+        sort: str = "relevance",
+        limit: int = 8,
+        tool_context: ToolContext | None = None,
+    ) -> dict[str, Any]:
+        """金融庁公式Q&A/FAQ DB（30文書 / 1,414問：TOB・大量保有・バーゼル自己資本/流動性/TLAC・AML/CFT・eKYC・個人情報・投資信託・貸金/立替・企業価値担保権等）を検索する。"""
+        return service.search_fsa_qa(
+            actor="ai_researcher",
+            session_id=_session_id_from_tool_context(tool_context),
+            keywords=keywords,
+            doc_slug=doc_slug,
+            sector=sector,
+            law_id=law_id,
+            article=article,
+            sort=sort,
+            limit=min(max(limit, 1), 15),
+        )
+
     def pub_hanrei_search(
         keywords: list[str] | None = None,
         court: str | None = None,
@@ -1017,14 +1134,16 @@ def build_autonomous_research_workflow(
         return service.egov.get_article(law_id=law_id, article=article, include_unenforced=True)
 
     def pub_get_text(uri: str, context_window: int = 1) -> dict[str, Any]:
-        """統一URI（law:... / fsa_pc:... / hanrei:...）の完全な原文を取得する。重要な資料は必ず精読すること。"""
+        """統一URI（law:... / fsa_gl:... / fsa_qa:... / fsa_pc:... / hanrei:...）の完全な原文を取得する。重要な資料は必ず精読すること。"""
         return service.get_text(uri, context_window=context_window)
 
     def pub_coverage_status() -> dict[str, Any]:
-        """判例DB・金融庁パブコメDBの収録状況（件数・期間・利用可否）を返す。"""
+        """判例DB・金融庁パブコメDB・監督指針DB・公式Q&A DBの収録状況（件数・期間・利用可否）を返す。"""
         return {
             "hanrei": service.hanrei.coverage(),
             "fsa_pc": service.fsa_pc.coverage(),
+            "fsa_gl": service.fsa_gl.coverage(),
+            "fsa_qa": service.fsa_qa.coverage(),
         }
 
     researcher = LlmAgent(
@@ -1042,19 +1161,22 @@ def build_autonomous_research_workflow(
                 "- **🔴 要確認（『自社サービスが違法か』『この契約を解除できるか』等、業態やスキームの前提次第で結論が180度変わる案件判断で前提が全く不明な場合）**：ツールを呼ばず、調査前に確認したい2〜3問だけ簡潔に質問して終了する。\n"
                 "- 🟢/🟡 で調査に進む場合、実務俗語が含まれそうなら `pub_expand_synonyms` を他検索と並列で実行せよ。\n\n"
                 "### ② 並列ツール実行ループ（最大2〜3ラウンド）＆ 関連性リランキング\n"
-                "- 法令（`pub_law_resolve` / `pub_law_get_article`）・金融庁パブコメ（`pub_fsa_search`）・判例DB（`pub_hanrei_search`）から必要な道具を**並列に**呼び出す。\n"
-                "- `pub_fsa_search` や `pub_hanrei_search` の戻り値に含まれる **`related_laws`（頻出参照条文ヒント）** を確認し、法令条文の原典確認が有益と判断すれば自律的に `pub_law_get_article` で現行条文と未施行改正を確認せよ。\n"
-                "- 重要なパブコメ・判例は上位3〜5件に絞って `pub_get_text` で原文全文を精読し、重要判例は必要に応じて `pub_hanrei_citations` で後続の最高裁判例を確認せよ（大量に読みすぎず2〜3ラウンドで完結させること）。\n"
-                "- 十分な一次資料が揃ったか自ら判断し、揃ったら**ユーザーの目的に対する関連性・権威（最高裁・現行条文・最新パブコメ）・新しさ**でリランキングして核となる資料（3〜8件）を厳選する。\n\n"
+                "- 法令（`pub_law_resolve` / `pub_law_get_article`）・金融庁監督指針・ガイドライン（`pub_fsa_gl_search`）・金融庁公式Q&A/FAQ（`pub_fsa_qa_search`）・金融庁パブコメ（`pub_fsa_search`）・判例DB（`pub_hanrei_search`）から必要な道具を**並列に**呼び出す。\n"
+                "- 金融機関の態勢整備・業規制・開示・AML・バーゼル・TOB・大量保有等の論点では、法令だけでなく **監督指針（`pub_fsa_gl_search`）と公式Q&A（`pub_fsa_qa_search`）** も積極的に並列検索せよ。\n"
+                "- 検索ツールの戻り値に含まれる **`related_laws`（頻出参照条文ヒント）** を確認し、法令条文の原典確認が有益と判断すれば自律的に `pub_law_get_article` で現行条文と未施行改正を確認せよ。\n"
+                "- 重要な資料は上位3〜5件に絞って `pub_get_text` で原文全文を精読し、重要判例は必要に応じて `pub_hanrei_citations` で後続の最高裁判例を確認せよ（大量に読みすぎず2〜3ラウンドで完結させること）。\n"
+                "- 十分な一次資料が揃ったか自ら判断し、揃ったら**ユーザーの目的に対する関連性・権威（最高裁・現行条文・監督指針・公式Q&A・最新パブコメ）・新しさ**でリランキングして核となる資料（3〜8件）を厳選する。\n\n"
                 "### ③ レポート執筆（厳格な一次資料根拠）\n"
-                "- 構成：①結論・要点、②根拠法令・金融庁パブコメ・判例の整理（比較表やMermaid図・数式が有効な場面では積極活用）、③実務上の留意点・検索範囲と未確認事項。\n"
-                "- 根拠となる一次資料には必ずツールで取得した統一URIをそのまま `[law:...]` `[fsa_pc:...]` `[hanrei:...]` 形式で併記せよ（存在しないURIを書くと直後の非AI関所1で差し戻される）。\n"
+                "- 構成：①結論・要点、②根拠法令・監督指針・公式Q&A・パブコメ・判例の整理（比較表やMermaid図・数式が有効な場面では積極活用）、③実務上の留意点・検索範囲と未確認事項。\n"
+                "- 根拠となる一次資料には必ずツールで取得した統一URIをそのまま `[law:...]` `[fsa_gl:...]` `[fsa_qa:...]` `[fsa_pc:...]` `[hanrei:...]` 形式で併記せよ（存在しないURIを書くと直後の非AI関所1で差し戻される）。\n"
                 "- DBが未配置（available=false）または検索していない領域を「該当なし」と断定せず、「未確認・要別途確認」と正直に記載せよ。"
             ),
             inject_gate_errors=True,
         ),
         tools=[
             pub_expand_synonyms,
+            pub_fsa_gl_search,
+            pub_fsa_qa_search,
             pub_fsa_search,
             pub_hanrei_search,
             pub_hanrei_citations,

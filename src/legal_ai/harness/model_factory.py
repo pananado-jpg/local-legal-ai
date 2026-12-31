@@ -61,13 +61,23 @@ def probe_local_openai_model(api_base: str | None, timeout_sec: float = 1.5) -> 
         return {"online": False, "model_id": None, "models": []}
     host = (urlparse(api_base).hostname or "").lower()
     if host not in LOCAL_HOSTS:
-        return {"online": False, "model_id": None, "models": [], "note": "non_local_api_base"}
+        return {
+            "online": False,
+            "model_id": None,
+            "models": [],
+            "note": "non_local_api_base",
+        }
     url = api_base.rstrip("/") + "/models"
     try:
         with httpx.Client(timeout=timeout_sec, trust_env=False) as client:
             r = client.get(url)
         if r.status_code != 200:
-            return {"online": False, "model_id": None, "models": [], "status_code": r.status_code}
+            return {
+                "online": False,
+                "model_id": None,
+                "models": [],
+                "status_code": r.status_code,
+            }
         payload = r.json()
         ids = [m.get("id") for m in (payload.get("data") or []) if isinstance(m, dict) and m.get("id")]
         return {"online": bool(ids), "model_id": ids[0] if ids else None, "models": ids}

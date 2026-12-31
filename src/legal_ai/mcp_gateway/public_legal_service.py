@@ -13,7 +13,9 @@ from legal_ai.config import RuntimeConfig
 from legal_ai.schemas.research import ResearchPacket
 
 from .egov_client import EgovLawClient
+from .fsa_gl_adapter import FsaGlAdapter
 from .fsa_pc_adapter import FsaPcAdapter
+from .fsa_qa_adapter import FsaQaAdapter
 from .hanrei_adapter import HanreiAdapter
 from .registry import SourceRegistry
 from .synonyms import SynonymExpander
@@ -51,6 +53,8 @@ class PublicLegalService:
         )
         self.hanrei = HanreiAdapter(cfg.resolve_path(cfg.paths.hanrei_db))
         self.fsa_pc = FsaPcAdapter(cfg.resolve_path(cfg.paths.fsa_pc_db), synonyms=self.synonyms)
+        self.fsa_gl = FsaGlAdapter(cfg.resolve_path(cfg.paths.fsa_gl_db), synonyms=self.synonyms)
+        self.fsa_qa = FsaQaAdapter(cfg.resolve_path(cfg.paths.fsa_qa_db), synonyms=self.synonyms)
         self.audit_db_path = cfg.resolve_path(cfg.paths.audit_db)
         self.audit_db_path.parent.mkdir(parents=True, exist_ok=True)
         self._audit_lock = threading.Lock()
@@ -60,6 +64,8 @@ class PublicLegalService:
         self.registry = SourceRegistry()
         self.registry.register("hanrei", self._resolve_hanrei)
         self.registry.register("fsa_pc", self._resolve_fsa_pc)
+        self.registry.register("fsa_gl", self._resolve_fsa_gl)
+        self.registry.register("fsa_qa", self._resolve_fsa_qa)
         self.registry.register("law", self._resolve_law)
 
     def _connect_audit(self) -> sqlite3.Connection:
@@ -105,7 +111,15 @@ class PublicLegalService:
             with self._connect_audit() as con:
                 con.execute(
                     "INSERT INTO search_log(at, actor, source, query, hits, matter_id, session_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    (dt.datetime.now(dt.UTC).isoformat(), actor, source, query[:500], int(hits), matter_id, session_id),
+                    (
+                        dt.datetime.now(dt.UTC).isoformat(),
+                        actor,
+                        source,
+                        query[:500],
+                        int(hits),
+                        matter_id,
+                        session_id,
+                    ),
                 )
 
     def purge_session_audit(self, session_id: str) -> None:
@@ -127,7 +141,12 @@ class PublicLegalService:
         res = self.fsa_pc.search(**kwargs)
         q_desc = " ".join(kwargs.get("keywords") or []) or str(kwargs.get("law_id") or kwargs.get("guideline") or "*")
         self.log_search(
-            actor, "pub:fsa_pc", q_desc, int(res.get("total", 0)), matter_id=matter_id, session_id=session_id
+            actor,
+            "pub:fsa_pc",
+            q_desc,
+            int(res.get("total", 0)),
+            matter_id=matter_id,
+            session_id=session_id,
         )
         return res
 
@@ -143,7 +162,54 @@ class PublicLegalService:
         res = self.hanrei.search(**kwargs)
         q_desc = " ".join(kwargs.get("keywords") or []) or str(kwargs.get("law_id") or "*")
         self.log_search(
-            actor, "pub:hanrei", q_desc, int(res.get("total", 0)), matter_id=matter_id, session_id=session_id
+            actor,
+            "pub:hanrei",
+            q_desc,
+            int(res.get("total", 0)),
+            matter_id=matter_id,
+            session_id=session_id,
+        )
+        return res
+
+    def search_fsa_gl(
+        self,
+        *,
+        actor: str = "service",
+        matter_id: str | None = None,
+        session_id: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """金融庁監督指針・ガイドライン検索（監査ログ自動記録付き）。"""
+        res = self.fsa_gl.search(**kwargs)
+        q_desc = " ".join(kwargs.get("keywords") or []) or str(kwargs.get("doc_slug") or kwargs.get("law_id") or "*")
+        self.log_search(
+            actor,
+            "pub:fsa_gl",
+            q_desc,
+            int(res.get("total", 0)),
+            matter_id=matter_id,
+            session_id=session_id,
+        )
+        return res
+
+    def search_fsa_qa(
+        self,
+        *,
+        actor: str = "service",
+        matter_id: str | None = None,
+        session_id: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """金融庁公式Q&A/FAQ検索（監査ログ自動記録付き）。"""
+        res = self.fsa_qa.search(**kwargs)
+        q_desc = " ".join(kwargs.get("keywords") or []) or str(kwargs.get("doc_slug") or kwargs.get("law_id") or "*")
+        self.log_search(
+            actor,
+            "pub:fsa_qa",
+            q_desc,
+            int(res.get("total", 0)),
+            matter_id=matter_id,
+            session_id=session_id,
         )
         return res
 
@@ -152,6 +218,12 @@ class PublicLegalService:
 
     def _resolve_fsa_pc(self, parsed: dict[str, Any], _context_window: int) -> dict[str, Any]:
         return self.fsa_pc.get_text(parsed["qa_id"])
+
+    def _resolve_fsa_gl(self, parsed: dict[str, Any], context_window: int) -> dict[str, Any]:
+        return self.fsa_gl.get_text(parsed["section_uid"], context_window=context_window)
+
+    def _resolve_fsa_qa(self, parsed: dict[str, Any], _context_window: int) -> dict[str, Any]:
+        return self.fsa_qa.get_text(parsed["qa_uid"])
 
     def _resolve_law(self, parsed: dict[str, Any], _context_window: int) -> dict[str, Any]:
         # N-2: `-` は条の枝番専用、項は `:pN` のみ。`-N` の項フォールバックは禁止（架空の枝番が別項に誤解決されるのを防ぐ）
@@ -182,13 +254,25 @@ class PublicLegalService:
                     network_errors.append(err)
                     errors.append(err)
                     results.append(
-                        {"uri": uri, "exists": None, "error_kind": "network", "snippet_match": "none", "error": err}
+                        {
+                            "uri": uri,
+                            "exists": None,
+                            "error_kind": "network",
+                            "snippet_match": "none",
+                            "error": err,
+                        }
                     )
                 else:
                     err = f"URI不実在: `{uri}` ({rec.get('error', 'not_found')})"
                     errors.append(err)
                     results.append(
-                        {"uri": uri, "exists": False, "error_kind": err_kind, "snippet_match": "none", "error": err}
+                        {
+                            "uri": uri,
+                            "exists": False,
+                            "error_kind": err_kind,
+                            "snippet_match": "none",
+                            "error": err,
+                        }
                     )
                 continue
 
@@ -248,6 +332,10 @@ class PublicLegalService:
             )
 
         hydrated_packet = packet.model_copy(
-            update={"authorities": hydrated_auths, "hydrated": True, "gate_status": "passed"}
+            update={
+                "authorities": hydrated_auths,
+                "hydrated": True,
+                "gate_status": "passed",
+            }
         )
         return True, [], hydrated_packet

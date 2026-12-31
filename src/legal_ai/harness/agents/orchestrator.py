@@ -58,7 +58,9 @@ def build_orchestrator(
             tool_context.state["gate:status"] = "pending"
         return {"active_domain_skill": chosen, "matter_id": matter_id}
 
-    def get_verified_research_packet(tool_context: ToolContext | None = None) -> dict[str, Any]:
+    def get_verified_research_packet(
+        tool_context: ToolContext | None = None,
+    ) -> dict[str, Any]:
         """関所1を通過した確定済み ResearchPacket（原文全文ハイドレート済み）を取得する。"""
         if tool_context is None:
             return {"status": "no_context"}

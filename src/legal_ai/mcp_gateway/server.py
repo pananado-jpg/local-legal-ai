@@ -82,7 +82,12 @@ def create_mcp_server(service: PublicLegalService | None = None) -> FastMCP:
             date_to=date_to,
             limit=limit,
         )
-        svc.log_search("mcp", "pub:hanrei", " ".join(keywords or []) or (law_id or ""), res.get("total", 0))
+        svc.log_search(
+            "mcp",
+            "pub:hanrei",
+            " ".join(keywords or []) or (law_id or ""),
+            res.get("total", 0),
+        )
         return res
 
     @mcp.tool()
@@ -114,20 +119,71 @@ def create_mcp_server(service: PublicLegalService | None = None) -> FastMCP:
             date_to=date_to,
             limit=limit,
         )
-        svc.log_search("mcp", "pub:fsa_pc", " ".join(keywords or []) or (law_id or ""), res.get("total", 0))
+        svc.log_search(
+            "mcp",
+            "pub:fsa_pc",
+            " ".join(keywords or []) or (law_id or ""),
+            res.get("total", 0),
+        )
         return res
 
     @mcp.tool()
+    def pub_fsa_gl_search(
+        keywords: list[str] | None = None,
+        doc_slug: str | None = None,
+        category: str | None = None,
+        sector: str | None = None,
+        node_role: str | None = None,
+        law_id: str | None = None,
+        article: str | None = None,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """金融庁監督指針・事務ガイドライン・開示ガイドラインDB（fsa_gl_DB）を検索する。"""
+        return svc.search_fsa_gl(
+            actor="mcp",
+            keywords=keywords,
+            doc_slug=doc_slug,
+            category=category,
+            sector=sector,
+            node_role=node_role,
+            law_id=law_id,
+            article=article,
+            limit=limit,
+        )
+
+    @mcp.tool()
+    def pub_fsa_qa_search(
+        keywords: list[str] | None = None,
+        doc_slug: str | None = None,
+        sector: str | None = None,
+        law_id: str | None = None,
+        article: str | None = None,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """金融庁公式Q&A/FAQ DB（fsa_qa_DB：TOB・大量保有・バーゼル・AML・個人情報・eKYC等）を検索する。"""
+        return svc.search_fsa_qa(
+            actor="mcp",
+            keywords=keywords,
+            doc_slug=doc_slug,
+            sector=sector,
+            law_id=law_id,
+            article=article,
+            limit=limit,
+        )
+
+    @mcp.tool()
     def pub_get_text(uri: str, context_window: int = 1) -> dict[str, Any]:
-        """統一URI（hanrei:H...#24 / fsa_pc:P...#Q001 / law:323AC...#38）から原文全文を取得する。"""
+        """統一URI（hanrei:... / fsa_pc:... / fsa_gl:... / fsa_qa:... / law:...）から原文全文を取得する。"""
         return svc.get_text(uri, context_window=context_window)
 
     @mcp.tool()
     def pub_coverage_status() -> dict[str, Any]:
-        """判例DB・金融庁パブコメDBの収録件数・期間・未収録情報を返す。"""
+        """判例DB・パブコメDB・監督指針DB・公式Q&A DBの収録件数・期間・利用可否を返す。"""
         return {
             "hanrei": svc.hanrei.coverage(),
             "fsa_pc": svc.fsa_pc.coverage(),
+            "fsa_gl": svc.fsa_gl.coverage(),
+            "fsa_qa": svc.fsa_qa.coverage(),
         }
 
     @mcp.tool()

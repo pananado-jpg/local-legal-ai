@@ -52,7 +52,10 @@ def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 14):
 
 
 def _record_tool_evidence(
-    tool: BaseTool, args: dict[str, Any], tool_context: ToolContext, resp: dict[str, Any]
+    tool: BaseTool,
+    args: dict[str, Any],
+    tool_context: ToolContext,
+    resp: dict[str, Any],
 ) -> None:
     """関所1がツール経由で実在URI・ヒット有無を判定できるよう session.state へ決定論的に記録する。"""
     if not isinstance(resp, dict):

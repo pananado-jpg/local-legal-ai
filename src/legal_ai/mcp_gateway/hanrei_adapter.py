@@ -78,7 +78,12 @@ class HanreiAdapter:
         sort: str = "relevance",
     ) -> dict[str, Any]:
         if not self.available:
-            return {"available": False, "total": 0, "items": [], "coverage_note": "hanrei.sqlite 未配置"}
+            return {
+                "available": False,
+                "total": 0,
+                "items": [],
+                "coverage_note": "hanrei.sqlite 未配置",
+            }
 
         where: list[str] = []
         args: list[Any] = []
@@ -127,7 +132,12 @@ class HanreiAdapter:
         with self._connect() as con:
             has_v03 = self._check_v03(con)
             if division and has_v03:
-                div_map = {"民事": "civil", "刑事": "criminal", "行政": "admin", "その他": "other"}
+                div_map = {
+                    "民事": "civil",
+                    "刑事": "criminal",
+                    "行政": "admin",
+                    "その他": "other",
+                }
                 div_val = div_map.get(division, division)
                 where.append("d.division = ?")
                 args.append(div_val)
@@ -197,7 +207,12 @@ class HanreiAdapter:
                         matched_ids,
                     ).fetchall()
                     related_laws = [
-                        {"law_id": x["law_id"], "law_title": x["law_title"], "article": x["article"], "count": x["cnt"]}
+                        {
+                            "law_id": x["law_id"],
+                            "law_title": x["law_title"],
+                            "article": x["article"],
+                            "count": x["cnt"],
+                        }
                         for x in rl_rows
                     ]
                 except sqlite3.OperationalError:
@@ -231,7 +246,10 @@ class HanreiAdapter:
         try:
             cns = [
                 r["norm"]
-                for r in con.execute("SELECT norm FROM case_number WHERE hanrei_id = ? ORDER BY seq", (hanrei_id,))
+                for r in con.execute(
+                    "SELECT norm FROM case_number WHERE hanrei_id = ? ORDER BY seq",
+                    (hanrei_id,),
+                )
             ]
             if cns:
                 meta["case_numbers"] = cns
@@ -266,7 +284,10 @@ class HanreiAdapter:
             if para_seq is None:
                 hns = [
                     f"【{r['type']}】\n{r['text']}"
-                    for r in con.execute("SELECT type, text FROM headnote WHERE hanrei_id = ?", (hanrei_id,))
+                    for r in con.execute(
+                        "SELECT type, text FROM headnote WHERE hanrei_id = ?",
+                        (hanrei_id,),
+                    )
                 ]
                 paras = con.execute(
                     "SELECT seq, section, page_from, text FROM paragraph WHERE hanrei_id = ? ORDER BY seq LIMIT 15",
@@ -293,7 +314,10 @@ class HanreiAdapter:
             ).fetchone()
             if not target:
                 mx = con.execute("SELECT max(seq) FROM paragraph WHERE hanrei_id = ?", (hanrei_id,)).fetchone()[0]
-                return {"found": False, "error": f"paragraph_{para_seq}_not_found (max_seq={mx})"}
+                return {
+                    "found": False,
+                    "error": f"paragraph_{para_seq}_not_found (max_seq={mx})",
+                }
 
             ctx = con.execute(
                 "SELECT seq, section, page_from, text FROM paragraph WHERE hanrei_id = ? AND seq BETWEEN ? AND ? ORDER BY seq",

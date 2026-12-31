@@ -23,6 +23,8 @@ class LlmConfig(BaseModel):
 class PathsConfig(BaseModel):
     hanrei_db: str = "/data/public/hanrei/hanrei.sqlite"
     fsa_pc_db: str = "/data/public/fsa_pc/fsa_pc.sqlite"
+    fsa_gl_db: str = "/data/public/fsa_gl/fsa_gl.sqlite"
+    fsa_qa_db: str = "/data/public/fsa_gl/fsa_qa.sqlite"
     law_master_json: str = "/data/public/laws/法令名簿_eGov.json"
     synonyms_yaml: str = "/data/public/fsa_pc/synonyms.yaml"
     egov_cache_db: str = "/data/public/laws/egov_cache.sqlite"

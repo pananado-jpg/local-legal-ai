@@ -135,6 +135,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
     sessions: dict[str, SessionRecord] = {}
     deleted_sessions: set[str] = set()
     active_jobs: dict[str, set[asyncio.Task[Any]]] = {}
+    session_jobs: dict[str, dict[str, Any]] = {}
     session_io_lock = threading.Lock()
     adk_app_holder: dict[str, Any] = {"instance": None, "model_key": None}
     adk_init_lock = asyncio.Lock()
@@ -285,7 +286,12 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
 
         async def _fsa() -> dict[str, Any]:
             if "fsa_pc" not in sources:
-                return {"available": False, "total": 0, "items": [], "note": "source_excluded"}
+                return {
+                    "available": False,
+                    "total": 0,
+                    "items": [],
+                    "note": "source_excluded",
+                }
             use_kw = search_words if not (law_refs and len(tokens) <= 1) else None
             r = await asyncio.to_thread(
                 svc.search_fsa_pc,
@@ -321,7 +327,12 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
 
         async def _hanrei() -> dict[str, Any]:
             if "hanrei" not in sources:
-                return {"available": False, "total": 0, "items": [], "note": "source_excluded"}
+                return {
+                    "available": False,
+                    "total": 0,
+                    "items": [],
+                    "note": "source_excluded",
+                }
             use_kw = search_words if not (law_refs and len(tokens) <= 1) else None
             return await asyncio.to_thread(
                 svc.search_hanrei,
@@ -387,7 +398,11 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         llm_probe = (
             await asyncio.to_thread(probe_local_openai_model, runtime_cfg.llm.api_base, 0.8)
             if runtime_cfg.llm.provider == "openai" and runtime_cfg.llm.api_base
-            else {"online": True, "model_id": runtime_cfg.llm.model, "models": [runtime_cfg.llm.model]}
+            else {
+                "online": True,
+                "model_id": runtime_cfg.llm.model,
+                "models": [runtime_cfg.llm.model],
+            }
         )
         return {
             "env": runtime_cfg.env,
@@ -424,6 +439,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     "matter_id": s.matter_id,
                     "updated_at": s.updated_at,
                     "message_count": len(s.messages),
+                    "running": bool(session_jobs.get(s.session_id, {}).get("running")),
                 }
                 for s in ordered
             ]
@@ -452,13 +468,62 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         _validate_session_id(session_id)
         if session_id not in sessions:
             raise HTTPException(status_code=404, detail="session_not_found")
-        return sessions[session_id].model_dump()
+        data = sessions[session_id].model_dump()
+        data["running"] = bool(session_jobs.get(session_id, {}).get("running"))
+        return data
+
+    @app.get("/api/sessions/{session_id}/events")
+    async def attach_session_events(session_id: str):
+        """実行中セッションのライブSSEストリームへ再接続し、進行中ステップ・推論・生成文を同期配信する。"""
+        _validate_session_id(session_id)
+        if session_id not in sessions or session_id in deleted_sessions:
+            raise HTTPException(status_code=404, detail="session_not_found")
+        job = session_jobs.get(session_id)
+        sub_q: asyncio.Queue[dict[str, str] | None] = asyncio.Queue()
+
+        def _pack(event: str, payload: dict[str, Any]) -> dict[str, str]:
+            return {"event": event, "data": json.dumps(payload, ensure_ascii=False)}
+
+        if not job or not job.get("running"):
+
+            async def _already_done() -> AsyncGenerator[dict[str, str], None]:
+                yield _pack("done", {"ok": True, "already_done": True})
+
+            return EventSourceResponse(_already_done())
+
+        job["subscribers"].add(sub_q)
+        snap_steps = list(job["steps"].values())
+        snap_thought = job["thought_text"]
+        snap_answer = job["answer_text"]
+
+        async def _reattach_gen() -> AsyncGenerator[dict[str, str], None]:
+            try:
+                for st in snap_steps:
+                    yield _pack("step_update", st)
+                if snap_thought:
+                    yield _pack("thought_delta", {"author": "agent", "delta": snap_thought})
+                if snap_answer:
+                    yield _pack("text_delta", {"author": "agent", "delta": snap_answer})
+                while True:
+                    item = await sub_q.get()
+                    if item is None:
+                        break
+                    yield item
+            finally:
+                job["subscribers"].discard(sub_q)
+
+        return EventSourceResponse(_reattach_gen())
 
     @app.delete("/api/sessions/{session_id}")
     async def delete_session(session_id: str) -> dict[str, Any]:
         _validate_session_id(session_id)
         for task in list(active_jobs.pop(session_id, ())):
             task.cancel()
+        job = session_jobs.pop(session_id, None)
+        if job:
+            job["running"] = False
+            for q in list(job.get("subscribers") or ()):
+                q.put_nowait(None)
         await asyncio.to_thread(_delete_persisted_session, session_id)
         adk_app = adk_app_holder.get("instance")
         if adk_app is not None:
@@ -482,7 +547,10 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
 
     @app.get("/api/viewer/resolve")
     async def viewer_resolve(
-        uri: str = Query(..., description="Unified URI: fsa_pc:P...#Q... / law:...#... / hanrei:H...#..."),
+        uri: str = Query(
+            ...,
+            description="Unified URI: fsa_pc:P...#Q... / law:...#... / hanrei:H...#...",
+        ),
         context_window: int = Query(default=2, ge=0, le=5),
     ) -> dict[str, Any]:
         """右ペイン証拠ビューワー用：統一URIから本物のDB・e-Gov原文と関連メタデータを返す。"""
@@ -509,6 +577,8 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         _validate_session_id(session_id)
         if session_id not in sessions or session_id in deleted_sessions:
             raise HTTPException(status_code=404, detail="session_not_found")
+        if session_jobs.get(session_id, {}).get("running"):
+            raise HTTPException(status_code=409, detail="session_already_running")
 
         rec = sessions[session_id]
         prior_messages = list(rec.messages)
@@ -517,24 +587,52 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         if req.matter_id:
             rec.matter_id = req.matter_id
 
-        user_msg = {"role": "user", "text": req.message, "at": _now_iso(), "mode": req.mode}
+        user_msg = {
+            "role": "user",
+            "text": req.message,
+            "at": _now_iso(),
+            "mode": req.mode,
+        }
         rec.messages.append(user_msg)
         rec.updated_at = _now_iso()
         await asyncio.to_thread(_persist_session, rec)
 
         queue: asyncio.Queue[dict[str, str] | None] = asyncio.Queue()
+        job_state: dict[str, Any] = {
+            "running": True,
+            "steps": {},
+            "thought_text": "",
+            "answer_text": "",
+            "subscribers": {queue},
+        }
+        session_jobs[session_id] = job_state
 
         def _pack(event: str, payload: dict[str, Any]) -> dict[str, str]:
             return {"event": event, "data": json.dumps(payload, ensure_ascii=False)}
 
         async def _emit(event: str, payload: dict[str, Any]) -> None:
-            await queue.put(_pack(event, payload))
+            if event == "step_update" and "step" in payload:
+                if payload["step"] != "orchestrator":
+                    job_state["steps"].pop("orchestrator", None)
+                job_state["steps"][payload["step"]] = payload
+            elif event == "thought_delta":
+                job_state["thought_text"] += payload.get("delta") or ""
+            elif event == "text_delta":
+                job_state["answer_text"] += payload.get("delta") or ""
+            packed = _pack(event, payload)
+            for sub_q in list(job_state["subscribers"]):
+                await sub_q.put(packed)
 
         async def _run_job() -> None:
             try:
                 if req.mode == "adk":
                     await _emit(
-                        "step_update", {"step": "orchestrator", "status": "running", "label": "Google ADK 起動中..."}
+                        "step_update",
+                        {
+                            "step": "orchestrator",
+                            "status": "running",
+                            "label": "Google ADK 起動中...",
+                        },
                     )
                     try:
                         active_key = runtime_cfg.llm.model
@@ -569,38 +667,77 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                                 thought_buf.append(ev["delta"])
                                 if len("".join(thought_buf)) >= 12 or (now_t - last_flush) >= 0.08:
                                     await _emit(
-                                        "thought_delta", {"author": ev["author"], "delta": "".join(thought_buf)}
+                                        "thought_delta",
+                                        {
+                                            "author": ev["author"],
+                                            "delta": "".join(thought_buf),
+                                        },
                                     )
                                     thought_buf.clear()
                                     last_flush = now_t
                             elif ev_type == "text_delta":
                                 if thought_buf:
                                     await _emit(
-                                        "thought_delta", {"author": ev["author"], "delta": "".join(thought_buf)}
+                                        "thought_delta",
+                                        {
+                                            "author": ev["author"],
+                                            "delta": "".join(thought_buf),
+                                        },
                                     )
                                     thought_buf.clear()
                                 text_buf.append(ev["delta"])
                                 if len("".join(text_buf)) >= 8 or (now_t - last_flush) >= 0.06:
-                                    await _emit("text_delta", {"author": ev["author"], "delta": "".join(text_buf)})
+                                    await _emit(
+                                        "text_delta",
+                                        {
+                                            "author": ev["author"],
+                                            "delta": "".join(text_buf),
+                                        },
+                                    )
                                     text_buf.clear()
                                     last_flush = now_t
                             elif ev_type == "step":
                                 if thought_buf:
-                                    await _emit("thought_delta", {"author": ev["step"], "delta": "".join(thought_buf)})
+                                    await _emit(
+                                        "thought_delta",
+                                        {
+                                            "author": ev["step"],
+                                            "delta": "".join(thought_buf),
+                                        },
+                                    )
                                     thought_buf.clear()
                                 if text_buf:
-                                    await _emit("text_delta", {"author": ev["step"], "delta": "".join(text_buf)})
+                                    await _emit(
+                                        "text_delta",
+                                        {
+                                            "author": ev["step"],
+                                            "delta": "".join(text_buf),
+                                        },
+                                    )
                                     text_buf.clear()
                                 await _emit(
                                     "step_update",
-                                    {"step": ev["step"], "status": ev["status"], "label": ev["label"]},
+                                    {
+                                        "step": ev["step"],
+                                        "status": ev["status"],
+                                        "label": ev["label"],
+                                    },
                                 )
                             elif ev_type == "result":
                                 if thought_buf:
-                                    await _emit("thought_delta", {"author": "agent", "delta": "".join(thought_buf)})
+                                    await _emit(
+                                        "thought_delta",
+                                        {
+                                            "author": "agent",
+                                            "delta": "".join(thought_buf),
+                                        },
+                                    )
                                     thought_buf.clear()
                                 if text_buf:
-                                    await _emit("text_delta", {"author": "agent", "delta": "".join(text_buf)})
+                                    await _emit(
+                                        "text_delta",
+                                        {"author": "agent", "delta": "".join(text_buf)},
+                                    )
                                     text_buf.clear()
                                 result = ev["data"]
 
@@ -661,7 +798,11 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 # ---- Direct Real-Data Research Flow ----
                 await _emit(
                     "step_update",
-                    {"step": "query_plan", "status": "running", "label": "Step 1: シソーラス展開 & 法令ID解決..."},
+                    {
+                        "step": "query_plan",
+                        "status": "running",
+                        "label": "Step 1: シソーラス展開 & 法令ID解決...",
+                    },
                 )
                 active_sort = req.sort if req.sort in ("relevance", "newest", "oldest") else "relevance"
                 q_res = await _run_quick_search(
@@ -726,7 +867,13 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 if law_items:
                     lines.append("\n#### 1. 関連法令（e-Gov 法令API v2）")
                     for it in law_items:
-                        citations.append({"uri": it["uri"], "title": it["title"], "source_type": "law"})
+                        citations.append(
+                            {
+                                "uri": it["uri"],
+                                "title": it["title"],
+                                "source_type": "law",
+                            }
+                        )
                         up = f" ※未施行改正 {it['upcoming_count']}件あり" if it.get("upcoming_count") else ""
                         lines.append(f"- **{it['title']}**（施行日: {it.get('as_of') or '?'}{up}） `[{it['uri']}]`")
 
@@ -740,7 +887,13 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         f"\n#### 2. 金融庁パブコメ回答（全 {fsa_res['total']} 件ヒット / 1〜{len(fsa_items_shown)} 件表示）"
                     )
                     for idx, it in enumerate(fsa_items_shown, 1):
-                        citations.append({"uri": it["uri"], "title": it["title"], "source_type": "fsa_pc"})
+                        citations.append(
+                            {
+                                "uri": it["uri"],
+                                "title": it["title"],
+                                "source_type": "fsa_pc",
+                            }
+                        )
                         lines.append(
                             f"- **{idx}. [{it.get('outcome_tag', '')}] {it['title']}** `[{it['uri']}]`\n  > {it['snippet']}…"
                         )
@@ -757,7 +910,13 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         f"\n#### 3. 関連判例（全 {hanrei_res['total']} 件ヒット / 1〜{len(hanrei_items_shown)} 件表示）"
                     )
                     for idx, it in enumerate(hanrei_items_shown, 1):
-                        citations.append({"uri": it["uri"], "title": it["title"], "source_type": "hanrei"})
+                        citations.append(
+                            {
+                                "uri": it["uri"],
+                                "title": it["title"],
+                                "source_type": "hanrei",
+                            }
+                        )
                         lines.append(f"- **{idx}. {it['title']}** `[{it['uri']}]`\n  > {it['snippet']}…")
 
                 # N-3: Direct search status strictly reflects e-Gov outage & zero-hit reality
@@ -826,10 +985,17 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                await _emit("error", {"detail": f"内部エラーが発生しました ({type(exc).__name__}): {str(exc)[:200]}"})
+                await _emit(
+                    "error",
+                    {"detail": f"内部エラーが発生しました ({type(exc).__name__}): {str(exc)[:200]}"},
+                )
                 await _emit("done", {"ok": False})
             finally:
-                await queue.put(None)
+                job_state["running"] = False
+                for sub_q in list(job_state["subscribers"]):
+                    await sub_q.put(None)
+                if session_jobs.get(session_id) is job_state:
+                    session_jobs.pop(session_id, None)
                 cur = asyncio.current_task()
                 if cur is not None:
                     tasks = active_jobs.get(session_id)
@@ -843,11 +1009,14 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         active_jobs.setdefault(session_id, set()).add(job_task)
 
         async def _event_gen() -> AsyncGenerator[dict[str, str], None]:
-            while True:
-                item = await queue.get()
-                if item is None:
-                    break
-                yield item
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    yield item
+            finally:
+                job_state["subscribers"].discard(queue)
 
         return EventSourceResponse(_event_gen())
 
@@ -865,7 +1034,14 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 "display": "standalone",
                 "background_color": "#0d1117",
                 "theme_color": "#0d1117",
-                "icons": [{"src": "/static/icon-brand.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}],
+                "icons": [
+                    {
+                        "src": "/static/icon-brand.svg",
+                        "sizes": "any",
+                        "type": "image/svg+xml",
+                        "purpose": "any",
+                    }
+                ],
                 "description": "Local-first Legal AI Agent 3-Pane Workbench (Google ADK + MCP)",
             },
             media_type="application/manifest+json",
@@ -903,7 +1079,13 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8088)
     args = parser.parse_args()
-    uvicorn.run("legal_ai.bff.main:create_app", factory=True, host=args.host, port=args.port, reload=False)
+    uvicorn.run(
+        "legal_ai.bff.main:create_app",
+        factory=True,
+        host=args.host,
+        port=args.port,
+        reload=False,
+    )
 
 
 if __name__ == "__main__":

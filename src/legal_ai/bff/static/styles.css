@@ -195,7 +195,11 @@ html, body {
 }
 .session-item.active { border-color: var(--primary); box-shadow: inset 3px 0 0 var(--primary); }
 .session-item-title { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.session-item-meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
+.session-item-meta { font-size: 11px; color: var(--muted); margin-top: 2px; display: flex; align-items: center; gap: 6px; }
+.session-running-tag {
+  display: inline-flex; align-items: center; gap: 4px;
+  color: var(--primary); font-weight: 600;
+}
 .session-del-btn {
   flex-shrink: 0; width: 28px; border-radius: 8px;
   border: 1px solid transparent; background: transparent; color: var(--muted);

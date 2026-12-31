@@ -5,10 +5,10 @@ const state = {
   sort: "relevance", // "relevance" | "newest" | "oldest"
   activeSessionId: null,
   sessions: [],
-  busy: false,
   statusData: null,
   knownSchemes: ["law", "fsa_pc", "hanrei"],
-  streamAbortController: null,
+  liveRuns: new Map(), // sessionId -> { controller, steps: Map, thoughtText, answerText, startedAt, autoCollapsed, thinkElapsedSec }
+  uiClockTimer: null,
 };
 
 const SORT_LABELS = {
@@ -447,15 +447,149 @@ function buildWelcomeHtml() {
   `;
 }
 
-function abortActiveStream() {
-  if (state.streamAbortController) {
+function abortSessionStream(sessionId) {
+  const run = state.liveRuns.get(sessionId);
+  if (run) {
     try {
-      state.streamAbortController.abort();
+      run.controller.abort();
     } catch {
       // ignore
     }
-    state.streamAbortController = null;
+    state.liveRuns.delete(sessionId);
   }
+}
+
+function isSessionRunning(sessionId) {
+  return Boolean(sessionId && state.liveRuns.has(sessionId));
+}
+
+function syncComposerState() {
+  const running = isSessionRunning(state.activeSessionId);
+  const btn = $("btn-send");
+  if (btn) btn.disabled = running;
+}
+
+function ensureUiClockLoop() {
+  if (state.uiClockTimer) return;
+  state.uiClockTimer = setInterval(() => {
+    if (!state.liveRuns.size) {
+      clearInterval(state.uiClockTimer);
+      state.uiClockTimer = null;
+      return;
+    }
+    const run = state.liveRuns.get(state.activeSessionId);
+    if (!run) return;
+    const liveCard = document.querySelector("#chat-feed .msg-card.streaming");
+    if (!liveCard) return;
+    const sec = ((performance.now() - run.startedAt) / 1000).toFixed(1);
+    const clk = liveCard.querySelector(".live-clock");
+    if (clk) clk.textContent = `${sec}s`;
+    if (!run.autoCollapsed) {
+      const lbl = liveCard.querySelector(".thinking-label");
+      if (lbl) lbl.textContent = `推論中...（${sec}s・${run.thoughtText.length.toLocaleString()}文字）`;
+    }
+  }, 200);
+}
+
+function renderActiveRunOverlay(sessionId) {
+  const traceBar = $("step-trace-bar");
+  const existingCard = document.querySelector("#chat-feed .msg-card.streaming");
+  if (existingCard) existingCard.remove();
+
+  const run = state.liveRuns.get(sessionId);
+  syncComposerState();
+  if (!run) {
+    if (traceBar) {
+      traceBar.classList.add("hidden");
+      traceBar.innerHTML = "";
+    }
+    return;
+  }
+
+  // Restore live step trace bar
+  if (traceBar) {
+    traceBar.classList.remove("hidden");
+    if (run.steps.size) {
+      traceBar.innerHTML = Array.from(run.steps.values())
+        .map((st) => {
+          const iconHtml =
+            st.status === "done"
+              ? ico("check", "ico-xs")
+              : st.status === "warning"
+                ? ico("warn", "ico-xs")
+                : ico("think", "ico-xs");
+          const lbl = escapeHtml(st.label);
+          return `<div class="step-line ${escapeHtml(st.status)}" title="${lbl}">${iconHtml}<span>${lbl}</span></div>`;
+        })
+        .join("");
+      traceBar.scrollTop = traceBar.scrollHeight;
+    } else {
+      traceBar.innerHTML = `<div class="step-line">${ico("think", "ico-xs")}<span>調査を実行中...</span></div>`;
+    }
+  }
+
+  const pill = $("gate-status-pill");
+  if (pill) {
+    pill.className = "gate-pill info";
+    pill.innerHTML = `${ico("think", "ico-xs")} 実行中`;
+  }
+
+  // Restore live streaming card if thought or answer has started
+  if (run.thoughtText || run.answerText) {
+    const cardEl = ensureActiveLiveCard(run);
+    const tb = cardEl.querySelector(".thinking-body");
+    if (tb) {
+      tb.textContent = run.thoughtText;
+      tb.scrollTop = tb.scrollHeight;
+    }
+    if (run.autoCollapsed) {
+      const det = cardEl.querySelector(".thinking-panel");
+      if (det) {
+        det.classList.add("done");
+        det.open = false;
+        const sum = det.querySelector(".thinking-summary-left");
+        if (sum) {
+          sum.innerHTML = `<span class="with-ico">${ico("think", "ico-xs")}<span>推論完了（${run.thinkElapsedSec || "0.0"}s・${run.thoughtText.length.toLocaleString()}文字）</span></span>`;
+        }
+      }
+    }
+    if (run.answerText) {
+      const ab = cardEl.querySelector(".live-answer-body");
+      if (ab) {
+        ab.innerHTML = renderMarkdownWithCitations(run.answerText, { allowMermaid: false }) + `<span class="live-cursor"></span>`;
+      }
+    }
+  }
+  ensureUiClockLoop();
+}
+
+function ensureActiveLiveCard(run) {
+  let liveCard = document.querySelector("#chat-feed .msg-card.streaming");
+  if (liveCard) return liveCard;
+  const feed = $("chat-feed");
+  const welcome = feed.querySelector(".welcome-hero, .welcome-box");
+  if (welcome) welcome.remove();
+  liveCard = document.createElement("div");
+  liveCard.className = "msg-card assistant streaming";
+  const sec = ((performance.now() - run.startedAt) / 1000).toFixed(1);
+  liveCard.innerHTML = `
+    <div class="msg-role">
+      <span class="with-ico">${ico("agent", "ico-xs")}<span>AI調査（推論中）</span></span>
+      <span class="live-clock">${sec}s</span>
+    </div>
+    <details class="thinking-panel" open>
+      <summary>
+        <span class="thinking-summary-left"><span class="pulse-dot"></span><span class="thinking-label">推論プロセス...</span></span>
+        <span class="thinking-summary-hint">折りたたみ</span>
+      </summary>
+      <div class="thinking-body"></div>
+    </details>
+    <div class="msg-body live-answer-body"></div>
+  `;
+  feed.appendChild(liveCard);
+  requestAnimationFrame(() => liveCard.scrollIntoView({ behavior: "smooth", block: "start" }));
+  ensureUiClockLoop();
+  return liveCard;
 }
 
 function updateGatePill(gateStatus) {
@@ -483,16 +617,12 @@ function updateGatePill(gateStatus) {
 }
 
 function startDraftSession() {
-  abortActiveStream();
+  // Never abort running background sessions when starting a new parallel session!
   state.activeSessionId = null;
   $("active-session-title").textContent = "新規調査";
   updateGatePill(null);
-  const traceBar = $("step-trace-bar");
-  if (traceBar) {
-    traceBar.classList.add("hidden");
-    traceBar.innerHTML = "";
-  }
   renderMessages([]);
+  renderActiveRunOverlay(null);
   document.querySelectorAll(".session-item.active").forEach((el) => el.classList.remove("active"));
   switchMobilePane("pane-center");
   const inp = $("chat-input");
@@ -513,9 +643,7 @@ async function createSession(title = "新規法務調査") {
 }
 
 async function deleteSession(sessionId) {
-  if (state.activeSessionId === sessionId) {
-    abortActiveStream();
-  }
+  abortSessionStream(sessionId);
   await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
   if (state.activeSessionId === sessionId) {
     startDraftSession();
@@ -536,11 +664,13 @@ async function refreshSessions() {
   box.innerHTML = state.sessions
     .map((s) => {
       const safeSid = escapeHtml(s.session_id);
+      const running = Boolean(s.running || state.liveRuns.has(s.session_id));
+      const runBadge = running ? `<span class="session-running-tag"><span class="pulse-dot"></span>実行中</span>` : "";
       return `
       <div class="session-row">
         <button type="button" class="session-item ${s.session_id === state.activeSessionId ? "active" : ""}" data-sid="${safeSid}">
           <div class="session-item-title">${escapeHtml(s.title)}</div>
-          <div class="session-item-meta">${s.message_count}件・${escapeHtml(formatLocalTime(s.updated_at))}</div>
+          <div class="session-item-meta">${runBadge}<span>${s.message_count}件・${escapeHtml(formatLocalTime(s.updated_at))}</span></div>
         </button>
         <button type="button" class="session-del-btn" data-del-sid="${safeSid}" title="削除">${ico("close", "ico-xs")}</button>
       </div>
@@ -559,7 +689,7 @@ async function refreshSessions() {
 }
 
 async function loadSession(sessionId) {
-  abortActiveStream();
+  // Never abort running background sessions when switching!
   const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
   if (!res.ok) return;
   const rec = await res.json();
@@ -568,6 +698,12 @@ async function loadSession(sessionId) {
   const lastAssistant = [...(rec.messages || [])].reverse().find((m) => m.role === "assistant");
   updateGatePill(lastAssistant ? lastAssistant.gate_status : null);
   renderMessages(rec.messages || []);
+  if (rec.running && !state.liveRuns.has(rec.session_id)) {
+    // Re-attach to an in-flight server job (e.g. after page reload)
+    attachToRunningSession(rec.session_id);
+  } else {
+    renderActiveRunOverlay(rec.session_id);
+  }
   await refreshSessions();
   switchMobilePane("pane-center");
 }
@@ -1168,61 +1304,13 @@ function renderViewer(payload) {
   `;
 }
 
-async function sendQuery(text) {
-  const q = text.trim();
-  if (!q || state.busy) return;
-  if (!state.activeSessionId) {
-    try {
-      await createSession(q.slice(0, 28));
-    } catch (e) {
-      appendMessageElement({ role: "assistant", text: `エラーが発生しました: ${String(e)}`, at: new Date().toISOString() });
-      return;
-    }
-  }
-
-  const streamSessionId = state.activeSessionId;
-  abortActiveStream();
-  const controller = new AbortController();
-  state.streamAbortController = controller;
-
-  state.busy = true;
-  $("btn-send").disabled = true;
-  $("chat-input").value = "";
-  switchMobilePane("pane-center");
-
-  appendMessageElement({ role: "user", text: q, at: new Date().toISOString() });
-
-  const traceBar = $("step-trace-bar");
-  traceBar.classList.remove("hidden");
-  traceBar.innerHTML = `<div class="step-line">${ico("think", "ico-xs")}<span>調査を開始しています...</span></div>`;
-  const pill = $("gate-status-pill");
-  pill.className = "gate-pill";
-  pill.textContent = "実行中...";
-
-  let liveCard = null;
-  let liveThoughtText = "";
-  let liveAnswerText = "";
-  let thinkStartedAt = null;
-  let thinkElapsedSec = null;
-  let thinkTimer = null;
-  let autoCollapsed = false;
+async function consumeSessionSse(streamSessionId, fetchPromise, run, originalQuery = null) {
   let receivedAssistant = false;
   let receivedDone = false;
-
-  const cleanupLiveTimer = () => {
-    if (thinkTimer) {
-      clearInterval(thinkTimer);
-      thinkTimer = null;
-    }
-  };
+  const isCurrent = () => state.activeSessionId === streamSessionId;
 
   try {
-    const res = await fetch(`/api/sessions/${encodeURIComponent(streamSessionId)}/stream`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: q, mode: state.mode, sort: state.sort }),
-      signal: controller.signal,
-    });
+    const res = await fetchPromise;
     if (!res.ok) {
       const errBody = await res.json().catch(() => ({}));
       throw new Error(errBody.detail || `HTTP ${res.status}`);
@@ -1234,63 +1322,6 @@ async function sendQuery(text) {
     const reader = res.body.getReader();
     const decoder = new TextDecoder("utf-8");
     let buf = "";
-    const stepMap = new Map();
-
-    const isCurrentSession = () => state.activeSessionId === streamSessionId;
-
-    const ensureLiveCard = () => {
-      if (liveCard) return liveCard;
-      const feed = $("chat-feed");
-      const welcome = feed.querySelector(".welcome-hero, .welcome-box");
-      if (welcome) welcome.remove();
-      liveCard = document.createElement("div");
-      liveCard.className = "msg-card assistant streaming";
-      liveCard.innerHTML = `
-        <div class="msg-role">
-          <span class="with-ico">${ico("agent", "ico-xs")}<span>AI調査（推論中）</span></span>
-          <span class="live-clock">0.0s</span>
-        </div>
-        <details class="thinking-panel" open>
-          <summary>
-            <span class="thinking-summary-left"><span class="pulse-dot"></span><span class="thinking-label">推論プロセス...</span></span>
-            <span class="thinking-summary-hint">折りたたみ</span>
-          </summary>
-          <div class="thinking-body"></div>
-        </details>
-        <div class="msg-body live-answer-body"></div>
-      `;
-      feed.appendChild(liveCard);
-      requestAnimationFrame(() => liveCard.scrollIntoView({ behavior: "smooth", block: "start" }));
-      thinkStartedAt = performance.now();
-      thinkTimer = setInterval(() => {
-        if (!liveCard || !thinkStartedAt || !isCurrentSession()) return;
-        const sec = ((performance.now() - thinkStartedAt) / 1000).toFixed(1);
-        const clk = liveCard.querySelector(".live-clock");
-        if (clk) clk.textContent = `${sec}s`;
-        if (!autoCollapsed) {
-          const lbl = liveCard.querySelector(".thinking-label");
-          if (lbl) lbl.textContent = `推論中...（${sec}s・${liveThoughtText.length.toLocaleString()}文字）`;
-        }
-      }, 200);
-      return liveCard;
-    };
-
-    const redrawSteps = () => {
-      if (!isCurrentSession()) return;
-      traceBar.innerHTML = Array.from(stepMap.values())
-        .map((st) => {
-          const iconHtml =
-            st.status === "done"
-              ? ico("check", "ico-xs")
-              : st.status === "warning"
-                ? ico("warn", "ico-xs")
-                : ico("think", "ico-xs");
-          const lbl = escapeHtml(st.label);
-          return `<div class="step-line ${escapeHtml(st.status)}" title="${lbl}">${iconHtml}<span>${lbl}</span></div>`;
-        })
-        .join("");
-      traceBar.scrollTop = traceBar.scrollHeight;
-    };
 
     while (true) {
       const { value, done } = await reader.read();
@@ -1314,90 +1345,174 @@ async function sendQuery(text) {
           continue;
         }
 
-        if (!isCurrentSession()) continue;
-
         if (evName === "step_update") {
-          if (payload.step !== "orchestrator" && stepMap.has("orchestrator")) {
-            stepMap.delete("orchestrator");
+          if (payload.step !== "orchestrator" && run.steps.has("orchestrator")) {
+            run.steps.delete("orchestrator");
           }
-          stepMap.set(payload.step, payload);
-          redrawSteps();
+          run.steps.set(payload.step, payload);
+          if (isCurrent()) {
+            const traceBar = $("step-trace-bar");
+            if (traceBar) {
+              traceBar.classList.remove("hidden");
+              traceBar.innerHTML = Array.from(run.steps.values())
+                .map((st) => {
+                  const iconHtml =
+                    st.status === "done"
+                      ? ico("check", "ico-xs")
+                      : st.status === "warning"
+                        ? ico("warn", "ico-xs")
+                        : ico("think", "ico-xs");
+                  const lbl = escapeHtml(st.label);
+                  return `<div class="step-line ${escapeHtml(st.status)}" title="${lbl}">${iconHtml}<span>${lbl}</span></div>`;
+                })
+                .join("");
+              traceBar.scrollTop = traceBar.scrollHeight;
+            }
+          }
         } else if (evName === "thought_delta") {
-          const cardEl = ensureLiveCard();
-          liveThoughtText += payload.delta || "";
-          const tb = cardEl.querySelector(".thinking-body");
-          if (tb) {
-            tb.textContent = liveThoughtText;
-            tb.scrollTop = tb.scrollHeight;
+          run.thoughtText += payload.delta || "";
+          if (isCurrent()) {
+            const cardEl = ensureActiveLiveCard(run);
+            const tb = cardEl.querySelector(".thinking-body");
+            if (tb) {
+              tb.textContent = run.thoughtText;
+              tb.scrollTop = tb.scrollHeight;
+            }
           }
         } else if (evName === "text_delta") {
-          const cardEl = ensureLiveCard();
-          if (!autoCollapsed) {
-            autoCollapsed = true;
-            thinkElapsedSec = thinkStartedAt ? ((performance.now() - thinkStartedAt) / 1000).toFixed(1) : "0.0";
+          if (!run.autoCollapsed) {
+            run.autoCollapsed = true;
+            run.thinkElapsedSec = ((performance.now() - run.startedAt) / 1000).toFixed(1);
+          }
+          run.answerText += payload.delta || "";
+          if (isCurrent()) {
+            const cardEl = ensureActiveLiveCard(run);
             const det = cardEl.querySelector(".thinking-panel");
-            if (det) {
+            if (det && det.open) {
               det.classList.add("done");
               det.open = false;
               const sum = det.querySelector(".thinking-summary-left");
               if (sum) {
-                sum.innerHTML = `<span class="with-ico">${ico("think", "ico-xs")}<span>推論完了（${thinkElapsedSec}s・${liveThoughtText.length.toLocaleString()}文字）</span></span>`;
+                sum.innerHTML = `<span class="with-ico">${ico("think", "ico-xs")}<span>推論完了（${run.thinkElapsedSec}s・${run.thoughtText.length.toLocaleString()}文字）</span></span>`;
               }
             }
-          }
-          liveAnswerText += payload.delta || "";
-          const ab = cardEl.querySelector(".live-answer-body");
-          if (ab) {
-            ab.innerHTML = renderMarkdownWithCitations(liveAnswerText, { allowMermaid: false }) + `<span class="live-cursor"></span>`;
+            const ab = cardEl.querySelector(".live-answer-body");
+            if (ab) {
+              ab.innerHTML = renderMarkdownWithCitations(run.answerText, { allowMermaid: false }) + `<span class="live-cursor"></span>`;
+            }
           }
         } else if (evName === "assistant_message") {
           receivedAssistant = true;
-          cleanupLiveTimer();
-          if (liveCard) {
-            liveCard.remove();
-            liveCard = null;
+          if (!payload.thought_text && run.thoughtText) {
+            payload.thought_text = run.thoughtText;
           }
-          if (!payload.thought_text && liveThoughtText) {
-            payload.thought_text = liveThoughtText;
+          if (isCurrent()) {
+            const liveCard = document.querySelector("#chat-feed .msg-card.streaming");
+            if (liveCard) liveCard.remove();
+            appendMessageElement(payload);
+            updateGatePill(payload.gate_status);
           }
-          appendMessageElement(payload);
-          updateGatePill(payload.gate_status);
         } else if (evName === "viewer_suggest" && payload.uri) {
-          openViewer(payload.uri);
+          if (isCurrent()) openViewer(payload.uri);
         } else if (evName === "error") {
           throw new Error(payload.detail || "ストリーム処理中にエラーが発生しました");
         } else if (evName === "done") {
           receivedDone = true;
+          if (payload.already_done && isCurrent()) {
+            await loadSession(streamSessionId);
+          }
         }
       }
     }
-    if (!receivedDone && !receivedAssistant && state.activeSessionId === streamSessionId) {
+    if (!receivedDone && !receivedAssistant && isCurrent()) {
       throw new Error("サーバーからの応答が途中で切断されました");
     }
-    await refreshSessions();
   } catch (e) {
     if (e && e.name === "AbortError") {
       return;
     }
-    if (state.activeSessionId === streamSessionId) {
-      if (liveCard) {
-        liveCard.remove();
-        liveCard = null;
-      }
-      if (!receivedAssistant) {
-        $("chat-input").value = q;
+    if (isCurrent()) {
+      const liveCard = document.querySelector("#chat-feed .msg-card.streaming");
+      if (liveCard) liveCard.remove();
+      if (!receivedAssistant && originalQuery) {
+        $("chat-input").value = originalQuery;
       }
       updateGatePill("verification_unavailable");
       appendMessageElement({ role: "assistant", text: `エラーが発生しました: ${String(e)}`, at: new Date().toISOString() });
     }
   } finally {
-    cleanupLiveTimer();
-    if (state.streamAbortController === controller) {
-      state.streamAbortController = null;
+    if (state.liveRuns.get(streamSessionId) === run) {
+      state.liveRuns.delete(streamSessionId);
     }
-    state.busy = false;
-    $("btn-send").disabled = false;
+    if (isCurrent()) {
+      syncComposerState();
+    }
+    await refreshSessions();
   }
+}
+
+function attachToRunningSession(sessionId) {
+  if (state.liveRuns.has(sessionId)) return;
+  const controller = new AbortController();
+  const run = {
+    controller,
+    steps: new Map(),
+    thoughtText: "",
+    answerText: "",
+    startedAt: performance.now(),
+    autoCollapsed: false,
+    thinkElapsedSec: "0.0",
+  };
+  state.liveRuns.set(sessionId, run);
+  renderActiveRunOverlay(sessionId);
+  const fetchPromise = fetch(`/api/sessions/${encodeURIComponent(sessionId)}/events`, {
+    method: "GET",
+    signal: controller.signal,
+  });
+  consumeSessionSse(sessionId, fetchPromise, run, null);
+}
+
+async function sendQuery(text) {
+  const q = text.trim();
+  if (!q) return;
+  if (state.activeSessionId && isSessionRunning(state.activeSessionId)) return;
+
+  if (!state.activeSessionId) {
+    try {
+      await createSession(q.slice(0, 28));
+    } catch (e) {
+      appendMessageElement({ role: "assistant", text: `エラーが発生しました: ${String(e)}`, at: new Date().toISOString() });
+      return;
+    }
+  }
+
+  const streamSessionId = state.activeSessionId;
+  const controller = new AbortController();
+  const run = {
+    controller,
+    steps: new Map(),
+    thoughtText: "",
+    answerText: "",
+    startedAt: performance.now(),
+    autoCollapsed: false,
+    thinkElapsedSec: "0.0",
+  };
+  state.liveRuns.set(streamSessionId, run);
+
+  $("chat-input").value = "";
+  switchMobilePane("pane-center");
+  appendMessageElement({ role: "user", text: q, at: new Date().toISOString() });
+  renderActiveRunOverlay(streamSessionId);
+  refreshSessions();
+
+  const fetchPromise = fetch(`/api/sessions/${encodeURIComponent(streamSessionId)}/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message: q, mode: state.mode, sort: state.sort }),
+    signal: controller.signal,
+  });
+  // Fire and track per-session so user can switch or create parallel sessions immediately!
+  consumeSessionSse(streamSessionId, fetchPromise, run, q);
 }
 
 function openStatusModal() {

@@ -512,7 +512,13 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             finally:
                 job["subscribers"].discard(sub_q)
 
-        return EventSourceResponse(_reattach_gen())
+        return EventSourceResponse(
+            _reattach_gen(),
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @app.post("/api/sessions/{session_id}/cancel")
     async def cancel_session_job(session_id: str) -> dict[str, Any]:
@@ -1036,7 +1042,13 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             finally:
                 job_state["subscribers"].discard(queue)
 
-        return EventSourceResponse(_event_gen())
+        return EventSourceResponse(
+            _event_gen(),
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     # ---- Static PWA Frontend ----
     if STATIC_DIR.exists():

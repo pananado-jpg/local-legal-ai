@@ -142,7 +142,10 @@ class AnswerCitationGateAgent(BaseAgent):
     _max_iterations: int = PrivateAttr(default=2)
 
     def __init__(self, name: str, service: PublicLegalService, max_iterations: int = 2) -> None:
-        super().__init__(name=name, description="関所1: 最終回答内の全引用URI実在検証＋確定ResearchPacket格納")
+        super().__init__(
+            name=name,
+            description="関所1: 最終回答内の全引用URI実在検証＋確定ResearchPacket格納",
+        )
         self._service = service
         self._max_iterations = max_iterations
 
@@ -406,7 +409,10 @@ class MultiSourceRetrieverAgent(BaseAgent):
     _max_per_source: int = PrivateAttr(default=12)
 
     def __init__(self, name: str, service: PublicLegalService, max_per_source: int = 12) -> None:
-        super().__init__(name=name, description="SearchPlanに基づき公開知識DB群を並列直接検索する非AIエージェント")
+        super().__init__(
+            name=name,
+            description="SearchPlanに基づき公開知識DB群を並列直接検索する非AIエージェント",
+        )
         self._service = service
         self._max_per_source = max_per_source
 
@@ -614,7 +620,10 @@ class CitationGateAgent(BaseAgent):
     _max_iterations: int = PrivateAttr(default=2)
 
     def __init__(self, name: str, service: PublicLegalService, max_iterations: int = 2) -> None:
-        super().__init__(name=name, description="関所1: 引用URI実在検証＋原文全文(full_text)無改変自動添付")
+        super().__init__(
+            name=name,
+            description="関所1: 引用URI実在検証＋原文全文(full_text)無改変自動添付",
+        )
         self._service = service
         self._max_iterations = max_iterations
 
@@ -638,9 +647,16 @@ class CitationGateAgent(BaseAgent):
             status = "escalated_to_human" if attempt >= self._max_iterations else "retry_needed"
             yield Event(
                 author=self.name,
-                content=types.Content(role="model", parts=[types.Part(text=f"[関所1 NG (試行{attempt})] {errors}")]),
+                content=types.Content(
+                    role="model",
+                    parts=[types.Part(text=f"[関所1 NG (試行{attempt})] {errors}")],
+                ),
                 actions=EventActions(
-                    state_delta={"gate:attempt": attempt, "gate:errors": errors, "gate:status": status}
+                    state_delta={
+                        "gate:attempt": attempt,
+                        "gate:errors": errors,
+                        "gate:status": status,
+                    }
                 ),
             )
             return
@@ -657,9 +673,16 @@ class CitationGateAgent(BaseAgent):
             status = "escalated_to_human" if attempt >= self._max_iterations else "retry_needed"
             yield Event(
                 author=self.name,
-                content=types.Content(role="model", parts=[types.Part(text=f"[関所1 NG (試行{attempt})] {errors}")]),
+                content=types.Content(
+                    role="model",
+                    parts=[types.Part(text=f"[関所1 NG (試行{attempt})] {errors}")],
+                ),
                 actions=EventActions(
-                    state_delta={"gate:attempt": attempt, "gate:errors": errors, "gate:status": status}
+                    state_delta={
+                        "gate:attempt": attempt,
+                        "gate:errors": errors,
+                        "gate:status": status,
+                    }
                 ),
             )
             return
@@ -696,7 +719,13 @@ class CitationGateAgent(BaseAgent):
         yield Event(
             author=self.name,
             content=types.Content(role="model", parts=[types.Part(text=msg)]),
-            actions=EventActions(state_delta={"gate:attempt": attempt, "gate:errors": errors, "gate:status": status}),
+            actions=EventActions(
+                state_delta={
+                    "gate:attempt": attempt,
+                    "gate:errors": errors,
+                    "gate:status": status,
+                }
+            ),
         )
 
 
@@ -735,7 +764,10 @@ def build_research_pipeline(
 
     def pub_coverage_status() -> dict[str, Any]:
         """判例DB・金融庁パブコメDBの収録件数・期間を返す。"""
-        return {"hanrei": service.hanrei.coverage(), "fsa_pc": service.fsa_pc.coverage()}
+        return {
+            "hanrei": service.hanrei.coverage(),
+            "fsa_pc": service.fsa_pc.coverage(),
+        }
 
     # Step 1a: QueryPlanner（ツール有り：俗語展開＋法令ID解決）
     query_planner = LlmAgent(
@@ -817,7 +849,12 @@ def build_research_pipeline(
             inject_gate_errors=True,
             state_injections=[("Step 3 厳選URIリスト", "triage:list")],
         ),
-        tools=[pub_get_text, pub_hanrei_citations, pub_law_get_article, pub_coverage_status],
+        tools=[
+            pub_get_text,
+            pub_hanrei_citations,
+            pub_law_get_article,
+            pub_coverage_status,
+        ],
         output_key="evidence:deep_notes",
         before_model_callback=before_model,
         before_tool_callback=before_tool,
@@ -864,7 +901,13 @@ def build_research_pipeline(
     return SequentialAgent(
         name="ResearchPipeline",
         description="①汎用法務調査パイプライン（法令・金融庁パブコメ・判例を検索→精読→関所1検証＆原文自動添付）",
-        sub_agents=[query_planner, plan_structurer, multi_retriever, triage_selector, verify_loop],
+        sub_agents=[
+            query_planner,
+            plan_structurer,
+            multi_retriever,
+            triage_selector,
+            verify_loop,
+        ],
     )
 
 
@@ -907,7 +950,7 @@ def build_autonomous_research_workflow(
     """
     model = build_model(cfg, override_model=override_model)
     before_model = make_before_model_guard(cfg)
-    before_tool = make_before_tool_guard(cfg, max_tool_calls=14)
+    before_tool = make_before_tool_guard(cfg, max_tool_calls=10)
     after_tool = make_after_tool_guard(cfg)
 
     def pub_expand_synonyms(query_text: str) -> dict[str, Any]:
@@ -979,7 +1022,10 @@ def build_autonomous_research_workflow(
 
     def pub_coverage_status() -> dict[str, Any]:
         """判例DB・金融庁パブコメDBの収録状況（件数・期間・利用可否）を返す。"""
-        return {"hanrei": service.hanrei.coverage(), "fsa_pc": service.fsa_pc.coverage()}
+        return {
+            "hanrei": service.hanrei.coverage(),
+            "fsa_pc": service.fsa_pc.coverage(),
+        }
 
     researcher = LlmAgent(
         name="AutonomousLegalResearcher",
@@ -998,7 +1044,7 @@ def build_autonomous_research_workflow(
                 "### ② 並列ツール実行ループ（最大2〜3ラウンド）＆ 関連性リランキング\n"
                 "- 法令（`pub_law_resolve` / `pub_law_get_article`）・金融庁パブコメ（`pub_fsa_search`）・判例DB（`pub_hanrei_search`）から必要な道具を**並列に**呼び出す。\n"
                 "- `pub_fsa_search` や `pub_hanrei_search` の戻り値に含まれる **`related_laws`（頻出参照条文ヒント）** を確認し、法令条文の原典確認が有益と判断すれば自律的に `pub_law_get_article` で現行条文と未施行改正を確認せよ。\n"
-                "- 重要なパブコメ・判例は `pub_get_text` で原文全文を精読し、重要判例は必要に応じて `pub_hanrei_citations` で後続の最高裁判例を確認せよ。\n"
+                "- 重要なパブコメ・判例は上位3〜5件に絞って `pub_get_text` で原文全文を精読し、重要判例は必要に応じて `pub_hanrei_citations` で後続の最高裁判例を確認せよ（大量に読みすぎず2〜3ラウンドで完結させること）。\n"
                 "- 十分な一次資料が揃ったか自ら判断し、揃ったら**ユーザーの目的に対する関連性・権威（最高裁・現行条文・最新パブコメ）・新しさ**でリランキングして核となる資料（3〜8件）を厳選する。\n\n"
                 "### ③ レポート執筆（厳格な一次資料根拠）\n"
                 "- 構成：①結論・要点、②根拠法令・金融庁パブコメ・判例の整理（比較表やMermaid図・数式が有効な場面では積極活用）、③実務上の留意点・検索範囲と未確認事項。\n"

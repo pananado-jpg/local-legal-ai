@@ -22,6 +22,7 @@ const state = {
 const DRAFT_NEW_KEY = "__new__";
 const STORAGE_ACTIVE_SID = "local_legal_ai_active_sid";
 const STORAGE_THEME = "local_legal_ai_theme";
+const STORAGE_MODE = "local_legal_ai_mode";
 
 function showToast(message, kind = "info") {
   const wrap = $("toast-container");
@@ -508,16 +509,31 @@ function buildWelcomeMetricsHtml() {
   `;
 }
 
-function setMode(newMode) {
-  state.mode = newMode;
-  document.querySelectorAll(".mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === newMode));
-  document.querySelectorAll(".welcome-mode-card").forEach((c) => c.classList.toggle("active", c.dataset.mode === newMode));
+function setMode(newMode, opts = {}) {
+  const { persist = true } = opts;
+  state.mode = newMode === "adk" ? "adk" : "direct";
+  if (persist) {
+    try {
+      localStorage.setItem(STORAGE_MODE, state.mode);
+    } catch {
+      // ignore
+    }
+  }
+  document.querySelectorAll(".mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === state.mode));
+  document.querySelectorAll(".welcome-mode-card").forEach((c) => c.classList.toggle("active", c.dataset.mode === state.mode));
   const hint = $("mode-hint");
   if (hint) {
     hint.innerHTML =
-      newMode === "direct"
+      state.mode === "direct"
         ? `${ico("flash", "ico-xs")} 高速調査`
         : `${ico("agent", "ico-xs")} AI調査`;
+  }
+  const inp = $("chat-input");
+  if (inp) {
+    inp.placeholder =
+      state.mode === "adk"
+        ? "AIに法務調査・相談を入力（Ctrl+Enterで送信）"
+        : "キーワード・法令名でDBを0.1秒検索（Ctrl+Enterで送信）";
   }
 }
 
@@ -657,12 +673,12 @@ function renderActiveRunOverlay(sessionId) {
     pill.innerHTML = `${ico("think", "ico-xs")} 実行中`;
   }
 
-  // Restore live streaming card if thought or answer has started
-  if (run.thoughtText || run.answerText) {
+  // Always show the live streaming card immediately when a session is running in AI mode (or has thought/answer)
+  if (run.mode === "adk" || run.thoughtText || run.answerText) {
     const cardEl = ensureActiveLiveCard(run);
     const tb = cardEl.querySelector(".thinking-body");
     if (tb) {
-      tb.textContent = run.thoughtText;
+      tb.textContent = run.thoughtText || "モデルに接続中...";
       tb.scrollTop = tb.scrollHeight;
     }
     if (run.autoCollapsed) {
@@ -881,6 +897,10 @@ async function loadSession(sessionId, opts = {}) {
   persistActiveSessionPointer(rec.session_id);
 
   $("active-session-title").textContent = rec.title;
+  const lastMsg = (rec.messages || [])[(rec.messages || []).length - 1];
+  if (switching && lastMsg && (lastMsg.mode === "adk" || lastMsg.mode === "direct")) {
+    setMode(lastMsg.mode, { persist: false });
+  }
   const lastAssistant = [...(rec.messages || [])].reverse().find((m) => m.role === "assistant");
   updateGatePill(lastAssistant ? lastAssistant.gate_status : null);
   renderMessages(rec.messages || [], { skipScroll: preserveScroll });
@@ -1704,6 +1724,7 @@ function attachToRunningSession(sessionId) {
   if (state.liveRuns.has(sessionId)) return;
   const controller = new AbortController();
   const run = {
+    mode: "adk",
     controller,
     steps: new Map(),
     thoughtText: "",
@@ -1738,6 +1759,7 @@ async function sendQuery(text) {
   const streamSessionId = state.activeSessionId;
   const controller = new AbortController();
   const run = {
+    mode: state.mode,
     controller,
     steps: new Map(),
     thoughtText: "",
@@ -1872,6 +1894,12 @@ function initEvents() {
     const savedTheme = localStorage.getItem(STORAGE_THEME);
     if (savedTheme === "light" || savedTheme === "dark") {
       document.documentElement.dataset.theme = savedTheme;
+    }
+    const savedMode = localStorage.getItem(STORAGE_MODE);
+    if (savedMode === "adk" || savedMode === "direct") {
+      setMode(savedMode, { persist: false });
+    } else {
+      setMode(state.mode, { persist: false });
     }
   } catch {
     // ignore

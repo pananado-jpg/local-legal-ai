@@ -21,9 +21,38 @@ from legal_ai.harness.agents.research_pipeline import build_fast_research_workfl
 from legal_ai.harness.skill_loader import SkillLoader
 from legal_ai.mcp_gateway.public_legal_service import PublicLegalService
 
+TOOL_DISPLAY_NAMES: dict[str, str] = {
+    "pub_expand_synonyms": "シソーラス展開",
+    "pub_fsa_search": "金融庁パブコメ検索",
+    "pub_hanrei_search": "判例DB検索",
+    "pub_hanrei_citations": "判例引用グラフ照会",
+    "pub_law_resolve": "法令ID解決",
+    "pub_law_get_article": "e-Gov条文取得",
+    "pub_get_text": "一次資料・原文精読",
+    "pub_coverage_status": "DB収録範囲確認",
+}
+
+
+def _summarize_tool_response(name: str, resp: Any) -> str:
+    label = TOOL_DISPLAY_NAMES.get(name, name)
+    if not isinstance(resp, dict):
+        return f"{label} 完了"
+    if resp.get("blocked"):
+        return f"{label}: 上限到達"
+    if "total" in resp:
+        items_n = len(resp.get("items") or [])
+        return f"{label}: {resp.get('total')}件ヒット（上位{items_n}件取得）"
+    if resp.get("found") and resp.get("uri"):
+        title = str(resp.get("title") or resp.get("uri"))[:36]
+        return f"{label}: {title}"
+    if "hits" in resp and isinstance(resp["hits"], list):
+        return f"{label}: {len(resp['hits'])}語展開"
+    return f"{label} 完了"
+
+
 AGENT_STEP_LABELS: dict[str, str] = {
     "LegalOrchestrator": "司令塔 (意図分類・最終回答統合)",
-    "AutonomousLegalResearcher": "自律法務リサーチャー (目的推論・並列調査・執筆)",
+    "AutonomousLegalResearcher": "自律法務リサーチャー",
     "QueryPlanner": "Step 1a: 法務翻訳・シソーラス展開・法令ID解決",
     "PlanStructurer": "Step 1b: SearchPlan 構造化",
     "MultiSourceRetriever": "Step 2: 公開DB・e-Gov 並列直接検索（非AI）",
@@ -48,9 +77,15 @@ class LegalAiApp:
             self.service = service or PublicLegalService(self.cfg)
             skill_loader = SkillLoader(self.cfg.resolve_path(self.cfg.paths.skills_dir))
             self.root_agent = build_fast_research_workflow(
-                self.cfg, service=self.service, skill_loader=skill_loader, override_model=override_model
+                self.cfg,
+                service=self.service,
+                skill_loader=skill_loader,
+                override_model=override_model,
             )
-            self._final_authors = {"AutonomousLegalResearcher", "LegalAnswerSynthesizer"}
+            self._final_authors = {
+                "AutonomousLegalResearcher",
+                "LegalAnswerSynthesizer",
+            }
         else:
             self.root_agent, self.service = build_orchestrator(self.cfg, service=service, override_model=override_model)
             self._final_authors = {self.root_agent.name}
@@ -109,6 +144,7 @@ class LegalAiApp:
         events_trace: list[dict[str, Any]] = []
         final_text = ""
         thought_chunks: list[str] = []
+        tool_round = 0
 
         async for event in self.runner.run_async(
             user_id=user_id,
@@ -129,13 +165,22 @@ class LegalAiApp:
                             continue
                         if getattr(p, "thought", False):
                             thought_chunks.append(ptxt)
-                            yield {"type": "thought_delta", "author": author, "delta": ptxt}
+                            yield {
+                                "type": "thought_delta",
+                                "author": author,
+                                "delta": ptxt,
+                            }
                         elif author in self._final_authors:
-                            yield {"type": "text_delta", "author": author, "delta": ptxt}
+                            yield {
+                                "type": "text_delta",
+                                "author": author,
+                                "delta": ptxt,
+                            }
                 continue
 
             text_parts = []
             fn_calls = []
+            fn_resps = []
             if event.content and event.content.parts:
                 for p in event.content.parts:
                     if getattr(p, "thought", False):
@@ -147,14 +192,33 @@ class LegalAiApp:
                     fc = getattr(p, "function_call", None)
                     if fc and getattr(fc, "name", None):
                         fn_calls.append(fc.name)
+                    fr = getattr(p, "function_response", None)
+                    if fr and getattr(fr, "name", None):
+                        fn_resps.append((fr.name, getattr(fr, "response", None)))
             joined = "\n".join(text_parts).strip()
             base_label = AGENT_STEP_LABELS.get(author, author)
             if fn_calls:
+                tool_round += 1
+                pretty = [TOOL_DISPLAY_NAMES.get(n, n) for n in fn_calls]
+                counts: dict[str, int] = {}
+                for name in pretty:
+                    counts[name] = counts.get(name, 0) + 1
+                summary = " / ".join(f"{k}×{v}" if v > 1 else k for k, v in list(counts.items())[:4])
                 yield {
                     "type": "step",
-                    "step": author,
+                    "step": f"tool_round_{tool_round}",
                     "status": "running",
-                    "label": f"{base_label} → ツール実行: {', '.join(fn_calls[:3])}",
+                    "label": f"調査ラウンド {tool_round} 実行中: {summary}",
+                }
+            elif fn_resps:
+                summaries = [_summarize_tool_response(n, r) for n, r in fn_resps[:3]]
+                if len(fn_resps) > 3:
+                    summaries.append(f"他{len(fn_resps) - 3}件")
+                yield {
+                    "type": "step",
+                    "step": f"tool_round_{max(tool_round, 1)}",
+                    "status": "done",
+                    "label": f"調査ラウンド {max(tool_round, 1)} 完了: {' / '.join(summaries)}",
                 }
             elif joined:
                 events_trace.append({"author": author, "text": joined[:300]})
@@ -162,12 +226,18 @@ class LegalAiApp:
                     final_text = joined
                 short_note = (
                     joined.splitlines()[0][:90]
-                    if author in ("AutoQueryPlanner", "MultiSourceRetriever", "EvidenceHydrator", "CitationGate1")
-                    else "完了"
+                    if author
+                    in (
+                        "AutoQueryPlanner",
+                        "MultiSourceRetriever",
+                        "EvidenceHydrator",
+                        "CitationGate1",
+                    )
+                    else "回答生成完了"
                 )
                 yield {
                     "type": "step",
-                    "step": author,
+                    "step": f"{author}_{tool_round}",
                     "status": "done",
                     "label": f"{base_label}：{short_note}",
                 }

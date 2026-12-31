@@ -7,6 +7,8 @@ const state = {
   sessions: [],
   busy: false,
   statusData: null,
+  knownSchemes: ["law", "fsa_pc", "hanrei"],
+  streamAbortController: null,
 };
 
 const SORT_LABELS = {
@@ -16,6 +18,12 @@ const SORT_LABELS = {
 };
 
 const $ = (id) => document.getElementById(id);
+
+function ico(name, extraClass = "") {
+  const safe = String(name || "").replace(/[^a-z0-9_-]/gi, "");
+  const cls = extraClass ? `ico ${extraClass}` : "ico";
+  return `<svg class="${cls}" aria-hidden="true"><use href="/static/icons.svg#ico-${safe}"></use></svg>`;
+}
 
 function escapeHtml(str) {
   return String(str || "")
@@ -33,29 +41,90 @@ function formatLocalTime(isoStr) {
 }
 
 function classifyUri(uri) {
-  if (uri.startsWith("fsa_pc:")) return "fsa_pc";
-  if (uri.startsWith("law:")) return "law";
-  if (uri.startsWith("hanrei:")) return "hanrei";
+  const scheme = String(uri || "").split(":", 1)[0].toLowerCase();
+  if (scheme === "fsa_pc") return "fsa_pc";
+  if (scheme === "hanrei") return "hanrei";
   return "law";
 }
 
 function sanitizeHtml(html) {
-  return String(html || "")
-    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
-    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, "");
+  const raw = String(html || "");
+  if (window.DOMPurify && typeof window.DOMPurify.sanitize === "function") {
+    return window.DOMPurify.sanitize(raw, {
+      FORBID_TAGS: ["img", "iframe", "style", "script", "object", "embed", "form", "input", "textarea", "svg", "math", "meta", "base"],
+      FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "onfocus", "style"],
+      ALLOWED_URI_REGEXP: /^https?:\/\//i,
+    });
+  }
+  return `<pre>${escapeHtml(raw)}</pre>`;
 }
 
-function replaceUnifiedUrisWithChips(html) {
-  // Replace `<code>[law:...]</code>` or `[fsa_pc:...]` or bare `[hanrei:...]` cleanly
-  return String(html || "")
-    .replace(/<code>\[((?:fsa_pc|law|hanrei):[^\]\s<]+)\]<\/code>/g, (_, uri) => {
-      const cls = classifyUri(uri);
-      return `<button type="button" class="uri-chip ${cls}" data-uri="${uri}">${uri}</button>`;
-    })
-    .replace(/\[((?:fsa_pc|law|hanrei):[^\]\s<]+)\]/g, (_, uri) => {
-      const cls = classifyUri(uri);
-      return `<button type="button" class="uri-chip ${cls}" data-uri="${uri}">${uri}</button>`;
-    });
+function getUriSchemePattern() {
+  const schemes = (state.knownSchemes || ["law", "fsa_pc", "hanrei"])
+    .map((s) => String(s).replace(/[^a-z0-9_]/gi, ""))
+    .filter(Boolean);
+  const alt = schemes.length ? schemes.join("|") : "law|fsa_pc|hanrei";
+  return new RegExp(`\\[((?:${alt}):[^\\]\\s<"&']+)\\]`, "gi");
+}
+
+function replaceUnifiedUrisInDom(sanitizedHtml) {
+  // M-1: Parse sanitized HTML via <template> and mutate ONLY text nodes / <code> nodes — NEVER regex-replace HTML attributes!
+  const tpl = document.createElement("template");
+  tpl.innerHTML = String(sanitizedHtml || "");
+  const uriRe = getUriSchemePattern();
+
+  // First replace standalone <code>[scheme:...]</code> elements
+  tpl.content.querySelectorAll("code").forEach((codeEl) => {
+    const txt = (codeEl.textContent || "").trim();
+    const m = new RegExp(`^\\[((?:${(state.knownSchemes || ["law", "fsa_pc", "hanrei"]).join("|")}):[^\\]\\s<"&']+)\\]$`, "i").exec(txt);
+    if (m) {
+      const uri = m[1];
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `uri-chip ${classifyUri(uri)}`;
+      btn.dataset.uri = uri;
+      btn.textContent = uri;
+      codeEl.replaceWith(btn);
+    }
+  });
+
+  // Then walk text nodes only (cannot break attribute values)
+  const walker = document.createTreeWalker(tpl.content, NodeFilter.SHOW_TEXT);
+  const textNodes = [];
+  let node;
+  while ((node = walker.nextNode())) {
+    if (node.parentElement && node.parentElement.closest("pre, code, button")) continue;
+    if (uriRe.test(node.nodeValue || "")) {
+      textNodes.push(node);
+    }
+    uriRe.lastIndex = 0;
+  }
+
+  for (const tNode of textNodes) {
+    const text = tNode.nodeValue || "";
+    const frag = document.createDocumentFragment();
+    let lastIdx = 0;
+    uriRe.lastIndex = 0;
+    let m;
+    while ((m = uriRe.exec(text)) !== null) {
+      if (m.index > lastIdx) {
+        frag.appendChild(document.createTextNode(text.slice(lastIdx, m.index)));
+      }
+      const uri = m[1];
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `uri-chip ${classifyUri(uri)}`;
+      btn.dataset.uri = uri;
+      btn.textContent = uri;
+      frag.appendChild(btn);
+      lastIdx = m.index + m[0].length;
+    }
+    if (lastIdx < text.length) {
+      frag.appendChild(document.createTextNode(text.slice(lastIdx)));
+    }
+    tNode.replaceWith(frag);
+  }
+  return tpl.innerHTML;
 }
 
 function fallbackMarkdown(mdText) {
@@ -152,10 +221,10 @@ function renderMarkdownWithCitations(mdText, opts = {}) {
   }
   html = sanitizeHtml(html);
 
-  // 6. Convert unified URIs into interactive viewer chips BEFORE restoring math/mermaid blocks
-  html = replaceUnifiedUrisWithChips(html);
+  // 6. Convert unified URIs into interactive viewer chips safely on DOM text nodes ONLY (M-1)
+  html = replaceUnifiedUrisInDom(html);
 
-  // 7. Restore & render KaTeX math
+  // 7. Restore & render KaTeX math & Mermaid on DOM text nodes ONLY (M-1)
   const renderMath = (expr, displayMode) => {
     if (window.katex && typeof window.katex.renderToString === "function") {
       try {
@@ -166,18 +235,52 @@ function renderMarkdownWithCitations(mdText, opts = {}) {
     }
     return displayMode ? `<pre>${escapeHtml(expr)}</pre>` : `<code>${escapeHtml(expr)}</code>`;
   };
-  html = html.replace(/(?:<p>)?@@MATH_BLOCK_(\d+)@@(?:<\/p>)?/g, (_, i) => {
-    return `<div class="math-block">${renderMath(mathBlocks[Number(i)], true)}</div>`;
-  });
-  html = html.replace(/@@MATH_INLINE_(\d+)@@/g, (_, i) => renderMath(mathInlines[Number(i)], false));
+  const tpl2 = document.createElement("template");
+  tpl2.innerHTML = html;
+  const tokenRe = /@@(MATH_BLOCK|MATH_INLINE|MERMAID_BLOCK)_(\d+)@@/g;
+  const walker2 = document.createTreeWalker(tpl2.content, NodeFilter.SHOW_TEXT);
+  const placeholderNodes = [];
+  let n2;
+  while ((n2 = walker2.nextNode())) {
+    if (tokenRe.test(n2.nodeValue || "")) placeholderNodes.push(n2);
+    tokenRe.lastIndex = 0;
+  }
+  for (const tNode of placeholderNodes) {
+    const text = tNode.nodeValue || "";
+    const frag = document.createDocumentFragment();
+    let last = 0;
+    tokenRe.lastIndex = 0;
+    let m;
+    while ((m = tokenRe.exec(text)) !== null) {
+      if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+      const kind = m[1];
+      const idx = Number(m[2]);
+      const holder = document.createElement("span");
+      if (kind === "MATH_BLOCK") {
+        holder.innerHTML = `<div class="math-block">${renderMath(mathBlocks[idx], true)}</div>`;
+      } else if (kind === "MATH_INLINE") {
+        holder.innerHTML = renderMath(mathInlines[idx], false);
+      } else if (kind === "MERMAID_BLOCK") {
+        const code = mermaidBlocks[idx] || "";
+        const wrap = document.createElement("div");
+        wrap.className = "mermaid-wrap";
+        wrap.dataset.mermaidSrc = code;
+        const inner = document.createElement("div");
+        inner.className = "mermaid";
+        inner.textContent = code;
+        wrap.appendChild(inner);
+        frag.appendChild(wrap);
+        last = m.index + m[0].length;
+        continue;
+      }
+      while (holder.firstChild) frag.appendChild(holder.firstChild);
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+    tNode.replaceWith(frag);
+  }
 
-  // 8. Restore Mermaid containers for async SVG rendering
-  html = html.replace(/(?:<p>)?@@MERMAID_BLOCK_(\d+)@@(?:<\/p>)?/g, (_, i) => {
-    const code = escapeHtml(mermaidBlocks[Number(i)]);
-    return `<div class="mermaid-wrap" data-mermaid-src="${code}"><div class="mermaid">${code}</div></div>`;
-  });
-
-  return html;
+  return tpl2.innerHTML;
 }
 
 let mermaidSeq = 0;
@@ -189,7 +292,7 @@ async function renderMermaidDiagrams(rootEl) {
   window.mermaid.initialize({
     startOnLoad: false,
     theme: isDark ? "dark" : "default",
-    securityLevel: "loose",
+    securityLevel: "strict",
     fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN", sans-serif',
   });
   for (const wrap of wraps) {
@@ -216,8 +319,12 @@ function switchMobilePane(targetId) {
 
 async function fetchStatus() {
   const res = await fetch("/api/status");
+  if (!res.ok) return;
   const data = await res.json();
   state.statusData = data;
+  if (Array.isArray(data.sources?.schemes) && data.sources.schemes.length) {
+    state.knownSchemes = data.sources.schemes;
+  }
   $("env-badge").textContent = `${data.env} | ${data.llm.allow_external_llm ? "dev" : "local-only"}`;
 
   const fsa = data.sources.fsa_pc;
@@ -233,7 +340,7 @@ async function fetchStatus() {
         <span class="${llm.online ? "status-ok" : "status-off"}">${llm.online ? "ONLINE" : "STANDBY"}</span>
       </div>
       <div class="status-card-sub">
-        ${llm.online ? escapeHtml(llm.active_model || llm.model) : "未起動（⚡高速調査は即利用可・LLM起動でADK自動接続）"}
+        ${llm.online ? escapeHtml(llm.active_model || llm.model) : "未起動（高速調査は利用可）"}
       </div>
     </div>
   `);
@@ -309,53 +416,77 @@ function setMode(newMode) {
   document.querySelectorAll(".welcome-mode-card").forEach((c) => c.classList.toggle("active", c.dataset.mode === newMode));
   const hint = $("mode-hint");
   if (hint) {
-    hint.textContent =
+    hint.innerHTML =
       newMode === "direct"
-        ? "⚡ 実データ高速調査モード（0.1秒・ハルシネーション0%）"
-        : "🤖 Google ADK 自律調査モード（目的推論・並列深掘り・関所1検証）";
+        ? `${ico("flash", "ico-xs")} 高速調査`
+        : `${ico("agent", "ico-xs")} AI調査`;
   }
 }
 
 function buildWelcomeHtml() {
   return `
     <div class="welcome-hero">
-      <div class="welcome-emblem" aria-hidden="true">
-        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M12 3v18"/>
-          <path d="M5 7h14"/>
-          <path d="M3 14l2-7 2 7a2.5 2.5 0 0 1-4 0Z"/>
-          <path d="M17 14l2-7 2 7a2.5 2.5 0 0 1-4 0Z"/>
-          <path d="M8 21h8"/>
-        </svg>
-      </div>
-      <div class="welcome-kicker">LOCAL-FIRST LEGAL INTELLIGENCE</div>
-      <h2 class="welcome-heading">一次資料に基づく、完全ローカル法務調査</h2>
-      <p class="welcome-sub">
-        法令・金融庁パブコメ・判例の一次情報だけを根拠に、すべての引用を機械検証して提示します。
-      </p>
+      <div class="welcome-emblem" aria-hidden="true">${ico("brand", "ico-xl")}</div>
+      <h2 class="welcome-heading">local-legal-ai</h2>
       <div class="welcome-metrics">${buildWelcomeMetricsHtml()}</div>
       <div class="welcome-mode-grid">
         <button type="button" class="welcome-mode-card ${state.mode === "direct" ? "active" : ""}" data-mode="direct">
-          <div class="wmc-head"><span>⚡ 高速調査</span><span class="wmc-tag">0.1s</span></div>
-          <div class="wmc-desc">キーワード・条文・シソーラス展開で全件を網羅検索し、Q&amp;Aと公式PDFへ即アクセス</div>
+          <div class="wmc-head">
+            <span class="with-ico">${ico("flash", "ico-sm")}<span>高速調査</span></span>
+            <span class="wmc-tag">0.1s</span>
+          </div>
         </button>
         <button type="button" class="welcome-mode-card ${state.mode === "adk" ? "active" : ""}" data-mode="adk">
-          <div class="wmc-head"><span>🤖 AI 自律調査</span><span class="wmc-tag">ADK + Gate 1</span></div>
-          <div class="wmc-desc">目的推論・並列ツール探索・関連性厳選を行い、関所1で検証済みの法務レポートを執筆</div>
+          <div class="wmc-head">
+            <span class="with-ico">${ico("agent", "ico-sm")}<span>AI調査</span></span>
+            <span class="wmc-tag">ADK</span>
+          </div>
         </button>
       </div>
     </div>
   `;
 }
 
-function startDraftSession() {
-  state.activeSessionId = null;
-  $("active-session-title").textContent = "新規法務調査";
-  const pill = $("gate-status-pill");
-  if (pill) {
-    pill.className = "gate-pill";
-    pill.textContent = "関所1 待機中";
+function abortActiveStream() {
+  if (state.streamAbortController) {
+    try {
+      state.streamAbortController.abort();
+    } catch {
+      // ignore
+    }
+    state.streamAbortController = null;
   }
+}
+
+function updateGatePill(gateStatus) {
+  const pill = $("gate-status-pill");
+  if (!pill) return;
+  if (gateStatus === "passed") {
+    pill.className = "gate-pill passed";
+    pill.innerHTML = `${ico("shield", "ico-xs")} 引用URI実在確認済`;
+  } else if (gateStatus === "clarification") {
+    pill.className = "gate-pill info";
+    pill.innerHTML = `${ico("info", "ico-xs")} 確認質問`;
+  } else if (gateStatus === "no_hits") {
+    pill.className = "gate-pill";
+    pill.innerHTML = `${ico("check", "ico-xs")} 該当なし`;
+  } else if (gateStatus === "verification_unavailable") {
+    pill.className = "gate-pill warn";
+    pill.innerHTML = `${ico("warn", "ico-xs")} 検証通信エラー`;
+  } else if (gateStatus === "escalated_to_human") {
+    pill.className = "gate-pill danger";
+    pill.innerHTML = `${ico("warn", "ico-xs")} 未検証・要確認`;
+  } else {
+    pill.className = "gate-pill";
+    pill.textContent = "待機中";
+  }
+}
+
+function startDraftSession() {
+  abortActiveStream();
+  state.activeSessionId = null;
+  $("active-session-title").textContent = "新規調査";
+  updateGatePill(null);
   const traceBar = $("step-trace-bar");
   if (traceBar) {
     traceBar.classList.add("hidden");
@@ -374,6 +505,7 @@ async function createSession(title = "新規法務調査") {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ title }),
   });
+  if (!res.ok) throw new Error(`セッション作成に失敗しました (HTTP ${res.status})`);
   const rec = await res.json();
   state.activeSessionId = rec.session_id;
   $("active-session-title").textContent = rec.title;
@@ -381,6 +513,9 @@ async function createSession(title = "新規法務調査") {
 }
 
 async function deleteSession(sessionId) {
+  if (state.activeSessionId === sessionId) {
+    abortActiveStream();
+  }
   await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
   if (state.activeSessionId === sessionId) {
     startDraftSession();
@@ -390,6 +525,7 @@ async function deleteSession(sessionId) {
 
 async function refreshSessions() {
   const res = await fetch("/api/sessions?non_empty=true");
+  if (!res.ok) return;
   const data = await res.json();
   state.sessions = data.sessions || [];
   const box = $("session-list");
@@ -398,17 +534,18 @@ async function refreshSessions() {
     return;
   }
   box.innerHTML = state.sessions
-    .map(
-      (s) => `
+    .map((s) => {
+      const safeSid = escapeHtml(s.session_id);
+      return `
       <div class="session-row">
-        <button type="button" class="session-item ${s.session_id === state.activeSessionId ? "active" : ""}" data-sid="${s.session_id}">
+        <button type="button" class="session-item ${s.session_id === state.activeSessionId ? "active" : ""}" data-sid="${safeSid}">
           <div class="session-item-title">${escapeHtml(s.title)}</div>
-          <div class="session-item-meta">${s.message_count}件のやり取り・${escapeHtml(formatLocalTime(s.updated_at))}</div>
+          <div class="session-item-meta">${s.message_count}件・${escapeHtml(formatLocalTime(s.updated_at))}</div>
         </button>
-        <button type="button" class="session-del-btn" data-del-sid="${s.session_id}" title="このセッションを削除">✕</button>
+        <button type="button" class="session-del-btn" data-del-sid="${safeSid}" title="削除">${ico("close", "ico-xs")}</button>
       </div>
-    `
-    )
+    `;
+    })
     .join("");
   box.querySelectorAll(".session-item").forEach((btn) => {
     btn.addEventListener("click", () => loadSession(btn.dataset.sid));
@@ -422,11 +559,14 @@ async function refreshSessions() {
 }
 
 async function loadSession(sessionId) {
+  abortActiveStream();
   const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
   if (!res.ok) return;
   const rec = await res.json();
   state.activeSessionId = rec.session_id;
   $("active-session-title").textContent = rec.title;
+  const lastAssistant = [...(rec.messages || [])].reverse().find((m) => m.role === "assistant");
+  updateGatePill(lastAssistant ? lastAssistant.gate_status : null);
   renderMessages(rec.messages || []);
   await refreshSessions();
   switchMobilePane("pane-center");
@@ -554,8 +694,12 @@ function attachDirectSearchControls(card, msg) {
     query: meta.query,
     sort: meta.sort || "relevance",
     hlTerms: buildHighlightTerms(meta.query, dr.synonyms_expanded),
+    fsaAvailable: meta.fsa_available !== false && dr.fsa_available !== false,
+    fsaNote: meta.fsa_note || dr.fsa_note || "",
     fsaTotal: Number(meta.fsa_total || 0),
     fsaShown: Number(meta.fsa_shown || 0),
+    hanreiAvailable: meta.hanrei_available !== false && dr.hanrei_available !== false,
+    hanreiNote: meta.hanrei_note || dr.hanrei_note || "",
     hanreiTotal: Number(meta.hanrei_total || 0),
     hanreiShown: Number(meta.hanrei_shown || 0),
     loading: false,
@@ -575,23 +719,6 @@ function attachDirectSearchControls(card, msg) {
   card.appendChild(extraWrap);
   card.appendChild(loadMoreBar);
 
-  const wireInteractive = (root) => {
-    root.querySelectorAll(".qa-hit-card").forEach((el) => {
-      el.addEventListener("click", (e) => {
-        if (e.target.closest("a")) return;
-        document.querySelectorAll(".qa-hit-card.selected").forEach((x) => x.classList.remove("selected"));
-        el.classList.add("selected");
-        openViewer(el.dataset.uri);
-      });
-    });
-    root.querySelectorAll(".uri-chip").forEach((btn) => {
-      btn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        openViewer(btn.dataset.uri);
-      });
-    });
-  };
-
   const renderInitialDirectBody = (lawItems, fsaItems, hanItems, synHits) => {
     let html = "";
     if (synHits && synHits.length) {
@@ -600,18 +727,21 @@ function attachDirectSearchControls(card, msg) {
         .join(" / ")}</div>`;
     }
     html += renderLawCardsHtml(lawItems);
-    if (fsaItems && fsaItems.length) {
-      html += `<div class="hit-section-title">金融庁パブコメ Q&amp;A（全 ${ctrl.fsaTotal} 件 / クリックで右ペインに全文＆公式PDF）</div>`;
+    if (!ctrl.fsaAvailable) {
+      html += `<div class="hit-section-title">金融庁パブコメ Q&amp;A</div><div class="db-warn-note with-ico">${ico("warn", "ico-xs")}<span>データベース未接続（${escapeHtml(ctrl.fsaNote || "未配置")}）</span></div>`;
+    } else if (fsaItems && fsaItems.length) {
+      html += `<div class="hit-section-title">金融庁パブコメ Q&amp;A（全 ${ctrl.fsaTotal} 件）</div>`;
       html += `<div class="qa-hit-list" data-src="fsa_pc">${renderFsaHitCardsHtml(fsaItems, 1, ctrl.hlTerms)}</div>`;
     } else {
       html += `<div class="hit-section-title">金融庁パブコメ Q&amp;A</div><div class="muted-note">該当なし</div>`;
     }
-    if (hanItems && hanItems.length) {
+    if (!ctrl.hanreiAvailable) {
+      html += `<div class="hit-section-title">関連判例</div><div class="db-warn-note with-ico">${ico("warn", "ico-xs")}<span>判例DB未接続（${escapeHtml(ctrl.hanreiNote || "未配置")}）</span></div>`;
+    } else if (hanItems && hanItems.length) {
       html += `<div class="hit-section-title">関連判例（全 ${ctrl.hanreiTotal} 件）</div>`;
       html += `<div class="qa-hit-list" data-src="hanrei">${renderHanreiHitCardsHtml(hanItems, 1, ctrl.hlTerms)}</div>`;
     }
     bodyEl.innerHTML = html;
-    wireInteractive(bodyEl);
   };
 
   if (msg.direct_results) {
@@ -639,7 +769,7 @@ function attachDirectSearchControls(card, msg) {
             )
             .join("")}
         </div>
-        <button type="button" class="sort-pill btn-top-jump" title="この回答の先頭へ戻る">↑ 先頭</button>
+        <button type="button" class="sort-pill btn-top-jump with-ico" title="先頭へ">${ico("up", "ico-xs")}<span>先頭</span></button>
       </div>
     `;
     toolbar.querySelectorAll(".sort-pill[data-sort]").forEach((b) => {
@@ -658,7 +788,7 @@ function attachDirectSearchControls(card, msg) {
     if (fsaRem === 0 && hanRem === 0) {
       if (ctrl.fsaTotal > 0 || ctrl.hanreiTotal > 0) {
         loadMoreBar.style.display = "flex";
-        loadMoreBar.innerHTML = `<span>✓ ヒット全件（${escapeHtml(countSummary)}）を表示済み</span>`;
+        loadMoreBar.innerHTML = `<span class="with-ico">${ico("check", "ico-xs")}<span>全件表示済み（${escapeHtml(countSummary)}）</span></span>`;
       } else {
         loadMoreBar.style.display = "none";
       }
@@ -710,8 +840,10 @@ function attachDirectSearchControls(card, msg) {
           limit: batch,
           offset,
           sort: ctrl.sort,
+          session_id: state.activeSessionId,
         }),
       });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       const bucket = data.results?.[src] || {};
       const items = bucket.items || [];
@@ -729,11 +861,8 @@ function attachDirectSearchControls(card, msg) {
             ? renderFsaHitCardsHtml(items, offset + 1, ctrl.hlTerms)
             : renderHanreiHitCardsHtml(items, offset + 1, ctrl.hlTerms);
         while (frag.firstChild) {
-          const node = frag.firstChild;
-          listEl.appendChild(node);
-          wireInteractive(node.parentElement === listEl ? node : listEl);
+          listEl.appendChild(frag.firstChild);
         }
-        wireInteractive(listEl);
         if (src === "fsa_pc") {
           ctrl.fsaShown += items.length;
           if (typeof bucket.total === "number") ctrl.fsaTotal = bucket.total;
@@ -762,14 +891,18 @@ function attachDirectSearchControls(card, msg) {
           limit: 20,
           offset: 0,
           sort: newSort,
+          session_id: state.activeSessionId,
         }),
       });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       const lawItems = data.results?.law || [];
       const fsa = data.results?.fsa_pc || {};
       const han = data.results?.hanrei || {};
       const fsaItems = fsa.items || [];
       const hanItems = han.items || [];
+      ctrl.fsaAvailable = fsa.available !== false;
+      ctrl.hanreiAvailable = han.available !== false;
       ctrl.fsaTotal = Number(fsa.total || 0);
       ctrl.fsaShown = fsaItems.length;
       ctrl.hanreiTotal = Number(han.total || 0);
@@ -788,7 +921,7 @@ function attachDirectSearchControls(card, msg) {
 
 function appendMessageElement(msg) {
   const feed = $("chat-feed");
-  const welcome = feed.querySelector(".welcome-box");
+  const welcome = feed.querySelector(".welcome-hero, .welcome-box");
   if (welcome) welcome.remove();
 
   const card = document.createElement("div");
@@ -813,27 +946,41 @@ function appendMessageElement(msg) {
     const thoughtHtml = msg.thought_text
       ? `<details class="thinking-panel done">
            <summary>
-             <span class="thinking-summary-left">💭 推論プロセス（${msg.thought_text.length.toLocaleString()}文字）</span>
-             <span class="thinking-summary-hint">クリックで展開</span>
+             <span class="thinking-summary-left with-ico">${ico("think", "ico-xs")}<span>推論プロセス（${msg.thought_text.length.toLocaleString()}文字）</span></span>
+             <span class="thinking-summary-hint">展開</span>
            </summary>
            <div class="thinking-body">${escapeHtml(msg.thought_text)}</div>
          </details>`
       : "";
+    const gateWarnHtml =
+      msg.gate_status === "escalated_to_human" || msg.gate_status === "verification_unavailable"
+        ? `<div class="gate-warning-banner ${msg.gate_status === "verification_unavailable" ? "warn" : "danger"}">
+             <strong class="with-ico">${ico("warn", "ico-sm")}<span>${
+               msg.gate_status === "verification_unavailable"
+                 ? "外部API通信エラーのため一部引用URIの実在検証が完了できませんでした"
+                 : "関所1 未通過（人確認必須）：引用URIの不実在または未検証の主張が検出されました"
+             }</span></strong>
+             ${
+               (msg.gate_errors || msg.research_packet?.missing_or_uncertain || []).length
+                 ? `<ul>${(msg.gate_errors || msg.research_packet?.missing_or_uncertain || [])
+                     .map((err) => `<li>${escapeHtml(err)}</li>`)
+                     .join("")}</ul>`
+                 : ""
+             }
+           </div>`
+        : "";
     card.innerHTML = `
       <div class="msg-role">
-        <span>${msg.mode === "adk" ? "⑤ Google ADK 司令塔" : "⚡ 実データ調査エンジン"}</span>
+        <span class="with-ico">${msg.mode === "adk" ? `${ico("agent", "ico-xs")}<span>AI調査</span>` : `${ico("flash", "ico-xs")}<span>高速調査</span>`}</span>
         <span>${escapeHtml(formatLocalTime(msg.at))}</span>
       </div>
+      ${gateWarnHtml}
       ${thoughtHtml}
       <div class="msg-body">${isDirectCards ? "" : renderMarkdownWithCitations(msg.text)}</div>
       ${citesHtml ? `<div class="citation-bar">${citesHtml}</div>` : ""}
     `;
     attachDirectSearchControls(card, msg);
   }
-
-  card.querySelectorAll(".uri-chip").forEach((btn) => {
-    btn.addEventListener("click", () => openViewer(btn.dataset.uri));
-  });
 
   feed.appendChild(card);
   renderMermaidDiagrams(card);
@@ -891,14 +1038,14 @@ function renderViewer(payload) {
   if (viewer_kind === "fsa_pc") {
     const links = [];
     if (data.source_url) {
-      const pdfLabel = data.page_ref ? `原本ファイルを開く (${data.page_ref})` : "原本ファイルを開く";
+      const pdfLabel = data.page_ref ? `原本ファイル (${data.page_ref})` : "原本ファイル";
       links.push(
-        `<a class="ext-link-btn primary" href="${escapeHtml(data.source_url)}" target="_blank" rel="noopener noreferrer">📄 ${escapeHtml(pdfLabel)} ↗</a>`
+        `<a class="ext-link-btn primary" href="${escapeHtml(data.source_url)}" target="_blank" rel="noopener noreferrer">${ico("pdf", "ico-xs")}<span>${escapeHtml(pdfLabel)}</span></a>`
       );
     }
     if (data.page_url) {
       links.push(
-        `<a class="ext-link-btn" href="${escapeHtml(data.page_url)}" target="_blank" rel="noopener noreferrer">🔗 金融庁 公式公表ページ ↗</a>`
+        `<a class="ext-link-btn" href="${escapeHtml(data.page_url)}" target="_blank" rel="noopener noreferrer">${ico("link", "ico-xs")}<span>金融庁 公式ページ</span></a>`
       );
     }
     const linksHtml = links.length ? `<div class="viewer-links">${links.join("")}</div>` : "";
@@ -909,13 +1056,13 @@ function renderViewer(payload) {
     body.innerHTML = `
       <h3 class="viewer-title">${escapeHtml(data.title)}</h3>
       <div class="viewer-meta-grid">
-        <span class="chip chip-fsa">金融庁パブコメ</span>
+        <span class="chip chip-fsa with-ico">${ico("fsa", "ico-xs")}<span>金融庁パブコメ</span></span>
         <span class="badge">公表日: ${escapeHtml(data.as_of || "?")}</span>
         <span class="badge">区分: ${escapeHtml(data.outcome_tag || "?")}</span>
         <span class="badge">原本頁: ${escapeHtml(data.page_ref || "HTML")}</span>
       </div>
       ${linksHtml}
-      ${locMeta ? `<div class="viewer-loc-note">📍 ${escapeHtml(locMeta)}</div>` : ""}
+      ${locMeta ? `<div class="viewer-loc-note with-ico">${ico("pin", "ico-xs")}<span>${escapeHtml(locMeta)}</span></div>` : ""}
       <div class="viewer-card">
         <div class="viewer-card-label"><span>【コメントの概要】</span></div>
         <div class="viewer-text">${escapeHtml(data.comment_text || "")}</div>
@@ -931,12 +1078,12 @@ function renderViewer(payload) {
   if (viewer_kind === "law") {
     const egovUrl = data.law_id ? `https://laws.e-gov.go.jp/law/${encodeURIComponent(data.law_id)}` : "";
     const lawLinksHtml = egovUrl
-      ? `<div class="viewer-links"><a class="ext-link-btn primary" href="${egovUrl}" target="_blank" rel="noopener noreferrer">🔗 e-Gov 法令検索（公式）で開く ↗</a></div>`
+      ? `<div class="viewer-links"><a class="ext-link-btn primary" href="${egovUrl}" target="_blank" rel="noopener noreferrer">${ico("link", "ico-xs")}<span>e-Gov 法令検索</span></a></div>`
       : "";
     const upcoming = data.upcoming_amendments || [];
     const upHtml = upcoming.length
       ? `<div class="viewer-card">
-           <div class="viewer-card-label"><span>⚠ 公布済み・未施行の改正 (${upcoming.length}件)</span></div>
+           <div class="viewer-card-label"><span class="with-ico">${ico("warn", "ico-xs")}<span>公布済み・未施行の改正 (${upcoming.length}件)</span></span></div>
            ${upcoming
              .slice(0, 4)
              .map(
@@ -965,45 +1112,78 @@ function renderViewer(payload) {
     return;
   }
 
-  // Hanrei viewer
-  const cites = extra?.citations || {};
-  const citedBy = (cites.cited_by || [])
-    .slice(0, 5)
-    .map(
-      (c) =>
-        `<button type="button" class="uri-chip hanrei" data-uri="hanrei:${escapeHtml(c.hanrei_id)}">${escapeHtml(c.short_name)} (${escapeHtml(c.hanrei_id)})</button>`
-    )
-    .join(" ");
-  const hanreiLinksHtml = data.source_url
-    ? `<div class="viewer-links"><a class="ext-link-btn primary" href="${escapeHtml(data.source_url)}" target="_blank" rel="noopener noreferrer">📄 裁判所 原本PDFを開く (${escapeHtml(data.page_ref || "p1")}) ↗</a></div>`
-    : "";
-  const hanreiLoc = [data.court_name, (data.case_numbers || []).join("・"), data.case_type, data.result]
-    .filter(Boolean)
-    .join(" / ");
+  // Hanrei viewer (explicit check so future schemes like fsa_gl use generic viewer — N-8)
+  if (viewer_kind === "hanrei") {
+    const cites = extra?.citations || {};
+    const citedBy = (cites.cited_by || [])
+      .slice(0, 5)
+      .map(
+        (c) =>
+          `<button type="button" class="uri-chip hanrei" data-uri="hanrei:${escapeHtml(c.hanrei_id)}">${escapeHtml(c.short_name)} (${escapeHtml(c.hanrei_id)})</button>`
+      )
+      .join(" ");
+    const hanreiLinksHtml = data.source_url
+      ? `<div class="viewer-links"><a class="ext-link-btn primary" href="${escapeHtml(data.source_url)}" target="_blank" rel="noopener noreferrer">${ico("pdf", "ico-xs")}<span>裁判所 原本PDF (${escapeHtml(data.page_ref || "p1")})</span></a></div>`
+      : "";
+    const hanreiLoc = [data.court_name, (data.case_numbers || []).join("・"), data.case_type, data.result]
+      .filter(Boolean)
+      .join(" / ");
 
+    body.innerHTML = `
+      <h3 class="viewer-title">${escapeHtml(data.title)}</h3>
+      <div class="viewer-meta-grid">
+        <span class="chip chip-gate with-ico">${ico("hanrei", "ico-xs")}<span>判例原文</span></span>
+        ${data.division ? `<span class="badge">${escapeHtml(data.division)}</span>` : ""}
+        <span class="badge">言渡日: ${escapeHtml(data.as_of || "?")}</span>
+        <span class="badge">原本頁: ${escapeHtml(data.page_ref || "?")}</span>
+      </div>
+      ${hanreiLinksHtml}
+      ${hanreiLoc ? `<div class="viewer-loc-note with-ico">${ico("pin", "ico-xs")}<span>${escapeHtml(hanreiLoc)}</span></div>` : ""}
+      <div class="viewer-card highlight">
+        <div class="viewer-card-label"><span>該当段落・前後文脈</span><span>原本一致検証済</span></div>
+        <div class="viewer-text">${escapeHtml(data.full_text || "")}</div>
+      </div>
+      ${citedBy ? `<div class="viewer-card"><div class="viewer-card-label"><span>後続の引用判例（最高裁優先）</span></div><div class="citation-bar">${citedBy}</div></div>` : ""}
+    `;
+    body.querySelectorAll(".uri-chip").forEach((b) => b.addEventListener("click", () => openViewer(b.dataset.uri)));
+    return;
+  }
+
+  // Generic Primary Source Viewer for extensible schemes (e.g. fsa_gl — N-8)
+  const genericLink = data.source_url
+    ? `<div class="viewer-links"><a class="ext-link-btn primary" href="${escapeHtml(data.source_url)}" target="_blank" rel="noopener noreferrer">${ico("pdf", "ico-xs")}<span>原本ファイル</span></a></div>`
+    : "";
   body.innerHTML = `
-    <h3 class="viewer-title">${escapeHtml(data.title)}</h3>
+    <h3 class="viewer-title">${escapeHtml(data.title || uri)}</h3>
     <div class="viewer-meta-grid">
-      <span class="chip chip-gate">判例原文 (hanrei_DB)</span>
-      ${data.division ? `<span class="badge">${escapeHtml(data.division)}</span>` : ""}
-      <span class="badge">言渡日: ${escapeHtml(data.as_of || "?")}</span>
-      <span class="badge">原本頁: ${escapeHtml(data.page_ref || "?")}</span>
+      <span class="chip chip-law with-ico">${ico("guideline", "ico-xs")}<span>${escapeHtml(viewer_kind)}</span></span>
+      ${data.as_of ? `<span class="badge">基準日: ${escapeHtml(data.as_of)}</span>` : ""}
+      ${data.page_ref ? `<span class="badge">頁: ${escapeHtml(data.page_ref)}</span>` : ""}
     </div>
-    ${hanreiLinksHtml}
-    ${hanreiLoc ? `<div class="viewer-loc-note">📍 ${escapeHtml(hanreiLoc)}</div>` : ""}
+    ${genericLink}
     <div class="viewer-card highlight">
-      <div class="viewer-card-label"><span>該当段落・前後文脈</span><span>原本一致検証済</span></div>
+      <div class="viewer-card-label"><span>一次資料原文</span></div>
       <div class="viewer-text">${escapeHtml(data.full_text || "")}</div>
     </div>
-    ${citedBy ? `<div class="viewer-card"><div class="viewer-card-label"><span>後続の引用判例（最高裁優先）</span></div><div class="citation-bar">${citedBy}</div></div>` : ""}
   `;
-  body.querySelectorAll(".uri-chip").forEach((b) => b.addEventListener("click", () => openViewer(b.dataset.uri)));
 }
 
 async function sendQuery(text) {
   const q = text.trim();
   if (!q || state.busy) return;
-  if (!state.activeSessionId) await createSession(q.slice(0, 28));
+  if (!state.activeSessionId) {
+    try {
+      await createSession(q.slice(0, 28));
+    } catch (e) {
+      appendMessageElement({ role: "assistant", text: `エラーが発生しました: ${String(e)}`, at: new Date().toISOString() });
+      return;
+    }
+  }
+
+  const streamSessionId = state.activeSessionId;
+  abortActiveStream();
+  const controller = new AbortController();
+  state.streamAbortController = controller;
 
   state.busy = true;
   $("btn-send").disabled = true;
@@ -1014,48 +1194,66 @@ async function sendQuery(text) {
 
   const traceBar = $("step-trace-bar");
   traceBar.classList.remove("hidden");
-  traceBar.innerHTML = `<div class="step-line">⏳ 調査を開始しています...</div>`;
+  traceBar.innerHTML = `<div class="step-line">${ico("think", "ico-xs")}<span>調査を開始しています...</span></div>`;
   const pill = $("gate-status-pill");
   pill.className = "gate-pill";
-  pill.textContent = "調査実行中...";
+  pill.textContent = "実行中...";
+
+  let liveCard = null;
+  let liveThoughtText = "";
+  let liveAnswerText = "";
+  let thinkStartedAt = null;
+  let thinkElapsedSec = null;
+  let thinkTimer = null;
+  let autoCollapsed = false;
+  let receivedAssistant = false;
+  let receivedDone = false;
+
+  const cleanupLiveTimer = () => {
+    if (thinkTimer) {
+      clearInterval(thinkTimer);
+      thinkTimer = null;
+    }
+  };
 
   try {
-    const res = await fetch(`/api/sessions/${encodeURIComponent(state.activeSessionId)}/stream`, {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(streamSessionId)}/stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ message: q, mode: state.mode, sort: state.sort }),
+      signal: controller.signal,
     });
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      throw new Error(errBody.detail || `HTTP ${res.status}`);
+    }
+    if (!res.body) {
+      throw new Error("ストリーム応答が空です");
+    }
 
     const reader = res.body.getReader();
     const decoder = new TextDecoder("utf-8");
     let buf = "";
     const stepMap = new Map();
 
-    // Live ADK streaming card (thinking + answer)
-    let liveCard = null;
-    let liveThoughtText = "";
-    let liveAnswerText = "";
-    let thinkStartedAt = null;
-    let thinkElapsedSec = null;
-    let thinkTimer = null;
-    let autoCollapsed = false;
+    const isCurrentSession = () => state.activeSessionId === streamSessionId;
 
     const ensureLiveCard = () => {
       if (liveCard) return liveCard;
       const feed = $("chat-feed");
-      const welcome = feed.querySelector(".welcome-box");
+      const welcome = feed.querySelector(".welcome-hero, .welcome-box");
       if (welcome) welcome.remove();
       liveCard = document.createElement("div");
       liveCard.className = "msg-card assistant streaming";
       liveCard.innerHTML = `
         <div class="msg-role">
-          <span>⑤ Google ADK 司令塔（リアルタイム推論中）</span>
+          <span class="with-ico">${ico("agent", "ico-xs")}<span>AI調査（推論中）</span></span>
           <span class="live-clock">0.0s</span>
         </div>
         <details class="thinking-panel" open>
           <summary>
             <span class="thinking-summary-left"><span class="pulse-dot"></span><span class="thinking-label">推論プロセス...</span></span>
-            <span class="thinking-summary-hint">折りたたみ可</span>
+            <span class="thinking-summary-hint">折りたたみ</span>
           </summary>
           <div class="thinking-body"></div>
         </details>
@@ -1065,7 +1263,7 @@ async function sendQuery(text) {
       requestAnimationFrame(() => liveCard.scrollIntoView({ behavior: "smooth", block: "start" }));
       thinkStartedAt = performance.now();
       thinkTimer = setInterval(() => {
-        if (!liveCard || !thinkStartedAt) return;
+        if (!liveCard || !thinkStartedAt || !isCurrentSession()) return;
         const sec = ((performance.now() - thinkStartedAt) / 1000).toFixed(1);
         const clk = liveCard.querySelector(".live-clock");
         if (clk) clk.textContent = `${sec}s`;
@@ -1077,19 +1275,18 @@ async function sendQuery(text) {
       return liveCard;
     };
 
-    const cleanupLiveTimer = () => {
-      if (thinkTimer) {
-        clearInterval(thinkTimer);
-        thinkTimer = null;
-      }
-    };
-
     const redrawSteps = () => {
+      if (!isCurrentSession()) return;
       traceBar.innerHTML = Array.from(stepMap.values())
         .map((st) => {
-          const icon = st.status === "done" ? "✓" : st.status === "warning" ? "⚠" : "●";
+          const iconHtml =
+            st.status === "done"
+              ? ico("check", "ico-xs")
+              : st.status === "warning"
+                ? ico("warn", "ico-xs")
+                : ico("think", "ico-xs");
           const lbl = escapeHtml(st.label);
-          return `<div class="step-line ${escapeHtml(st.status)}" title="${lbl}"><span>${icon}</span><span>${lbl}</span></div>`;
+          return `<div class="step-line ${escapeHtml(st.status)}" title="${lbl}">${iconHtml}<span>${lbl}</span></div>`;
         })
         .join("");
       traceBar.scrollTop = traceBar.scrollHeight;
@@ -1110,7 +1307,14 @@ async function sendQuery(text) {
           else if (line.startsWith("data:")) dataStr += line.slice(5).trim();
         }
         if (!dataStr) continue;
-        const payload = JSON.parse(dataStr);
+        let payload;
+        try {
+          payload = JSON.parse(dataStr);
+        } catch {
+          continue;
+        }
+
+        if (!isCurrentSession()) continue;
 
         if (evName === "step_update") {
           if (payload.step !== "orchestrator" && stepMap.has("orchestrator")) {
@@ -1137,7 +1341,7 @@ async function sendQuery(text) {
               det.open = false;
               const sum = det.querySelector(".thinking-summary-left");
               if (sum) {
-                sum.innerHTML = `💭 推論プロセス完了（${thinkElapsedSec}s・${liveThoughtText.length.toLocaleString()}文字）`;
+                sum.innerHTML = `<span class="with-ico">${ico("think", "ico-xs")}<span>推論完了（${thinkElapsedSec}s・${liveThoughtText.length.toLocaleString()}文字）</span></span>`;
               }
             }
           }
@@ -1147,6 +1351,7 @@ async function sendQuery(text) {
             ab.innerHTML = renderMarkdownWithCitations(liveAnswerText, { allowMermaid: false }) + `<span class="live-cursor"></span>`;
           }
         } else if (evName === "assistant_message") {
+          receivedAssistant = true;
           cleanupLiveTimer();
           if (liveCard) {
             liveCard.remove();
@@ -1156,20 +1361,40 @@ async function sendQuery(text) {
             payload.thought_text = liveThoughtText;
           }
           appendMessageElement(payload);
-          if (payload.gate_status === "passed") {
-            pill.className = "gate-pill passed";
-            pill.textContent = "✓ 関所1 検証済";
-          }
+          updateGatePill(payload.gate_status);
         } else if (evName === "viewer_suggest" && payload.uri) {
           openViewer(payload.uri);
+        } else if (evName === "error") {
+          throw new Error(payload.detail || "ストリーム処理中にエラーが発生しました");
+        } else if (evName === "done") {
+          receivedDone = true;
         }
       }
     }
-    cleanupLiveTimer();
+    if (!receivedDone && !receivedAssistant && state.activeSessionId === streamSessionId) {
+      throw new Error("サーバーからの応答が途中で切断されました");
+    }
     await refreshSessions();
   } catch (e) {
-    appendMessageElement({ role: "assistant", text: `エラーが発生しました: ${String(e)}`, at: new Date().toISOString() });
+    if (e && e.name === "AbortError") {
+      return;
+    }
+    if (state.activeSessionId === streamSessionId) {
+      if (liveCard) {
+        liveCard.remove();
+        liveCard = null;
+      }
+      if (!receivedAssistant) {
+        $("chat-input").value = q;
+      }
+      updateGatePill("verification_unavailable");
+      appendMessageElement({ role: "assistant", text: `エラーが発生しました: ${String(e)}`, at: new Date().toISOString() });
+    }
   } finally {
+    cleanupLiveTimer();
+    if (state.streamAbortController === controller) {
+      state.streamAbortController = null;
+    }
     state.busy = false;
     $("btn-send").disabled = false;
   }
@@ -1231,6 +1456,22 @@ function initEvents() {
 
   document.querySelectorAll(".mobile-tab").forEach((btn) => {
     btn.addEventListener("click", () => switchMobilePane(btn.dataset.target));
+  });
+
+  // S-5: Single delegated click handler for all URI chips & Q&A hit cards inside #chat-feed
+  $("chat-feed").addEventListener("click", (e) => {
+    const chip = e.target.closest(".uri-chip");
+    if (chip && chip.dataset.uri) {
+      e.stopPropagation();
+      openViewer(chip.dataset.uri);
+      return;
+    }
+    const hitCard = e.target.closest(".qa-hit-card");
+    if (hitCard && hitCard.dataset.uri && !e.target.closest("a")) {
+      document.querySelectorAll(".qa-hit-card.selected").forEach((x) => x.classList.remove("selected"));
+      hitCard.classList.add("selected");
+      openViewer(hitCard.dataset.uri);
+    }
   });
 }
 

@@ -32,6 +32,7 @@ def client(tmp_path: pathlib.Path) -> TestClient:
     cfg.paths.fsa_pc_db = str(sample_dir / "fsa_pc.sqlite")
     cfg.paths.law_master_json = str(sample_dir / "laws_sample.json")
     cfg.paths.egov_cache_db = str(sample_dir / "egov_cache.sqlite")
+    cfg.paths.session_db = str(sample_dir / "adk_sessions.sqlite")
     cfg.paths.audit_db = str(sample_dir / "audit_logs.sqlite")
     cfg.paths.synonyms_yaml = str(REPO_ROOT / "examples" / "synonyms.yaml")
     cfg.paths.skills_dir = str(REPO_ROOT / "skills")
@@ -51,6 +52,19 @@ def test_ui_static_and_manifest(client: TestClient) -> None:
 
     assert client.get("/static/styles.css").status_code == 200
     assert client.get("/static/app.js").status_code == 200
+    assert client.get("/static/icons.svg").status_code == 200
+    assert client.get("/static/icon-brand.svg").status_code == 200
+    assert client.get("/static/vendor/purify.min.js").status_code == 200
+    assert "cdn.jsdelivr.net" not in r_root.text
+    assert "default-src 'self'" in (r_root.headers.get("content-security-policy") or "")
+    assert "access-control-allow-origin" not in {k.lower() for k in r_root.headers}
+
+
+def test_security_host_origin_and_session_guards(client: TestClient) -> None:
+    assert client.get("/api/sessions", headers={"Host": "evil.example:8088"}).status_code == 403
+    assert client.post("/api/sessions", json={"title": "x"}, headers={"Origin": "https://evil.example"}).status_code == 403
+    assert client.get("/api/sessions/bad<script>").status_code == 400
+    assert client.get("/api/sessions/S-deadbeef").status_code == 404
 
 
 def test_api_status_and_quick_search_offline(client: TestClient) -> None:

@@ -1,5 +1,4 @@
 """Financial/legal synonym expansion using synonyms.yaml (246-line FSA thesaurus)."""
-
 from __future__ import annotations
 
 import pathlib
@@ -23,7 +22,11 @@ class SynonymExpander:
                 if not isinstance(entry, dict) or not entry.get("canonical"):
                     continue
                 canonical = str(entry["canonical"]).strip()
-                aliases = [re.sub(r"[（(].*?[）)]$", "", str(a)).strip() for a in (entry.get("aliases") or []) if a]
+                aliases = [
+                    re.sub(r"[（(].*?[）)]$", "", str(a)).strip()
+                    for a in (entry.get("aliases") or [])
+                    if a
+                ]
                 terms = list(dict.fromkeys([canonical] + [a for a in aliases if a]))
                 self.groups.append(
                     {

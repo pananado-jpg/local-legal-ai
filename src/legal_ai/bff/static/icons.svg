@@ -1,0 +1,226 @@
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none">
+  <!-- Custom Flat Abstract Geometric Icon Set for local-legal-ai (32 symbols) -->
+
+  <!-- 1. Brand Mark: Abstract balanced monolith / twin facets -->
+  <symbol id="ico-brand" viewBox="0 0 24 24">
+    <path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h5A1.5 1.5 0 0 1 12 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-5A1.5 1.5 0 0 1 4 18.5v-13Z" fill="currentColor" fill-opacity="0.28"/>
+    <path d="M12 4h6.5A1.5 1.5 0 0 1 20 5.5v6A1.5 1.5 0 0 1 18.5 13H12V4Z" fill="currentColor"/>
+    <path d="M12 14.5h4.5a1.5 1.5 0 0 1 1.5 1.5v2.5a1.5 1.5 0 0 1-1.5 1.5H12v-5.5Z" fill="currentColor" fill-opacity="0.58"/>
+    <rect x="6.5" y="7" width="3" height="10" rx="1" fill="currentColor"/>
+  </symbol>
+
+  <!-- 2. Flash / Direct Fast Search: Split geometric speed prism -->
+  <symbol id="ico-flash" viewBox="0 0 24 24">
+    <polygon points="13.5,2.5 5,13.5 11.5,13.5 10.5,21.5 19,10.5 12.5,10.5" fill="currentColor"/>
+    <polygon points="13.5,2.5 19,10.5 12.5,10.5" fill="currentColor" fill-opacity="0.32"/>
+  </symbol>
+
+  <!-- 3. Autonomous AI Agent: Abstract faceted core + orbital nodes -->
+  <symbol id="ico-agent" viewBox="0 0 24 24">
+    <polygon points="12,3 20,12 12,21 4,12" fill="currentColor" fill-opacity="0.24"/>
+    <polygon points="12,6.5 16.5,12 12,17.5 7.5,12" fill="currentColor"/>
+    <circle cx="12" cy="3" r="1.6" fill="currentColor"/>
+    <circle cx="20" cy="12" r="1.6" fill="currentColor"/>
+    <circle cx="12" cy="21" r="1.6" fill="currentColor"/>
+    <circle cx="4" cy="12" r="1.6" fill="currentColor"/>
+  </symbol>
+
+  <!-- 4. Drafting Agent (Future ②書く): Layered sheet + geometric nib -->
+  <symbol id="ico-draft" viewBox="0 0 24 24">
+    <rect x="4" y="4" width="12" height="16" rx="2" fill="currentColor" fill-opacity="0.24"/>
+    <path d="M13.5 14.5 19.2 8.8a1.6 1.6 0 0 1 2.26 2.26l-5.7 5.7-3.26.98.98-3.24Z" fill="currentColor"/>
+    <rect x="7" y="8" width="6" height="1.8" rx="0.9" fill="currentColor"/>
+    <rect x="7" y="11.5" width="4.5" height="1.8" rx="0.9" fill="currentColor" fill-opacity="0.65"/>
+  </symbol>
+
+  <!-- 5. Adversarial Review / Diff (Future ③レビュー): Opposing split facets -->
+  <symbol id="ico-review" viewBox="0 0 24 24">
+    <path d="M4 5.5A1.5 1.5 0 0 1 5.5 4H11v16H5.5A1.5 1.5 0 0 1 4 18.5v-13Z" fill="currentColor" fill-opacity="0.28"/>
+    <path d="M13 4h5.5A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5H13V4Z" fill="currentColor"/>
+    <rect x="6.5" y="8" width="2.5" height="2" rx="0.8" fill="currentColor"/>
+    <rect x="6.5" y="12" width="2.5" height="4" rx="0.8" fill="currentColor"/>
+  </symbol>
+
+  <!-- 6. Template Factory (Future Docxテンプレート): Modular grid blocks -->
+  <symbol id="ico-template" viewBox="0 0 24 24">
+    <rect x="3.5" y="3.5" width="17" height="5" rx="1.4" fill="currentColor"/>
+    <rect x="3.5" y="10.5" width="7.5" height="10" rx="1.4" fill="currentColor" fill-opacity="0.32"/>
+    <rect x="13" y="10.5" width="7.5" height="4.2" rx="1.2" fill="currentColor" fill-opacity="0.62"/>
+    <rect x="13" y="16.3" width="7.5" height="4.2" rx="1.2" fill="currentColor"/>
+  </symbol>
+
+  <!-- 7. Law / Statute (法令): Architectural column bands -->
+  <symbol id="ico-law" viewBox="0 0 24 24">
+    <rect x="4" y="4" width="16" height="3.2" rx="1.2" fill="currentColor"/>
+    <rect x="4" y="17.8" width="16" height="2.4" rx="1" fill="currentColor"/>
+    <rect x="5.5" y="8.8" width="3.2" height="7.4" rx="0.9" fill="currentColor" fill-opacity="0.35"/>
+    <rect x="10.4" y="8.8" width="3.2" height="7.4" rx="0.9" fill="currentColor" fill-opacity="0.72"/>
+    <rect x="15.3" y="8.8" width="3.2" height="7.4" rx="0.9" fill="currentColor" fill-opacity="0.35"/>
+  </symbol>
+
+  <!-- 8. FSA Public Comment (金融庁パブコメ): Overlapping dialogue slabs -->
+  <symbol id="ico-fsa" viewBox="0 0 24 24">
+    <rect x="3.5" y="4.5" width="13.5" height="9.5" rx="2.2" fill="currentColor" fill-opacity="0.3"/>
+    <rect x="7" y="10" width="13.5" height="9.5" rx="2.2" fill="currentColor"/>
+  </symbol>
+
+  <!-- 9. Hanrei / Case Law (判例): Geometric balanced beam -->
+  <symbol id="ico-hanrei" viewBox="0 0 24 24">
+    <rect x="11" y="4" width="2" height="14" rx="1" fill="currentColor"/>
+    <rect x="6.5" y="18.2" width="11" height="2.2" rx="1" fill="currentColor"/>
+    <rect x="4" y="6.8" width="16" height="2" rx="1" fill="currentColor"/>
+    <circle cx="6.5" cy="13" r="3" fill="currentColor" fill-opacity="0.32"/>
+    <circle cx="17.5" cy="13" r="3" fill="currentColor" fill-opacity="0.72"/>
+  </symbol>
+
+  <!-- 10. Supervisory Guideline (監督指針): Stacked directional layers -->
+  <symbol id="ico-guideline" viewBox="0 0 24 24">
+    <polygon points="12,3.5 21,8.5 12,13.5 3,8.5" fill="currentColor"/>
+    <polygon points="3,12.8 12,17.8 21,12.8 19.2,11.6 12,15.6 4.8,11.6" fill="currentColor" fill-opacity="0.55"/>
+    <polygon points="3,16.5 12,21.2 21,16.5 19.2,15.3 12,19 4.8,15.3" fill="currentColor" fill-opacity="0.28"/>
+  </symbol>
+
+  <!-- 11. Docx File: Folded geometric sheet with accent band -->
+  <symbol id="ico-docx" viewBox="0 0 24 24">
+    <path d="M5.5 3.5h8.2L18.5 8.3v12.2a1.5 1.5 0 0 1-1.5 1.5H5.5A1.5 1.5 0 0 1 4 20.5V5A1.5 1.5 0 0 1 5.5 3.5Z" fill="currentColor" fill-opacity="0.24"/>
+    <polygon points="13.7,3.5 18.5,8.3 13.7,8.3" fill="currentColor"/>
+    <rect x="6.5" y="11" width="9" height="2" rx="1" fill="currentColor"/>
+    <rect x="6.5" y="15" width="6.5" height="2" rx="1" fill="currentColor" fill-opacity="0.7"/>
+  </symbol>
+
+  <!-- 12. PDF / Original Document: Crisp folio sheet -->
+  <symbol id="ico-pdf" viewBox="0 0 24 24">
+    <path d="M6 3.5h7.8L18.5 8.2v12.3a1.5 1.5 0 0 1-1.5 1.5H6a1.5 1.5 0 0 1-1.5-1.5V5A1.5 1.5 0 0 1 6 3.5Z" fill="currentColor" fill-opacity="0.26"/>
+    <polygon points="13.8,3.5 18.5,8.2 13.8,8.2" fill="currentColor"/>
+    <rect x="7.5" y="12" width="7.5" height="4.5" rx="1.2" fill="currentColor"/>
+  </symbol>
+
+  <!-- 13. Gate Shield (関所1): Faceted shield + inner core -->
+  <symbol id="ico-shield" viewBox="0 0 24 24">
+    <path d="M12 2.8 19.5 5.8v5.9c0 4.6-3.1 8.2-7.5 9.6-4.4-1.4-7.5-5-7.5-9.6V5.8L12 2.8Z" fill="currentColor" fill-opacity="0.26"/>
+    <polygon points="12,7.2 15.8,11.6 12,16.2 8.2,11.6" fill="currentColor"/>
+  </symbol>
+
+  <!-- 14. Check: Crisp flat geometric tick -->
+  <symbol id="ico-check" viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="9" fill="currentColor" fill-opacity="0.2"/>
+    <path d="M8.2 12.3 10.8 15l5.2-5.6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  </symbol>
+
+  <!-- 15. Warning: Flat geometric prism with inner bar -->
+  <symbol id="ico-warn" viewBox="0 0 24 24">
+    <path d="M10.7 4.2a1.5 1.5 0 0 1 2.6 0l7.4 13.2a1.5 1.5 0 0 1-1.3 2.2H4.6a1.5 1.5 0 0 1-1.3-2.2l7.4-13.2Z" fill="currentColor" fill-opacity="0.28"/>
+    <rect x="11" y="9" width="2" height="5.2" rx="1" fill="currentColor"/>
+    <circle cx="12" cy="16.6" r="1.2" fill="currentColor"/>
+  </symbol>
+
+  <!-- 16. Info / Clarification: Flat disc + vertical bar -->
+  <symbol id="ico-info" viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="9" fill="currentColor" fill-opacity="0.24"/>
+    <circle cx="12" cy="8.2" r="1.3" fill="currentColor"/>
+    <rect x="10.9" y="10.8" width="2.2" height="5.6" rx="1.1" fill="currentColor"/>
+  </symbol>
+
+  <!-- 17. Thinking / Reasoning: Concentric abstract waves -->
+  <symbol id="ico-think" viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="9" fill="currentColor" fill-opacity="0.18"/>
+    <circle cx="12" cy="12" r="5.5" fill="currentColor" fill-opacity="0.34"/>
+    <circle cx="12" cy="12" r="2.4" fill="currentColor"/>
+  </symbol>
+
+  <!-- 18. External Link: Interlocking geometric frame + diagonal arrow -->
+  <symbol id="ico-link" viewBox="0 0 24 24">
+    <rect x="4" y="7" width="13" height="13" rx="2.5" fill="currentColor" fill-opacity="0.24"/>
+    <path d="M12.5 4H20v7.5h-2.2V7.8l-6.1 6.1-1.6-1.6 6.1-6.1h-3.7V4Z" fill="currentColor"/>
+  </symbol>
+
+  <!-- 19. Pin / Reference Location: Abstract diamond locator -->
+  <symbol id="ico-pin" viewBox="0 0 24 24">
+    <polygon points="12,3 19.5,11 12,21 4.5,11" fill="currentColor" fill-opacity="0.28"/>
+    <circle cx="12" cy="10.8" r="2.8" fill="currentColor"/>
+  </symbol>
+
+  <!-- 20. Plus: Crisp geometric cross -->
+  <symbol id="ico-plus" viewBox="0 0 24 24">
+    <rect x="10.8" y="4.5" width="2.4" height="15" rx="1.2" fill="currentColor"/>
+    <rect x="4.5" y="10.8" width="15" height="2.4" rx="1.2" fill="currentColor"/>
+  </symbol>
+
+  <!-- 21. Close / Delete: Crisp diagonal cross -->
+  <symbol id="ico-close" viewBox="0 0 24 24">
+    <path d="M6.7 6.7 17.3 17.3M17.3 6.7 6.7 17.3" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+  </symbol>
+
+  <!-- 22. Settings / System: Abstract hexagonal dial -->
+  <symbol id="ico-settings" viewBox="0 0 24 24">
+    <polygon points="12,3 19.8,7.5 19.8,16.5 12,21 4.2,16.5 4.2,7.5" fill="currentColor" fill-opacity="0.26"/>
+    <circle cx="12" cy="12" r="3.4" fill="currentColor"/>
+  </symbol>
+
+  <!-- 23. Theme Toggle: Geometric split eclipse -->
+  <symbol id="ico-theme" viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="8.5" fill="currentColor" fill-opacity="0.24"/>
+    <path d="M12 3.5a8.5 8.5 0 0 1 0 17V3.5Z" fill="currentColor"/>
+  </symbol>
+
+  <!-- 24. Send / Execute: Abstract directional chevron plane -->
+  <symbol id="ico-send" viewBox="0 0 24 24">
+    <polygon points="4,4.5 20.5,12 4,19.5 7.5,12" fill="currentColor"/>
+    <polygon points="7.5,12 20.5,12 4,19.5" fill="currentColor" fill-opacity="0.4"/>
+  </symbol>
+
+  <!-- 25. Sort: Stepped geometric bars -->
+  <symbol id="ico-sort" viewBox="0 0 24 24">
+    <rect x="4" y="6" width="16" height="2.4" rx="1.2" fill="currentColor"/>
+    <rect x="4" y="10.8" width="11.5" height="2.4" rx="1.2" fill="currentColor" fill-opacity="0.68"/>
+    <rect x="4" y="15.6" width="7" height="2.4" rx="1.2" fill="currentColor" fill-opacity="0.38"/>
+  </symbol>
+
+  <!-- 26. Up / Scroll Top: Geometric chevron -->
+  <symbol id="ico-up" viewBox="0 0 24 24">
+    <path d="M12 5.5 18.5 12h-4.2v6.5h-4.6V12H5.5L12 5.5Z" fill="currentColor"/>
+  </symbol>
+
+  <!-- 27. History: Stacked flat cards -->
+  <symbol id="ico-history" viewBox="0 0 24 24">
+    <rect x="4" y="4.5" width="16" height="4" rx="1.4" fill="currentColor"/>
+    <rect x="4" y="10" width="16" height="4" rx="1.4" fill="currentColor" fill-opacity="0.58"/>
+    <rect x="4" y="15.5" width="12" height="4" rx="1.4" fill="currentColor" fill-opacity="0.28"/>
+  </symbol>
+
+  <!-- 28. Chat: Minimal geometric bubble -->
+  <symbol id="ico-chat" viewBox="0 0 24 24">
+    <path d="M4 5.8A2.3 2.3 0 0 1 6.3 3.5h11.4A2.3 2.3 0 0 1 20 5.8v8.4a2.3 2.3 0 0 1-2.3 2.3H10l-4.6 3.5v-3.5H6.3A2.3 2.3 0 0 1 4 14.2V5.8Z" fill="currentColor" fill-opacity="0.26"/>
+    <rect x="7.5" y="7.5" width="9" height="2" rx="1" fill="currentColor"/>
+    <rect x="7.5" y="11" width="6" height="2" rx="1" fill="currentColor" fill-opacity="0.72"/>
+  </symbol>
+
+  <!-- 29. Document / Source Viewer: Twin flat planes -->
+  <symbol id="ico-doc" viewBox="0 0 24 24">
+    <rect x="6.5" y="3.5" width="13" height="15" rx="2.2" fill="currentColor" fill-opacity="0.24"/>
+    <rect x="4.5" y="5.5" width="13" height="15" rx="2.2" fill="currentColor" fill-opacity="0.34"/>
+    <rect x="7.5" y="9" width="7" height="2" rx="1" fill="currentColor"/>
+    <rect x="7.5" y="13" width="5" height="2" rx="1" fill="currentColor"/>
+  </symbol>
+
+  <!-- 30. Refresh: Split circular arc -->
+  <symbol id="ico-refresh" viewBox="0 0 24 24">
+    <path d="M18.4 8.5A7.2 7.2 0 0 0 5.8 9.2" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+    <path d="M5.6 15.5a7.2 7.2 0 0 0 12.6-.7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-opacity="0.5"/>
+    <polygon points="19.5,4.8 19.8,9.8 15,8.7" fill="currentColor"/>
+  </symbol>
+
+  <!-- 31. Search: Geometric lens -->
+  <symbol id="ico-search" viewBox="0 0 24 24">
+    <circle cx="10.8" cy="10.8" r="6.5" fill="currentColor" fill-opacity="0.24"/>
+    <circle cx="10.8" cy="10.8" r="3.2" fill="currentColor"/>
+    <path d="m15.6 15.6 4.4 4.4" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+  </symbol>
+
+  <!-- 32. Database: Stacked flat cylinders -->
+  <symbol id="ico-database" viewBox="0 0 24 24">
+    <rect x="4" y="4.5" width="16" height="4.2" rx="2.1" fill="currentColor"/>
+    <rect x="4" y="10" width="16" height="4.2" rx="2.1" fill="currentColor" fill-opacity="0.62"/>
+    <rect x="4" y="15.5" width="16" height="4.2" rx="2.1" fill="currentColor" fill-opacity="0.32"/>
+  </symbol>
+</svg>

@@ -1,0 +1,106 @@
+"""Single source of truth for Unified Legal URI formatting & parsing (Spec 3 / C-3 / S-1 / N-3 / N-8).
+
+URI grammar:
+  law:<law_id>[@YYYY-MM-DD][#<article>[:p<paragraph>]]
+    - Branch article uses `-` (e.g. law:356AC0000000059#12-2 = 第12条の2)
+    - Paragraph uses `:p<N>` (e.g. law:356AC0000000059#13:p2 = 第13条第2項; never collides with #13-2)
+    - Historical point-in-time preserves `@YYYY-MM-DD` (e.g. law:356AC0000000059@2025-01-01#12-2:p2)
+  fsa_pc:P0000001#Q001
+  hanrei:H0000001[#24]
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+KNOWN_SCHEMES: frozenset[str] = frozenset({"law", "fsa_pc", "hanrei"})
+
+# Bracketed URI pattern (supports [...], 【...】, case-insensitive schemes, and balanced parens like #III-3-3(1))
+ANY_BRACKET_URI_RE = re.compile(
+    r"[\[\【]\s*([A-Za-z][A-Za-z0-9_]{1,15}:[^\]\】\s`」>]+)\s*[\]\】]"
+)
+KNOWN_URI_RE = re.compile(r"(?i)(?:law|fsa_pc|hanrei):[^\]\】\s`\)）」>,、。]+")
+
+
+def extract_uri_candidates(text: str) -> list[str]:
+    """Extract both bracketed (any scheme, any bracket/case) and bare known-scheme URI candidates."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in ANY_BRACKET_URI_RE.findall(text or ""):
+        cleaned = raw.strip().rstrip(".,、。")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    for raw in KNOWN_URI_RE.findall(text or ""):
+        cleaned = raw.strip().rstrip(".,、。")
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return out
+
+
+def format_law_uri(
+    law_id: str,
+    article: str | None = None,
+    paragraph: str | None = None,
+    as_of: str | None = None,
+) -> str:
+    """Format an unambiguous canonical law URI."""
+    base = f"law:{law_id}"
+    if as_of:
+        base += f"@{as_of}"
+    if article:
+        art_norm = str(article).replace("_", "-")
+        base += f"#{art_norm}"
+        if paragraph:
+            base += f":p{paragraph}"
+    return base
+
+
+def parse_unified_uri(uri: str, allowed_schemes: frozenset[str] | set[str] | None = None) -> dict[str, Any]:
+    """Parse any Unified Legal URI into structured components. Unknown or malformed URIs return supported=False."""
+    u = (uri or "").strip()
+    if ":" not in u:
+        return {"scheme": "invalid", "supported": False, "raw": u}
+    scheme_raw, rest = u.split(":", 1)
+    scheme = scheme_raw.lower()
+    schemes = allowed_schemes if allowed_schemes is not None else KNOWN_SCHEMES
+
+    if scheme not in schemes:
+        return {"scheme": scheme, "supported": False, "raw": u}
+
+    if scheme == "hanrei":
+        m = re.fullmatch(r"(H\d{7})(?:#(\d+))?", rest)
+        if not m:
+            return {"scheme": "invalid", "supported": False, "raw": u}
+        return {
+            "scheme": "hanrei",
+            "supported": True,
+            "hanrei_id": m.group(1),
+            "para_seq": int(m.group(2)) if m.group(2) else None,
+        }
+
+    if scheme == "fsa_pc":
+        m = re.fullmatch(r"(P\d{7}#Q\d+)", rest)
+        if not m:
+            return {"scheme": "invalid", "supported": False, "raw": u}
+        return {"scheme": "fsa_pc", "supported": True, "qa_id": m.group(1)}
+
+    if scheme == "law":
+        m = re.fullmatch(
+            r"([A-Za-z0-9_]+)(?:@(\d{4}-\d{2}-\d{2}))?(?:#([0-9_の\-]+)(?::p(\d+))?)?",
+            rest,
+        )
+        if not m:
+            return {"scheme": "invalid", "supported": False, "raw": u}
+        return {
+            "scheme": "law",
+            "supported": True,
+            "law_id": m.group(1),
+            "as_of": m.group(2),
+            "article": m.group(3),
+            "paragraph": m.group(4),
+        }
+
+    return {"scheme": scheme, "supported": True, "rest": rest, "raw": u}

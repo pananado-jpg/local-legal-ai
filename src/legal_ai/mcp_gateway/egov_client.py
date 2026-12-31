@@ -4,7 +4,6 @@ Security guarantee:
   External API calls ONLY ever transmit public law_id / law_revision_id identifiers,
   never free-text case facts or user queries.
 """
-
 from __future__ import annotations
 
 import datetime as dt
@@ -16,6 +15,11 @@ import unicodedata
 from typing import Any
 
 import httpx
+
+from .uri import format_law_uri
+
+# Cache parser version: bump whenever MainProvision/SupplProvision parsing changes
+PARSER_VERSION = "v2_main_provision"
 
 # 金融インハウス実務で頻出する法令略称（法令名簿の略称と衝突・不足するものを補強）
 FSA_LAW_ALIASES: dict[str, str] = {
@@ -111,12 +115,32 @@ def _extract_text_from_egov_node(node: Any) -> str:
     return ""
 
 
-def _walk_articles(node: Any, out: dict[str, dict[str, Any]]) -> None:
+def _walk_articles(
+    node: Any,
+    main_out: dict[str, dict[str, Any]],
+    suppl_out: dict[str, dict[str, Any]] | None = None,
+    in_suppl: bool = False,
+    suppl_tag: str = "",
+) -> None:
+    """e-Gov JSONツリーから条文を抽出する。
+    C-2修正: 本則(MainProvision)のみ通常キー(例: '1', '38', '12_2')に格納し、
+    附則(SupplProvision)が本則の条番号を上書きする事故を物理的に防止する。
+    """
     if isinstance(node, list):
         for x in node:
-            _walk_articles(x, out)
+            _walk_articles(x, main_out, suppl_out, in_suppl=in_suppl, suppl_tag=suppl_tag)
     elif isinstance(node, dict):
-        if node.get("tag") == "Article":
+        tag = node.get("tag")
+        if tag == "SupplProvision":
+            amend = str((node.get("attr") or {}).get("AmendLawNum") or "orig").strip()
+            for c in node.get("children") or []:
+                _walk_articles(c, main_out, suppl_out, in_suppl=True, suppl_tag=amend)
+            return
+        if tag == "MainProvision":
+            for c in node.get("children") or []:
+                _walk_articles(c, main_out, suppl_out, in_suppl=False, suppl_tag="")
+            return
+        if tag == "Article":
             num = str((node.get("attr") or {}).get("Num") or "").strip()
             if num:
                 caption = ""
@@ -134,16 +158,23 @@ def _walk_articles(node: Any, out: dict[str, dict[str, Any]]) -> None:
                         pnum = str((c.get("attr") or {}).get("Num") or "1")
                         paragraphs[pnum] = _extract_text_from_egov_node(c).strip()
                 full = "\n".join(x for x in [caption, title] + list(paragraphs.values()) if x).strip()
-                out[num] = {
+                rec = {
                     "num": num,
                     "caption": caption,
                     "title": title,
                     "paragraphs": paragraphs,
                     "full_text": full,
                 }
+                if not in_suppl:
+                    # 本則のみ通常キーへ（万一重複しても先出の本則を優先）
+                    if num not in main_out:
+                        main_out[num] = rec
+                elif suppl_out is not None:
+                    skey = f"suppl:{suppl_tag}:{num}"
+                    suppl_out[skey] = rec
             return
         for c in node.get("children") or []:
-            _walk_articles(c, out)
+            _walk_articles(c, main_out, suppl_out, in_suppl=in_suppl, suppl_tag=suppl_tag)
 
 
 class EgovLawClient:
@@ -168,7 +199,9 @@ class EgovLawClient:
         self._load_master(law_master_json)
 
     def _init_cache_db(self) -> None:
-        with sqlite3.connect(self.cache_db_path) as con:
+        with sqlite3.connect(self.cache_db_path, timeout=5.0) as con:
+            con.execute("PRAGMA journal_mode=WAL;")
+            con.execute("PRAGMA busy_timeout=5000;")
             con.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS law_revisions_cache (
@@ -181,9 +214,18 @@ class EgovLawClient:
                     law_id TEXT NOT NULL,
                     as_of TEXT,
                     fetched_at TEXT NOT NULL,
-                    articles_json TEXT NOT NULL
+                    articles_json TEXT NOT NULL,
+                    parser_version TEXT
                 );
                 """
+            )
+            cols = {r[1] for r in con.execute("PRAGMA table_info(law_data_cache)")}
+            if "parser_version" not in cols:
+                con.execute("ALTER TABLE law_data_cache ADD COLUMN parser_version TEXT")
+            # N-4: Purge legacy SupplProvision-corrupted cache rows so they can never be served even offline
+            con.execute(
+                "DELETE FROM law_data_cache WHERE parser_version IS NULL OR parser_version != ?",
+                (PARSER_VERSION,),
             )
 
     def _load_master(self, path: pathlib.Path) -> None:
@@ -238,7 +280,9 @@ class EgovLawClient:
                 return {"found": True, **rec, "article": art_key, "paragraph": para_key}
 
         # 部分一致候補を最大5件返す
-        partials = [rec for key, rec in self._by_name.items() if q and q in key]
+        partials = [
+            rec for key, rec in self._by_name.items() if q and q in key
+        ]
         seen: set[str] = set()
         uniq = []
         for r in partials:
@@ -252,74 +296,99 @@ class EgovLawClient:
     def _is_fresh(self, fetched_at_iso: str) -> bool:
         try:
             ts = dt.datetime.fromisoformat(fetched_at_iso)
-            now = dt.datetime.now(dt.timezone.utc)
+            now = dt.datetime.now(dt.UTC)
             if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=dt.timezone.utc)
+                ts = ts.replace(tzinfo=dt.UTC)
             return (now - ts).days < self.cache_ttl_days
         except ValueError:
             return False
 
     def get_revisions(self, law_id: str, force_refresh: bool = False) -> dict[str, Any]:
-        """law_id 指定で改正履歴（現行施行版＋未施行改正含む）を取得（キャッシュ優先）。"""
+        """law_id 指定で改正履歴（現行施行版＋未施行改正含む）を取得（キャッシュ優先・障害時staleフォールバック）。"""
         if not re.fullmatch(r"[A-Za-z0-9_]+", law_id):
-            raise ValueError(f"Invalid law_id format: {law_id}")
+            return {"law_id": law_id, "revisions": [], "error": f"invalid_law_id: {law_id}", "error_kind": "not_found"}
 
-        with sqlite3.connect(self.cache_db_path) as con:
+        cached_payload: dict[str, Any] | None = None
+        with sqlite3.connect(self.cache_db_path, timeout=5.0) as con:
             row = con.execute(
                 "SELECT fetched_at, payload_json FROM law_revisions_cache WHERE law_id = ?",
                 (law_id,),
             ).fetchone()
-            if row and not force_refresh and (self._is_fresh(row[0]) or not self.allow_network):
-                return json.loads(row[1])
+            if row:
+                cached_payload = json.loads(row[1])
+                if not force_refresh and (self._is_fresh(row[0]) or not self.allow_network):
+                    return cached_payload
 
         if not self.allow_network:
-            return {"law_id": law_id, "revisions": [], "note": "offline_cache_miss"}
+            return {"law_id": law_id, "revisions": [], "note": "offline_cache_miss", "error_kind": "offline"}
 
         url = f"{self.base_url}/law_revisions/{law_id}"
-        with httpx.Client(timeout=self.timeout_sec) as client:
-            resp = client.get(url, headers={"User-Agent": "legal-ai-runtime/0.1"})
-            resp.raise_for_status()
-            payload = resp.json()
+        try:
+            with httpx.Client(timeout=self.timeout_sec) as client:
+                resp = client.get(url, headers={"User-Agent": "legal-ai-runtime/0.1"})
+                if resp.status_code in (400, 404):
+                    return {"law_id": law_id, "revisions": [], "error": f"egov_http_{resp.status_code}", "error_kind": "not_found"}
+                resp.raise_for_status()
+                payload = resp.json()
+        except httpx.HTTPStatusError as e:
+            if cached_payload is not None:
+                return {**cached_payload, "stale": True, "warning": f"egov_http_{e.response.status_code}"}
+            return {"law_id": law_id, "revisions": [], "error": f"egov_http_{e.response.status_code}", "error_kind": "network"}
+        except (httpx.HTTPError, OSError, ValueError) as e:
+            if cached_payload is not None:
+                return {**cached_payload, "stale": True, "warning": f"egov_network_error: {type(e).__name__}"}
+            return {"law_id": law_id, "revisions": [], "error": f"egov_network_error: {type(e).__name__}", "error_kind": "network"}
 
-        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
-        with sqlite3.connect(self.cache_db_path) as con:
+        now_iso = dt.datetime.now(dt.UTC).isoformat()
+        with sqlite3.connect(self.cache_db_path, timeout=5.0) as con:
             con.execute(
                 "INSERT OR REPLACE INTO law_revisions_cache(law_id, fetched_at, payload_json) VALUES (?, ?, ?)",
                 (law_id, now_iso, json.dumps(payload, ensure_ascii=False)),
             )
         return payload
 
-    def _get_articles_map(self, law_id: str, revision_id: str, as_of: str | None) -> dict[str, dict[str, Any]]:
+    def _get_articles_map(self, law_id: str, revision_id: str, as_of: str | None) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
         if not re.fullmatch(r"[A-Za-z0-9_]+", revision_id):
-            raise ValueError(f"Invalid revision_id format: {revision_id}")
+            return {}, {"error": f"invalid_revision_id: {revision_id}", "error_kind": "not_found"}
 
-        with sqlite3.connect(self.cache_db_path) as con:
+        cached_articles: dict[str, dict[str, Any]] | None = None
+        with sqlite3.connect(self.cache_db_path, timeout=5.0) as con:
             row = con.execute(
-                "SELECT articles_json FROM law_data_cache WHERE law_revision_id = ?",
+                "SELECT articles_json, parser_version FROM law_data_cache WHERE law_revision_id = ?",
                 (revision_id,),
             ).fetchone()
-            if row:
-                return json.loads(row[0])
+            # N-4: NEVER serve rows whose parser_version does not match PARSER_VERSION (even offline or on stale fallback)
+            if row and row[1] == PARSER_VERSION:
+                cached_articles = json.loads(row[0])
+                return cached_articles, {}
 
         if not self.allow_network:
-            return {}
+            return {}, {"error": "offline_cache_miss", "error_kind": "offline"}
 
         url = f"{self.base_url}/law_data/{revision_id}"
-        with httpx.Client(timeout=self.timeout_sec) as client:
-            resp = client.get(url, headers={"User-Agent": "legal-ai-runtime/0.1"})
-            resp.raise_for_status()
-            data = resp.json()
+        try:
+            with httpx.Client(timeout=self.timeout_sec) as client:
+                resp = client.get(url, headers={"User-Agent": "legal-ai-runtime/0.1"})
+                if resp.status_code in (400, 404):
+                    return {}, {"error": f"egov_http_{resp.status_code}", "error_kind": "not_found"}
+                resp.raise_for_status()
+                data = resp.json()
+        except (httpx.HTTPError, OSError, ValueError) as e:
+            if cached_articles is not None:
+                return cached_articles, {"stale": True, "warning": f"egov_network_error: {type(e).__name__}"}
+            return {}, {"error": f"egov_network_error: {type(e).__name__}", "error_kind": "network"}
 
         articles: dict[str, dict[str, Any]] = {}
         _walk_articles(data.get("law_full_text"), articles)
 
-        now_iso = dt.datetime.now(dt.timezone.utc).isoformat()
-        with sqlite3.connect(self.cache_db_path) as con:
+        now_iso = dt.datetime.now(dt.UTC).isoformat()
+        with sqlite3.connect(self.cache_db_path, timeout=5.0) as con:
             con.execute(
-                "INSERT OR REPLACE INTO law_data_cache(law_revision_id, law_id, as_of, fetched_at, articles_json) VALUES (?, ?, ?, ?, ?)",
-                (revision_id, law_id, as_of, now_iso, json.dumps(articles, ensure_ascii=False)),
+                "INSERT OR REPLACE INTO law_data_cache(law_revision_id, law_id, as_of, fetched_at, articles_json, parser_version) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (revision_id, law_id, as_of, now_iso, json.dumps(articles, ensure_ascii=False), PARSER_VERSION),
             )
-        return articles
+        return articles, {}
 
     def get_article(
         self,
@@ -333,7 +402,12 @@ class EgovLawClient:
         rev_data = self.get_revisions(law_id)
         revisions: list[dict[str, Any]] = rev_data.get("revisions") or []
         if not revisions:
-            return {"found": False, "law_id": law_id, "error": "no_revisions_found"}
+            return {
+                "found": False,
+                "law_id": law_id,
+                "error": rev_data.get("error") or "no_revisions_found",
+                "error_kind": rev_data.get("error_kind") or "not_found",
+            }
 
         upcoming = [
             {
@@ -349,8 +423,10 @@ class EgovLawClient:
 
         chosen: dict[str, Any] | None = None
         if as_of:
-            # as_of 時点で施行済みの最新改正を選択
-            enforced_before = [r for r in revisions if (r.get("amendment_enforcement_date") or "0000-00-00") <= as_of]
+            enforced_before = [
+                r for r in revisions
+                if (r.get("amendment_enforcement_date") or "0000-00-00") <= as_of
+            ]
             chosen = enforced_before[0] if enforced_before else revisions[-1]
         else:
             chosen = next(
@@ -361,17 +437,28 @@ class EgovLawClient:
         rev_id = chosen["law_revision_id"]
         eff_date = chosen.get("amendment_enforcement_date")
         law_title = chosen.get("law_title") or self._by_id.get(law_id, {}).get("title", law_id)
-        articles = self._get_articles_map(law_id, rev_id, eff_date)
+        articles, fetch_meta = self._get_articles_map(law_id, rev_id, eff_date)
+        if not articles and fetch_meta.get("error"):
+            return {
+                "found": False,
+                "law_id": law_id,
+                "law_title": law_title,
+                "error": fetch_meta["error"],
+                "error_kind": fetch_meta.get("error_kind", "network"),
+            }
 
+        is_stale = bool(rev_data.get("stale") or fetch_meta.get("stale"))
         art_key = normalize_article_key(article)
         if not art_key:
             return {
                 "found": True,
-                "uri": f"law:{law_id}",
+                "uri": format_law_uri(law_id, as_of=as_of),
+                "source_type": "law",
                 "law_id": law_id,
                 "law_title": law_title,
                 "law_revision_id": rev_id,
                 "as_of": eff_date,
+                "stale": is_stale,
                 "article_count": len(articles),
                 "sample_articles": list(articles.keys())[:20],
                 "upcoming_amendments": upcoming if include_unenforced else [],
@@ -385,27 +472,40 @@ class EgovLawClient:
                 "law_title": law_title,
                 "article": art_key,
                 "error": f"article_{art_key}_not_found",
+                "error_kind": "not_found",
                 "upcoming_amendments": upcoming if include_unenforced else [],
             }
 
-        uri_art = art_key.replace("_", "-")
-        uri = f"law:{law_id}#{uri_art}"
+        p_clean: str | None = None
         text = art["full_text"]
         if paragraph:
             p_clean = str(_knum(paragraph))
             p_text = (art.get("paragraphs") or {}).get(p_clean)
-            if p_text:
-                uri = f"law:{law_id}#{uri_art}-{p_clean}"
-                text = f"{art['caption']} {art['title']}\n{p_text}".strip()
+            if not p_text:
+                return {
+                    "found": False,
+                    "law_id": law_id,
+                    "law_title": law_title,
+                    "article": art_key,
+                    "paragraph": p_clean,
+                    "error": f"paragraph_{p_clean}_not_found",
+                    "error_kind": "not_found",
+                }
+            text = f"{art['caption']} {art['title']}\n{p_text}".strip()
 
+        uri = format_law_uri(law_id, article=art_key, paragraph=p_clean, as_of=as_of)
         return {
             "found": True,
             "uri": uri,
+            "source_type": "law",
             "law_id": law_id,
             "law_title": law_title,
             "law_revision_id": rev_id,
             "as_of": eff_date,
+            "requested_as_of": as_of,
+            "stale": is_stale,
             "article": art_key,
+            "paragraph": p_clean,
             "caption": art["caption"],
             "title": art["title"],
             "full_text": text,

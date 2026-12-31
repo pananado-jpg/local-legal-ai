@@ -40,7 +40,7 @@ def build_sample_data(out_dir: pathlib.Path) -> pathlib.Path:
         con.executescript(
             """
             CREATE TABLE law_revisions_cache (law_id TEXT PRIMARY KEY, fetched_at TEXT NOT NULL, payload_json TEXT NOT NULL);
-            CREATE TABLE law_data_cache (law_revision_id TEXT PRIMARY KEY, law_id TEXT NOT NULL, as_of TEXT, fetched_at TEXT NOT NULL, articles_json TEXT NOT NULL);
+            CREATE TABLE law_data_cache (law_revision_id TEXT PRIMARY KEY, law_id TEXT NOT NULL, as_of TEXT, fetched_at TEXT NOT NULL, articles_json TEXT NOT NULL, parser_version TEXT);
             """
         )
         revs_bank = {
@@ -69,13 +69,14 @@ def build_sample_data(out_dir: pathlib.Path) -> pathlib.Path:
             ("356AC0000000059", now_iso, json.dumps(revs_bank, ensure_ascii=False)),
         )
         con.execute(
-            "INSERT INTO law_data_cache VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO law_data_cache VALUES (?, ?, ?, ?, ?, ?)",
             (
                 "356AC0000000059_20260401_SAMPLE",
                 "356AC0000000059",
                 "2026-04-01",
                 now_iso,
                 json.dumps(arts_bank, ensure_ascii=False),
+                "v2_main_provision",
             ),
         )
 

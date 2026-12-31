@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import pathlib
-from typing import AsyncGenerator
+from collections.abc import AsyncGenerator
 
 import pytest
 from google.adk.agents import BaseAgent, LoopAgent
@@ -17,10 +17,14 @@ from pydantic import PrivateAttr
 
 from legal_ai.config import RuntimeConfig, load_config
 from legal_ai.harness.agents.orchestrator import build_orchestrator
-from legal_ai.harness.agents.research_pipeline import CitationGateAgent, MultiSourceRetrieverAgent
+from legal_ai.harness.agents.research_pipeline import (
+    AnswerCitationGateAgent,
+    CitationGateAgent,
+    MultiSourceRetrieverAgent,
+)
 from legal_ai.harness.model_factory import assert_local_only_if_required
 from legal_ai.harness.skill_loader import SkillLoader
-from legal_ai.mcp_gateway.public_legal_service import PublicLegalService, parse_unified_uri
+from legal_ai.mcp_gateway.public_legal_service import PublicLegalService, format_law_uri, parse_unified_uri
 from legal_ai.mcp_gateway.server import create_mcp_server
 from legal_ai.schemas.research import AuthorityItem, LawTarget, ResearchPacket, SearchPlan, SearchTraceItem
 
@@ -72,10 +76,41 @@ def test_local_only_failsafe() -> None:
 
 
 def test_unified_uri_parser() -> None:
-    assert parse_unified_uri("hanrei:H0000001#1") == {"scheme": "hanrei", "hanrei_id": "H0000001", "para_seq": 1}
-    assert parse_unified_uri("fsa_pc:P0000001#Q001") == {"scheme": "fsa_pc", "qa_id": "P0000001#Q001"}
-    assert parse_unified_uri("law:356AC0000000059#12-2")["law_id"] == "356AC0000000059"
+    h = parse_unified_uri("hanrei:H0000001#1")
+    assert h["scheme"] == "hanrei" and h["supported"] is True and h["hanrei_id"] == "H0000001" and h["para_seq"] == 1
+    f = parse_unified_uri("fsa_pc:P0000001#Q001")
+    assert f["scheme"] == "fsa_pc" and f["supported"] is True and f["qa_id"] == "P0000001#Q001"
+    p = parse_unified_uri("law:356AC0000000059@2026-04-01#12-2:p1")
+    assert p["supported"] is True and p["law_id"] == "356AC0000000059" and p["as_of"] == "2026-04-01"
+    assert p["article"] == "12-2" and p["paragraph"] == "1"
+    assert format_law_uri("356AC0000000059", article="12_2", paragraph="1", as_of="2026-04-01") == "law:356AC0000000059@2026-04-01#12-2:p1"
     assert parse_unified_uri("invalid")["scheme"] == "invalid"
+
+
+async def test_answer_citation_gate_blocks_bypasses_offline(service: PublicLegalService) -> None:
+    session_service = InMemorySessionService()
+    gate = AnswerCitationGateAgent(name="CitationGate1", service=service, max_iterations=2)
+    runner = Runner(agent=gate, app_name="test-gate", session_service=session_service)
+
+    cases = [
+        ("s-unk", True, "【fsa_gl:bank#III-3-3(1)】を参照。"),
+        ("s-claim", False, "民法第九百九十九条により適法です。ご確認ください。"),
+        ("s-prefix", True, "したがって銀行法999条により適法です [law:356AC0000000059]。"),
+        ("s-case", True, "最高裁平成99年1月1日判決により適法です [law:356AC0000000059]。"),
+    ]
+    for sid, used, draft in cases:
+        await session_service.create_session(
+            app_name="test-gate",
+            user_id="u1",
+            session_id=sid,
+            state={"research:used_tools": used, "artifact:final_answer_draft": draft},
+        )
+        async for _ in runner.run_async(
+            user_id="u1", session_id=sid, new_message=types.Content(role="user", parts=[types.Part(text="q")])
+        ):
+            pass
+        st = (await session_service.get_session(app_name="test-gate", user_id="u1", session_id=sid)).state
+        assert st["gate:status"] == "retry_needed", f"Failed to block {sid}: {st}"
 
 
 def test_skill_loader_2layer_composition(sample_cfg: RuntimeConfig) -> None:

@@ -1,14 +1,15 @@
 """ADK Runner entrypoint & CLI for legal-ai-runtime."""
-
 from __future__ import annotations
 
 import argparse
 import asyncio
 import json
 import sys
-from typing import Any, AsyncGenerator
+from collections.abc import AsyncGenerator
+from typing import Any
 
-from google.adk.agents.run_config import RunConfig, StreamingMode
+from google.adk.agents.run_config import RunConfig, StreamingMode, ToolThreadPoolConfig
+from google.adk.events import Event
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
@@ -20,18 +21,15 @@ from legal_ai.harness.skill_loader import SkillLoader
 from legal_ai.mcp_gateway.public_legal_service import PublicLegalService
 
 AGENT_STEP_LABELS: dict[str, str] = {
-    "LegalOrchestrator": "⑤ 司令塔 (意図分類・最終回答統合)",
-    "AutonomousLegalResearcher": "🤖 自律法務リサーチャー (目的推論・並列調査・執筆)",
-    "AutoQueryPlanner": "Step 1: 法務シソーラス展開・法令ID自動解決（非AI）",
+    "LegalOrchestrator": "司令塔 (意図分類・最終回答統合)",
+    "AutonomousLegalResearcher": "自律法務リサーチャー (目的推論・並列調査・執筆)",
     "QueryPlanner": "Step 1a: 法務翻訳・シソーラス展開・法令ID解決",
     "PlanStructurer": "Step 1b: SearchPlan 構造化",
     "MultiSourceRetriever": "Step 2: 公開DB・e-Gov 並列直接検索（非AI）",
-    "EvidenceHydrator": "Step 3: 上位一次資料の原文取得（非AI）",
     "TriageSelector": "Step 3: 候補トリアージ（精読対象厳選）",
     "DeepReader": "Step 4a: 一次資料の原文精読",
-    "PacketSynthesizer": "Step 4a: 一次資料精読 & ResearchPacket 清書 (ローカルLLM)",
-    "CitationGate1": "🛡 関所1（非AI 全引用URI実在検証＆原文紐付け）",
-    "LegalAnswerSynthesizer": "Step 5: 最終法務レポート生成 (ローカルLLM)",
+    "PacketSynthesizer": "Step 4a: 一次資料精読 & ResearchPacket 清書",
+    "CitationGate1": "関所1（非AI 全引用URI実在検証＆原文紐付け）",
 }
 
 
@@ -41,18 +39,21 @@ class LegalAiApp:
         cfg: RuntimeConfig | None = None,
         override_model: Any = None,
         workflow_mode: str = "auto",
+        service: PublicLegalService | None = None,
     ) -> None:
         self.cfg = cfg or load_config()
         use_fast = workflow_mode == "fast" or (workflow_mode == "auto" and self.cfg.llm.provider == "openai")
         if use_fast:
-            self.service = PublicLegalService(self.cfg)
+            self.service = service or PublicLegalService(self.cfg)
             skill_loader = SkillLoader(self.cfg.resolve_path(self.cfg.paths.skills_dir))
             self.root_agent = build_fast_research_workflow(
                 self.cfg, service=self.service, skill_loader=skill_loader, override_model=override_model
             )
             self._final_authors = {"AutonomousLegalResearcher", "LegalAnswerSynthesizer"}
         else:
-            self.root_agent, self.service = build_orchestrator(self.cfg, override_model=override_model)
+            self.root_agent, self.service = build_orchestrator(
+                self.cfg, service=service, override_model=override_model
+            )
             self._final_authors = {self.root_agent.name}
         self.session_service = InMemorySessionService()
         self.runner = Runner(
@@ -61,11 +62,22 @@ class LegalAiApp:
             session_service=self.session_service,
         )
 
+    async def delete_session(self, session_id: str, user_id: str = "inhouse-user") -> None:
+        """N-7: セッション削除時にADK側セッション状態も連動削除する。"""
+        existing = await self.session_service.get_session(
+            app_name="legal-ai-runtime", user_id=user_id, session_id=session_id
+        )
+        if existing is not None:
+            await self.session_service.delete_session(
+                app_name="legal-ai-runtime", user_id=user_id, session_id=session_id
+            )
+
     async def ask_stream(
         self,
         user_text: str,
         user_id: str = "inhouse-user",
         session_id: str = "default-session",
+        prior_messages: list[dict[str, Any]] | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         session = await self.session_service.get_session(
             app_name="legal-ai-runtime", user_id=user_id, session_id=session_id
@@ -74,6 +86,25 @@ class LegalAiApp:
             session = await self.session_service.create_session(
                 app_name="legal-ai-runtime", user_id=user_id, session_id=session_id
             )
+            # N-7: サーバー再起動後でも ui_sessions から過去会話を復元して多ターン文脈を維持する
+            if prior_messages:
+                model_author = next(iter(self._final_authors), "AutonomousLegalResearcher")
+                for m in prior_messages[-20:]:
+                    role = m.get("role")
+                    txt = str(m.get("text") or "").strip()
+                    if not txt:
+                        continue
+                    if role == "user":
+                        ev = Event(
+                            author="user",
+                            content=types.Content(role="user", parts=[types.Part(text=txt[:2000])]),
+                        )
+                    else:
+                        ev = Event(
+                            author=model_author,
+                            content=types.Content(role="model", parts=[types.Part(text=txt[:2500])]),
+                        )
+                    await self.session_service.append_event(session, ev)
 
         content = types.Content(role="user", parts=[types.Part(text=user_text)])
         events_trace: list[dict[str, Any]] = []
@@ -84,7 +115,10 @@ class LegalAiApp:
             user_id=user_id,
             session_id=session_id,
             new_message=content,
-            run_config=RunConfig(streaming_mode=StreamingMode.SSE),
+            run_config=RunConfig(
+                streaming_mode=StreamingMode.SSE,
+                tool_thread_pool_config=ToolThreadPoolConfig(max_workers=8),
+            ),
         ):
             author = event.author or "agent"
             is_partial = bool(getattr(event, "partial", False))

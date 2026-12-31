@@ -1,5 +1,4 @@
 """Runtime configuration loader for legal-ai-runtime."""
-
 from __future__ import annotations
 
 import os
@@ -45,12 +44,20 @@ class GuardsConfig(BaseModel):
     blocked_private_terms: list[str] = Field(default_factory=list)
 
 
+class ServerConfig(BaseModel):
+    allowed_hosts: list[str] = Field(
+        default_factory=lambda: ["127.0.0.1", "localhost", "[::1]", "testserver"]
+    )
+    api_token: str | None = None
+
+
 class RuntimeConfig(BaseModel):
     env: str = "factory_dev"
     llm: LlmConfig = Field(default_factory=LlmConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
     egov: EgovConfig = Field(default_factory=EgovConfig)
     guards: GuardsConfig = Field(default_factory=GuardsConfig)
+    server: ServerConfig = Field(default_factory=ServerConfig)
 
     def resolve_path(self, raw: str, base_dir: pathlib.Path | None = None) -> pathlib.Path:
         p = pathlib.Path(raw)
@@ -61,17 +68,27 @@ class RuntimeConfig(BaseModel):
 
 
 def load_config(config_path: str | pathlib.Path | None = None) -> RuntimeConfig:
+    """設定を読み込む。LEGAL_AI_CONFIG 未指定時は安全側（runtime.local.yaml）を既定とし、
+    意図せず外部LLM（Gemini等）へ接続する事故（C-1）を防止する。
+    """
     env_path = os.environ.get("LEGAL_AI_CONFIG")
     if config_path is None and env_path:
         config_path = env_path
     if config_path is None:
-        base = pathlib.Path(__file__).resolve().parents[2] / "config"
-        config_path = base / (
-            "runtime.local.yaml"
-            if (base / "runtime.local.yaml").exists() and os.environ.get("LEGAL_AI_PROD")
-            else "runtime.example.yaml"
-        )
+        cfg_dir = pathlib.Path(__file__).resolve().parents[2] / "config"
+        local_default = cfg_dir / "runtime.local.yaml"
+        example_default = cfg_dir / "runtime.example.yaml"
+        config_path = local_default if local_default.exists() else example_default
     p = pathlib.Path(config_path)
-    raw_text = os.path.expandvars(p.read_text(encoding="utf-8"))
-    data: dict[str, Any] = yaml.safe_load(raw_text) or {}
-    return RuntimeConfig.model_validate(data)
+    data: dict[str, Any] = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+    cfg = RuntimeConfig.model_validate(data)
+    extra_hosts = os.environ.get("LEGAL_AI_ALLOWED_HOSTS", "").strip()
+    if extra_hosts:
+        for h in extra_hosts.split(","):
+            h_clean = h.strip().lower()
+            if h_clean and h_clean not in cfg.server.allowed_hosts:
+                cfg.server.allowed_hosts.append(h_clean)
+    env_token = os.environ.get("LEGAL_AI_API_TOKEN", "").strip()
+    if env_token:
+        cfg.server.api_token = env_token
+    return cfg

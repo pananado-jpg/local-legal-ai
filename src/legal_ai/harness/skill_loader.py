@@ -1,10 +1,9 @@
 """2-layer Skill loader (core + domain MD/YAML) -> ADK InstructionProvider."""
-
 from __future__ import annotations
 
 import json
 import pathlib
-from typing import Callable
+from collections.abc import Callable
 
 import yaml
 from google.adk.agents.readonly_context import ReadonlyContext

@@ -1,5 +1,4 @@
 """Root Orchestrator (⑤ 司令塔) routing user requests to ResearchPipeline and summarizing verified evidence."""
-
 from __future__ import annotations
 
 from typing import Any
@@ -9,7 +8,10 @@ from google.adk.tools.tool_context import ToolContext
 
 from legal_ai.config import RuntimeConfig
 from legal_ai.harness.agents.research_pipeline import build_research_pipeline
-from legal_ai.harness.callbacks.guards import make_before_model_guard, make_before_tool_guard
+from legal_ai.harness.callbacks.guards import (
+    make_before_model_guard,
+    make_before_tool_guard,
+)
 from legal_ai.harness.model_factory import build_model
 from legal_ai.harness.skill_loader import SkillLoader
 from legal_ai.mcp_gateway.public_legal_service import PublicLegalService
@@ -45,6 +47,11 @@ def build_orchestrator(
         if tool_context is not None:
             tool_context.state["active_domain_skill"] = chosen
             tool_context.state["matter_id"] = matter_id
+            tool_context.state["research:tool_calls"] = 0
+            tool_context.state["research:used_tools"] = False
+            tool_context.state["research:seen_uris"] = []
+            tool_context.state["research:any_hits"] = False
+            tool_context.state["research:search_traces"] = []
             tool_context.state["gate:attempt"] = 0
             tool_context.state["gate:errors"] = []
             tool_context.state["gate:status"] = "pending"

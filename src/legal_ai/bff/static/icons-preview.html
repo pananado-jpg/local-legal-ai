@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="ja" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Custom Icons — local-legal-ai</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon-brand.svg" />
+  <link rel="stylesheet" href="/static/styles.css?v=16" />
+  <style>
+    body { overflow-y: auto; height: auto; padding: 28px 24px 48px; }
+    .wrap { max-width: 980px; margin: 0 auto; }
+    .head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
+    .head h1 { margin: 0; font-size: 18px; display: flex; align-items: center; gap: 10px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(136px, 1fr)); gap: 10px; }
+    .tile {
+      display: flex; flex-direction: column; align-items: center; gap: 10px;
+      padding: 18px 10px 14px; border-radius: 10px;
+      border: 1px solid var(--border); background: var(--surface);
+      transition: border-color 0.15s, color 0.15s;
+    }
+    .tile:hover { border-color: var(--primary); color: var(--primary); }
+    .tile svg { width: 28px; height: 28px; }
+    .tile code { font-size: 11px; color: var(--muted); font-family: ui-monospace, Consolas, monospace; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="head">
+      <h1>
+        <svg class="ico ico-lg" style="color:var(--primary)"><use href="/static/icons.svg#ico-brand"></use></svg>
+        <span>Custom Icon Set (32)</span>
+      </h1>
+      <button id="toggle" class="icon-btn" title="テーマ切替">
+        <svg class="ico"><use href="/static/icons.svg#ico-theme"></use></svg>
+      </button>
+    </div>
+    <div class="grid" id="grid"></div>
+  </div>
+  <script src="/static/icons-preview.js"></script>
+</body>
+</html>

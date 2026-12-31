@@ -1,5 +1,4 @@
 """ADK Callbacks (non-AI deterministic guards) for model safety, privacy, and KV-cache protection."""
-
 from __future__ import annotations
 
 import json
@@ -51,8 +50,111 @@ def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 14):
     return _before_tool
 
 
+def _record_tool_evidence(tool: BaseTool, args: dict[str, Any], tool_context: ToolContext, resp: dict[str, Any]) -> None:
+    """関所1がツール経由で実在URI・ヒット有無を判定できるよう session.state へ決定論的に記録する。"""
+    if not isinstance(resp, dict):
+        return
+    seen: list[str] = list(tool_context.state.get("research:seen_uris") or [])
+    seen_set = set(seen)
+    added_any = False
+
+    def _add(u: Any) -> None:
+        nonlocal added_any
+        if isinstance(u, str) and ":" in u and u not in seen_set:
+            seen_set.add(u)
+            seen.append(u)
+            added_any = True
+
+    if resp.get("found") and resp.get("uri"):
+        _add(resp["uri"])
+    items = resp.get("items")
+    if isinstance(items, list):
+        for it in items:
+            if isinstance(it, dict) and it.get("uri"):
+                _add(it["uri"])
+
+    if added_any:
+        tool_context.state["research:seen_uris"] = seen[:200]
+        tool_context.state["research:any_hits"] = True
+
+    # 検索証跡を自動蓄積（ResearchPacket.search_trace へ反映するため）
+    if tool.name in ("pub_fsa_search", "pub_hanrei_search", "pub_law_get_article"):
+        traces: list[dict[str, Any]] = list(tool_context.state.get("research:search_traces") or [])
+        q_list = [str(v) for k, v in (args or {}).items() if k in ("keywords", "law_id", "article") and v]
+        hits_total = int(resp.get("total", 1 if resp.get("found") else 0))
+        traces.append(
+            {
+                "source": tool.name,
+                "queries": q_list[:4] or ["*"],
+                "hits_total": hits_total,
+                "coverage_note": str(resp.get("coverage_note") or resp.get("as_of") or ""),
+            }
+        )
+        tool_context.state["research:search_traces"] = traces[:30]
+
+
+def _truncate_response(resp: dict[str, Any], cap: int) -> dict[str, Any]:
+    """シリアライズ後文字数が必ず cap 以下になるよう決定論的にトリムする (H-8)。"""
+    trimmed = dict(resp)
+
+    # 1. comment_text + answer_text が揃っている場合、重複する full_text を先に落とす
+    if trimmed.get("comment_text") and trimmed.get("answer_text") and isinstance(trimmed.get("full_text"), str):
+        trimmed.pop("full_text", None)
+        trimmed["truncated"] = True
+        if len(json.dumps(trimmed, ensure_ascii=False)) <= cap:
+            return trimmed
+
+    # 2. items リストが大きい場合、スニペットを縮めた上で末尾から件数を削減
+    if isinstance(trimmed.get("items"), list) and trimmed["items"]:
+        compact_items: list[dict[str, Any]] = []
+        for it in trimmed["items"]:
+            if isinstance(it, dict):
+                c = dict(it)
+                for k in ("snippet", "comment_snippet", "answer_snippet"):
+                    if isinstance(c.get(k), str) and len(c[k]) > 140:
+                        c[k] = c[k][:140] + "…"
+                compact_items.append(c)
+            else:
+                compact_items.append(it)
+        trimmed["items"] = compact_items
+        while len(trimmed["items"]) > 1 and len(json.dumps(trimmed, ensure_ascii=False)) > cap:
+            trimmed["items"].pop()
+        trimmed["truncated"] = True
+        trimmed["truncated_note"] = "件数上限により一部省略。詳細が必要なURIは pub_get_text で取得してください。"
+        if len(json.dumps(trimmed, ensure_ascii=False)) <= cap:
+            return trimmed
+
+    # 3. 大きなテキストフィールドを安全に切り詰め
+    for field in ("full_text", "answer_text", "comment_text"):
+        val = trimmed.get(field)
+        if isinstance(val, str) and len(val) > 400:
+            excess = len(json.dumps(trimmed, ensure_ascii=False)) - cap
+            if excess <= 0:
+                break
+            keep = max(300, len(val) - excess - 120)
+            trimmed[field] = val[:keep] + "\n…（長さ上限により省略）"
+            trimmed["truncated"] = True
+
+    # 4. 最終防波堤: それでも cap を超える場合は最大文字列フィールドを強制短縮
+    while len(json.dumps(trimmed, ensure_ascii=False)) > cap:
+        longest_k = max(
+            (k for k, v in trimmed.items() if isinstance(v, str)),
+            key=lambda k: len(trimmed[k]),
+            default=None,
+        )
+        if longest_k is None or len(trimmed[longest_k]) <= 64:
+            if isinstance(trimmed.get("items"), list) and trimmed["items"]:
+                trimmed["items"].pop()
+                continue
+            break
+        trimmed[longest_k] = trimmed[longest_k][: max(64, len(trimmed[longest_k]) // 2)] + "…"
+        trimmed["truncated"] = True
+
+    return trimmed
+
+
 def make_after_tool_guard(cfg: RuntimeConfig):
-    """ツール返却サイズが過大になりローカルMistralのKVキャッシュを圧迫するのを防ぐ。"""
+    """ツール返却URIの証跡記録＋KVキャッシュ圧迫防止（max_tool_response_chars 厳格適用）。"""
     cap = cfg.guards.max_tool_response_chars
 
     def _after_tool(
@@ -61,21 +163,13 @@ def make_after_tool_guard(cfg: RuntimeConfig):
         tool_context: ToolContext,
         tool_response: dict[str, Any],
     ) -> dict[str, Any] | None:
+        _record_tool_evidence(tool, args, tool_context, tool_response)
         try:
             serialized = json.dumps(tool_response, ensure_ascii=False)
         except TypeError:
             return None
         if len(serialized) <= cap:
             return None
-        # 大きな full_text や items があれば安全にトリム
-        trimmed = dict(tool_response)
-        if isinstance(trimmed.get("full_text"), str) and len(trimmed["full_text"]) > cap - 400:
-            trimmed["full_text"] = (
-                trimmed["full_text"][: cap - 400]
-                + "\n…（長さ上限により省略。必要なら段落・条番号を指定して再取得してください）"
-            )
-            trimmed["truncated"] = True
-            return trimmed
-        return None
+        return _truncate_response(tool_response, cap)
 
     return _after_tool

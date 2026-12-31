@@ -4,43 +4,57 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <meta name="theme-color" content="#0d1117" />
-  <title>local-legal-ai | 3-Pane Legal Workbench</title>
+  <title>local-legal-ai</title>
+  <link rel="icon" type="image/svg+xml" href="/static/icon-brand.svg" />
   <link rel="manifest" href="/manifest.webmanifest" />
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
-  <link rel="stylesheet" href="/static/styles.css?v=14" />
-  <script defer src="https://cdn.jsdelivr.net/npm/marked@14.1.2/marked.min.js" crossorigin="anonymous"></script>
-  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
-  <script defer src="https://cdn.jsdelivr.net/npm/mermaid@11.4.0/dist/mermaid.min.js" crossorigin="anonymous"></script>
+  <link rel="stylesheet" href="/static/vendor/katex.min.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=16" />
+  <script defer src="/static/vendor/marked.min.js"></script>
+  <script defer src="/static/vendor/purify.min.js"></script>
+  <script defer src="/static/vendor/katex.min.js"></script>
+  <script defer src="/static/vendor/mermaid.min.js"></script>
 </head>
 <body>
   <div class="app-shell">
     <!-- Top Header -->
     <header class="topbar">
       <div class="topbar-left">
-        <span class="brand-dot"></span>
+        <svg class="ico ico-brand-top" aria-hidden="true"><use href="/static/icons.svg#ico-brand"></use></svg>
         <span class="brand-title"><span class="label-full">local-legal-ai</span><span class="label-short">Legal AI</span></span>
         <span class="badge badge-mono" id="env-badge">connecting...</span>
       </div>
       <div class="topbar-right">
         <div class="mode-switch" title="検索モード切替">
-          <button id="mode-direct" class="mode-btn active" data-mode="direct"><span class="label-full">⚡ 実データ高速調査</span><span class="label-short">⚡ 高速</span></button>
-          <button id="mode-adk" class="mode-btn" data-mode="adk"><span class="label-full">🤖 Google ADK 司令塔</span><span class="label-short">🤖 AI調査</span></button>
+          <button id="mode-direct" class="mode-btn active" data-mode="direct">
+            <svg class="ico ico-sm" aria-hidden="true"><use href="/static/icons.svg#ico-flash"></use></svg>
+            <span class="label-full">高速調査</span><span class="label-short">高速</span>
+          </button>
+          <button id="mode-adk" class="mode-btn" data-mode="adk">
+            <svg class="ico ico-sm" aria-hidden="true"><use href="/static/icons.svg#ico-agent"></use></svg>
+            <span class="label-full">AI調査</span><span class="label-short">AI</span>
+          </button>
         </div>
-        <button id="btn-open-status" class="icon-btn status-btn" title="接続DB・システム状態">
-          ⚙<span id="status-indicator" class="status-dot"></span>
+        <button id="btn-open-status" class="icon-btn status-btn" title="システム・接続DB状態">
+          <svg class="ico" aria-hidden="true"><use href="/static/icons.svg#ico-settings"></use></svg>
+          <span id="status-indicator" class="status-dot"></span>
         </button>
-        <button id="theme-toggle" class="icon-btn" title="ライト/ダーク切替">◐</button>
+        <button id="theme-toggle" class="icon-btn" title="ライト/ダーク切替">
+          <svg class="ico" aria-hidden="true"><use href="/static/icons.svg#ico-theme"></use></svg>
+        </button>
       </div>
     </header>
 
-    <!-- Main 3-Pane Layout (Antigravity Style) -->
+    <!-- Main 3-Pane Layout -->
     <main class="workbench">
 
-      <!-- LEFT PANE: Session History Only (Clean Sidebar) -->
+      <!-- LEFT PANE: Session History -->
       <aside class="pane pane-left" id="pane-left">
         <div class="pane-header">
-          <span class="pane-title">セッション履歴</span>
-          <button id="btn-new-session" class="btn-primary-sm">+ 新規調査</button>
+          <span class="pane-title">履歴</span>
+          <button id="btn-new-session" class="btn-primary-sm">
+            <svg class="ico ico-xs" aria-hidden="true"><use href="/static/icons.svg#ico-plus"></use></svg>
+            <span>新規</span>
+          </button>
         </div>
 
         <div class="pane-scroll">
@@ -50,14 +64,13 @@
         </div>
       </aside>
 
-      <!-- CENTER PANE: Orchestrator Chat + Live ADK Step Trace -->
+      <!-- CENTER PANE: Chat + Live Step Trace -->
       <section class="pane pane-center active-mobile" id="pane-center">
         <div class="pane-header">
           <div class="center-header-title">
-            <span class="pane-title" id="active-session-title">新規法務調査</span>
-            <span class="gate-pill" id="gate-status-pill">関所1 待機中</span>
+            <span class="pane-title" id="active-session-title">新規調査</span>
+            <span class="gate-pill" id="gate-status-pill">待機中</span>
           </div>
-          <span class="hint-text">引用チップをクリック → 右ペインに原文表示</span>
         </div>
 
         <div id="chat-feed" class="chat-feed"></div>
@@ -70,18 +83,21 @@
           <textarea
             id="chat-input"
             rows="2"
-            placeholder="例: 銀行法12条の2 外部委託 / アマ成り / 金商法38条 適合性原則（Ctrl+Enterで送信）"
+            placeholder="キーワード・法令名・質問を入力（Ctrl+Enterで送信）"
           ></textarea>
           <div class="composer-actions">
-            <span class="composer-hint" id="mode-hint">⚡ 実データ高速調査モード（0.1秒・ハルシネーション0%）</span>
+            <span class="composer-hint" id="mode-hint">高速調査</span>
             <div class="composer-right-controls">
               <label class="sort-label" for="sort-select">並び順:</label>
               <select id="sort-select" class="sort-select" title="高速調査の並び順">
                 <option value="relevance">関連度順</option>
-                <option value="newest">新しい順（公表日）</option>
-                <option value="oldest">古い順（公表日）</option>
+                <option value="newest">新しい順</option>
+                <option value="oldest">古い順</option>
               </select>
-              <button type="submit" id="btn-send" class="btn-primary">調査を実行 ▶</button>
+              <button type="submit" id="btn-send" class="btn-primary">
+                <span>送信</span>
+                <svg class="ico ico-xs" aria-hidden="true"><use href="/static/icons.svg#ico-send"></use></svg>
+              </button>
             </div>
           </div>
         </form>
@@ -90,34 +106,36 @@
       <!-- RIGHT PANE: Evidence & Document Viewer -->
       <aside class="pane pane-right" id="pane-right">
         <div class="pane-header">
-          <span class="pane-title">証拠・原文ビューワー</span>
-          <span class="uri-pill" id="viewer-uri-pill">URI未選択</span>
+          <span class="pane-title">原文</span>
+          <span class="uri-pill" id="viewer-uri-pill">—</span>
         </div>
 
         <div id="viewer-body" class="pane-scroll viewer-body">
           <div class="viewer-empty">
             <div class="viewer-empty-emblem" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
-                <polyline points="14 2 14 8 20 8"/>
-                <line x1="8" y1="13" x2="16" y2="13"/>
-                <line x1="8" y1="17" x2="13" y2="17"/>
-              </svg>
+              <svg class="ico ico-lg"><use href="/static/icons.svg#ico-doc"></use></svg>
             </div>
-            <div class="viewer-empty-kicker">PRIMARY SOURCE VIEWER</div>
-            <h3>一次資料の原文プレビュー</h3>
-            <p>調査結果のカードまたは引用チップを選択すると、該当箇所の原文と公式PDFリンクが表示されます。</p>
+            <div class="viewer-empty-label">原文ビューワー</div>
           </div>
         </div>
       </aside>
 
     </main>
 
-    <!-- Mobile Bottom Tab Bar (Android PWA) -->
+    <!-- Mobile Bottom Tab Bar -->
     <nav class="mobile-tabs">
-      <button class="mobile-tab" data-target="pane-left">履歴</button>
-      <button class="mobile-tab active" data-target="pane-center">チャット</button>
-      <button class="mobile-tab" data-target="pane-right">原文</button>
+      <button class="mobile-tab" data-target="pane-left">
+        <svg class="ico ico-sm" aria-hidden="true"><use href="/static/icons.svg#ico-history"></use></svg>
+        <span>履歴</span>
+      </button>
+      <button class="mobile-tab active" data-target="pane-center">
+        <svg class="ico ico-sm" aria-hidden="true"><use href="/static/icons.svg#ico-chat"></use></svg>
+        <span>チャット</span>
+      </button>
+      <button class="mobile-tab" data-target="pane-right">
+        <svg class="ico ico-sm" aria-hidden="true"><use href="/static/icons.svg#ico-doc"></use></svg>
+        <span>原文</span>
+      </button>
     </nav>
   </div>
 
@@ -125,10 +143,18 @@
   <div id="status-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="status-modal-title">
     <div class="modal-dialog">
       <div class="modal-header">
-        <span id="status-modal-title" class="pane-title">⚙ システム状態・接続データベース</span>
+        <span id="status-modal-title" class="pane-title with-ico">
+          <svg class="ico ico-sm" aria-hidden="true"><use href="/static/icons.svg#ico-database"></use></svg>
+          <span>接続ステータス</span>
+        </span>
         <div class="modal-header-actions">
-          <button id="btn-refresh-status" class="btn-secondary-sm" type="button">再確認</button>
-          <button id="btn-close-status" class="icon-btn" type="button" title="閉じる">✕</button>
+          <button id="btn-refresh-status" class="btn-secondary-sm" type="button">
+            <svg class="ico ico-xs" aria-hidden="true"><use href="/static/icons.svg#ico-refresh"></use></svg>
+            <span>更新</span>
+          </button>
+          <button id="btn-close-status" class="icon-btn" type="button" title="閉じる">
+            <svg class="ico ico-sm" aria-hidden="true"><use href="/static/icons.svg#ico-close"></use></svg>
+          </button>
         </div>
       </div>
       <div class="modal-body">
@@ -140,6 +166,6 @@
     </div>
   </div>
 
-  <script defer src="/static/app.js?v=14"></script>
+  <script defer src="/static/app.js?v=16"></script>
 </body>
 </html>

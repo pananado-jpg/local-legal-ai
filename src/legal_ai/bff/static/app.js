@@ -6,6 +6,7 @@ const state = {
   activeSessionId: null,
   sessions: [],
   busy: false,
+  statusData: null,
 };
 
 const SORT_LABELS = {
@@ -216,6 +217,7 @@ function switchMobilePane(targetId) {
 async function fetchStatus() {
   const res = await fetch("/api/status");
   const data = await res.json();
+  state.statusData = data;
   $("env-badge").textContent = `${data.env} | ${data.llm.allow_external_llm ? "dev" : "local-only"}`;
 
   const fsa = data.sources.fsa_pc;
@@ -278,6 +280,72 @@ async function fetchStatus() {
     const allOk = Boolean(fsa.available && egov.available && (llm.online || hanrei.available));
     dot.classList.toggle("all-ok", allOk);
   }
+  const metricsEl = document.querySelector(".welcome-metrics");
+  if (metricsEl) {
+    metricsEl.innerHTML = buildWelcomeMetricsHtml();
+  }
+}
+
+function buildWelcomeMetricsHtml() {
+  const d = state.statusData;
+  const lawCnt = d?.sources?.egov?.laws_master_count ? Number(d.sources.egov.laws_master_count).toLocaleString() : "9,594";
+  const fsaCnt = d?.sources?.fsa_pc?.qa_total ? Number(d.sources.fsa_pc.qa_total).toLocaleString() : "34,753";
+  const hanCnt = d?.sources?.hanrei?.total ? Number(d.sources.hanrei.total).toLocaleString() : "68,045";
+  const llmName = d?.llm?.online ? escapeHtml(d.llm.active_model || d.llm.model) : "STANDBY";
+  return `
+    <span><i class="metric-dot law"></i>法令 <b>${lawCnt}</b></span>
+    <span class="metric-sep">·</span>
+    <span><i class="metric-dot fsa"></i>パブコメ <b>${fsaCnt}</b></span>
+    <span class="metric-sep">·</span>
+    <span><i class="metric-dot hanrei"></i>判例 <b>${hanCnt}</b></span>
+    <span class="metric-sep">·</span>
+    <span><i class="metric-dot llm"></i>${llmName}</span>
+  `;
+}
+
+function setMode(newMode) {
+  state.mode = newMode;
+  document.querySelectorAll(".mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === newMode));
+  document.querySelectorAll(".welcome-mode-card").forEach((c) => c.classList.toggle("active", c.dataset.mode === newMode));
+  const hint = $("mode-hint");
+  if (hint) {
+    hint.textContent =
+      newMode === "direct"
+        ? "⚡ 実データ高速調査モード（0.1秒・ハルシネーション0%）"
+        : "🤖 Google ADK 自律調査モード（目的推論・並列深掘り・関所1検証）";
+  }
+}
+
+function buildWelcomeHtml() {
+  return `
+    <div class="welcome-hero">
+      <div class="welcome-emblem" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M12 3v18"/>
+          <path d="M5 7h14"/>
+          <path d="M3 14l2-7 2 7a2.5 2.5 0 0 1-4 0Z"/>
+          <path d="M17 14l2-7 2 7a2.5 2.5 0 0 1-4 0Z"/>
+          <path d="M8 21h8"/>
+        </svg>
+      </div>
+      <div class="welcome-kicker">LOCAL-FIRST LEGAL INTELLIGENCE</div>
+      <h2 class="welcome-heading">一次資料に基づく、完全ローカル法務調査</h2>
+      <p class="welcome-sub">
+        法令・金融庁パブコメ・判例の一次情報だけを根拠に、すべての引用を機械検証して提示します。
+      </p>
+      <div class="welcome-metrics">${buildWelcomeMetricsHtml()}</div>
+      <div class="welcome-mode-grid">
+        <button type="button" class="welcome-mode-card ${state.mode === "direct" ? "active" : ""}" data-mode="direct">
+          <div class="wmc-head"><span>⚡ 高速調査</span><span class="wmc-tag">0.1s</span></div>
+          <div class="wmc-desc">キーワード・条文・シソーラス展開で全件を網羅検索し、Q&amp;Aと公式PDFへ即アクセス</div>
+        </button>
+        <button type="button" class="welcome-mode-card ${state.mode === "adk" ? "active" : ""}" data-mode="adk">
+          <div class="wmc-head"><span>🤖 AI 自律調査</span><span class="wmc-tag">ADK + Gate 1</span></div>
+          <div class="wmc-desc">目的推論・並列ツール探索・関連性厳選を行い、関所1で検証済みの法務レポートを執筆</div>
+        </button>
+      </div>
+    </div>
+  `;
 }
 
 function startDraftSession() {
@@ -782,12 +850,14 @@ function renderMessages(messages) {
   const feed = $("chat-feed");
   feed.innerHTML = "";
   if (!messages.length) {
-    feed.innerHTML = `
-      <div class="welcome-box">
-        <h2>ローカル完結・法務AI ワークベンチ</h2>
-        <p>左の「すぐ試せる実データ質問」を選ぶか、下の入力欄に相談・キーワード・法令名を入力してください。</p>
-      </div>
-    `;
+    feed.innerHTML = buildWelcomeHtml();
+    feed.querySelectorAll(".welcome-mode-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        setMode(card.dataset.mode);
+        const inp = $("chat-input");
+        if (inp) inp.focus();
+      });
+    });
     return;
   }
   for (const m of messages) appendMessageElement(m);
@@ -1135,14 +1205,7 @@ function initEvents() {
   });
 
   document.querySelectorAll(".mode-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.mode = btn.dataset.mode;
-      document.querySelectorAll(".mode-btn").forEach((b) => b.classList.toggle("active", b === btn));
-      $("mode-hint").textContent =
-        state.mode === "direct"
-          ? "⚡ 実データ高速調査モード（0.1秒・ハルシネーション0%）"
-          : "🤖 Google ADK 司令塔モード（LLM接続不可時は実データ検索へ自動切替）";
-    });
+    btn.addEventListener("click", () => setMode(btn.dataset.mode));
   });
 
   $("sort-select").addEventListener("change", (e) => {

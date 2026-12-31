@@ -1212,7 +1212,10 @@ function initEvents() {
     state.sort = e.target.value;
   });
 
-  $("btn-open-uri").addEventListener("click", () => openViewer($("direct-uri-input").value.trim()));
+  const openUriBtn = $("btn-open-uri");
+  if (openUriBtn) {
+    openUriBtn.addEventListener("click", () => openViewer($("direct-uri-input").value.trim()));
+  }
 
   $("chat-form").addEventListener("submit", (e) => {
     e.preventDefault();

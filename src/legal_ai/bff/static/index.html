@@ -7,7 +7,7 @@
   <title>local-legal-ai | 3-Pane Legal Workbench</title>
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
-  <link rel="stylesheet" href="/static/styles.css?v=13" />
+  <link rel="stylesheet" href="/static/styles.css?v=14" />
   <script defer src="https://cdn.jsdelivr.net/npm/marked@14.1.2/marked.min.js" crossorigin="anonymous"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/mermaid@11.4.0/dist/mermaid.min.js" crossorigin="anonymous"></script>
@@ -96,18 +96,17 @@
 
         <div id="viewer-body" class="pane-scroll viewer-body">
           <div class="viewer-empty">
-            <div class="viewer-empty-icon">⚖</div>
-            <h3>一次資料の原文を3秒で裏取り</h3>
-            <p>
-              中央ペインの調査結果に表示される <strong>引用チップ</strong>（<code>fsa_pc:...</code> / <code>law:...</code> / <code>hanrei:...</code>）をクリックすると、ここに本物の DB・e-Gov から取得した原文全文がハイライト表示されます。
-            </p>
-            <div class="viewer-direct-box">
-              <label for="direct-uri-input">統一URIを直接開く：</label>
-              <div class="direct-uri-row">
-                <input id="direct-uri-input" type="text" value="law:356AC0000000059#12-2" placeholder="例: law:356AC0000000059#12-2" />
-                <button id="btn-open-uri" class="btn-secondary-sm" type="button">開く</button>
-              </div>
+            <div class="viewer-empty-emblem" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                <polyline points="14 2 14 8 20 8"/>
+                <line x1="8" y1="13" x2="16" y2="13"/>
+                <line x1="8" y1="17" x2="13" y2="17"/>
+              </svg>
             </div>
+            <div class="viewer-empty-kicker">PRIMARY SOURCE VIEWER</div>
+            <h3>一次資料の原文プレビュー</h3>
+            <p>調査結果のカードまたは引用チップを選択すると、該当箇所の原文と公式PDFリンクが表示されます。</p>
           </div>
         </div>
       </aside>
@@ -141,6 +140,6 @@
     </div>
   </div>
 
-  <script defer src="/static/app.js?v=13"></script>
+  <script defer src="/static/app.js?v=14"></script>
 </body>
 </html>

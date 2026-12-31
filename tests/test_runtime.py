@@ -83,7 +83,10 @@ def test_unified_uri_parser() -> None:
     p = parse_unified_uri("law:356AC0000000059@2026-04-01#12-2:p1")
     assert p["supported"] is True and p["law_id"] == "356AC0000000059" and p["as_of"] == "2026-04-01"
     assert p["article"] == "12-2" and p["paragraph"] == "1"
-    assert format_law_uri("356AC0000000059", article="12_2", paragraph="1", as_of="2026-04-01") == "law:356AC0000000059@2026-04-01#12-2:p1"
+    assert (
+        format_law_uri("356AC0000000059", article="12_2", paragraph="1", as_of="2026-04-01")
+        == "law:356AC0000000059@2026-04-01#12-2:p1"
+    )
     assert parse_unified_uri("invalid")["scheme"] == "invalid"
 
 

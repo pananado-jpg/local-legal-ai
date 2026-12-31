@@ -1,4 +1,5 @@
 """FastAPI BFF serving the Antigravity-style 3-pane WebApp/PWA, ADK SSE stream, and real legal DB viewer APIs."""
+
 from __future__ import annotations
 
 import asyncio
@@ -361,7 +362,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         }
                     )
                 elif res.get("error_kind") in ("network", "offline"):
-                    egov_errs.append(f"e-Gov取得失敗: {lr.get('title') or lr['law_id']} ({res.get('error', 'network')})")
+                    egov_errs.append(
+                        f"e-Gov取得失敗: {lr.get('title') or lr['law_id']} ({res.get('error', 'network')})"
+                    )
             return out, egov_errs
 
         fsa_res, hanrei_res, (law_items, egov_errors) = await asyncio.gather(_fsa(), _hanrei(), _laws())
@@ -530,7 +533,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         async def _run_job() -> None:
             try:
                 if req.mode == "adk":
-                    await _emit("step_update", {"step": "orchestrator", "status": "running", "label": "Google ADK 起動中..."})
+                    await _emit(
+                        "step_update", {"step": "orchestrator", "status": "running", "label": "Google ADK 起動中..."}
+                    )
                     try:
                         active_key = runtime_cfg.llm.model
                         if runtime_cfg.llm.provider == "openai" and runtime_cfg.llm.model in ("auto", "openai/auto"):
@@ -563,12 +568,16 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                             if ev_type == "thought_delta":
                                 thought_buf.append(ev["delta"])
                                 if len("".join(thought_buf)) >= 12 or (now_t - last_flush) >= 0.08:
-                                    await _emit("thought_delta", {"author": ev["author"], "delta": "".join(thought_buf)})
+                                    await _emit(
+                                        "thought_delta", {"author": ev["author"], "delta": "".join(thought_buf)}
+                                    )
                                     thought_buf.clear()
                                     last_flush = now_t
                             elif ev_type == "text_delta":
                                 if thought_buf:
-                                    await _emit("thought_delta", {"author": ev["author"], "delta": "".join(thought_buf)})
+                                    await _emit(
+                                        "thought_delta", {"author": ev["author"], "delta": "".join(thought_buf)}
+                                    )
                                     thought_buf.clear()
                                 text_buf.append(ev["delta"])
                                 if len("".join(text_buf)) >= 8 or (now_t - last_flush) >= 0.06:
@@ -599,7 +608,11 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                             return
                         pkt = result.get("research_packet") or {}
                         citations = [
-                            {"uri": a["uri"], "title": a.get("title", a["uri"]), "source_type": a.get("source_type", "law")}
+                            {
+                                "uri": a["uri"],
+                                "title": a.get("title", a["uri"]),
+                                "source_type": a.get("source_type", "law"),
+                            }
                             for a in (pkt.get("authorities") or [])
                         ]
                         gate_st = result.get("gate_status") or "unknown"
@@ -607,7 +620,11 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         step_st = "warning" if gate_st in ("escalated_to_human", "verification_unavailable") else "done"
                         await _emit(
                             "step_update",
-                            {"step": "gate1", "status": step_st, "label": f"関所1: {gate_st}（検証済み引用 {len(citations)}件）"},
+                            {
+                                "step": "gate1",
+                                "status": step_st,
+                                "label": f"関所1: {gate_st}（検証済み引用 {len(citations)}件）",
+                            },
                         )
                         assistant_msg = {
                             "role": "assistant",
@@ -642,7 +659,10 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         )
 
                 # ---- Direct Real-Data Research Flow ----
-                await _emit("step_update", {"step": "query_plan", "status": "running", "label": "Step 1: シソーラス展開 & 法令ID解決..."})
+                await _emit(
+                    "step_update",
+                    {"step": "query_plan", "status": "running", "label": "Step 1: シソーラス展開 & 法令ID解決..."},
+                )
                 active_sort = req.sort if req.sort in ("relevance", "newest", "oldest") else "relevance"
                 q_res = await _run_quick_search(
                     query=req.message,
@@ -660,7 +680,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 egov_errors: list[str] = q_res.get("egov_errors") or []
                 plan_detail = []
                 if syn_hits:
-                    plan_detail.append("シソーラス展開: " + ", ".join(f"{h['matched_in_query']}→{h['canonical']}" for h in syn_hits))
+                    plan_detail.append(
+                        "シソーラス展開: " + ", ".join(f"{h['matched_in_query']}→{h['canonical']}" for h in syn_hits)
+                    )
                 if law_refs:
                     plan_detail.append("法令解決: " + ", ".join(f"{r['title']}({r['law_id']})" for r in law_refs))
                 await _emit(
@@ -696,7 +718,10 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 lines: list[str] = []
                 lines.append(f"### 調査結果サマリ：`{req.message[:120]}`")
                 if syn_hits:
-                    lines.append("- **シソーラス自動展開**: " + " / ".join(f"`{h['matched_in_query']}` → **{h['canonical']}**" for h in syn_hits))
+                    lines.append(
+                        "- **シソーラス自動展開**: "
+                        + " / ".join(f"`{h['matched_in_query']}` → **{h['canonical']}**" for h in syn_hits)
+                    )
 
                 if law_items:
                     lines.append("\n#### 1. 関連法令（e-Gov 法令API v2）")
@@ -707,20 +732,30 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
 
                 fsa_items_shown = (fsa_res.get("items") or [])[:20]
                 if not fsa_avail:
-                    lines.append(f"\n#### 2. 金融庁パブコメDB\n- データベース未接続（{fsa_res.get('note', 'unavailable')}）")
+                    lines.append(
+                        f"\n#### 2. 金融庁パブコメDB\n- データベース未接続（{fsa_res.get('note', 'unavailable')}）"
+                    )
                 elif fsa_items_shown:
-                    lines.append(f"\n#### 2. 金融庁パブコメ回答（全 {fsa_res['total']} 件ヒット / 1〜{len(fsa_items_shown)} 件表示）")
+                    lines.append(
+                        f"\n#### 2. 金融庁パブコメ回答（全 {fsa_res['total']} 件ヒット / 1〜{len(fsa_items_shown)} 件表示）"
+                    )
                     for idx, it in enumerate(fsa_items_shown, 1):
                         citations.append({"uri": it["uri"], "title": it["title"], "source_type": "fsa_pc"})
-                        lines.append(f"- **{idx}. [{it.get('outcome_tag','')}] {it['title']}** `[{it['uri']}]`\n  > {it['snippet']}…")
+                        lines.append(
+                            f"- **{idx}. [{it.get('outcome_tag', '')}] {it['title']}** `[{it['uri']}]`\n  > {it['snippet']}…"
+                        )
                 else:
-                    lines.append(f"\n#### 2. 金融庁パブコメ回答\n- 該当なし（範囲: {fsa_res.get('coverage_note', '不明')}）")
+                    lines.append(
+                        f"\n#### 2. 金融庁パブコメ回答\n- 該当なし（範囲: {fsa_res.get('coverage_note', '不明')}）"
+                    )
 
                 hanrei_items_shown = (hanrei_res.get("items") or [])[:15]
                 if not hanrei_avail:
                     lines.append(f"\n#### 3. 判例DB\n- データベース未接続（{hanrei_res.get('note', '未配置')}）")
                 elif hanrei_items_shown:
-                    lines.append(f"\n#### 3. 関連判例（全 {hanrei_res['total']} 件ヒット / 1〜{len(hanrei_items_shown)} 件表示）")
+                    lines.append(
+                        f"\n#### 3. 関連判例（全 {hanrei_res['total']} 件ヒット / 1〜{len(hanrei_items_shown)} 件表示）"
+                    )
                     for idx, it in enumerate(hanrei_items_shown, 1):
                         citations.append({"uri": it["uri"], "title": it["title"], "source_type": "hanrei"})
                         lines.append(f"- **{idx}. {it['title']}** `[{it['uri']}]`\n  > {it['snippet']}…")
@@ -830,9 +865,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 "display": "standalone",
                 "background_color": "#0d1117",
                 "theme_color": "#0d1117",
-                "icons": [
-                    {"src": "/static/icon-brand.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}
-                ],
+                "icons": [{"src": "/static/icon-brand.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}],
                 "description": "Local-first Legal AI Agent 3-Pane Workbench (Google ADK + MCP)",
             },
             media_type="application/manifest+json",

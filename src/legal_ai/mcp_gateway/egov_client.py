@@ -4,6 +4,7 @@ Security guarantee:
   External API calls ONLY ever transmit public law_id / law_revision_id identifiers,
   never free-text case facts or user queries.
 """
+
 from __future__ import annotations
 
 import datetime as dt
@@ -280,9 +281,7 @@ class EgovLawClient:
                 return {"found": True, **rec, "article": art_key, "paragraph": para_key}
 
         # 部分一致候補を最大5件返す
-        partials = [
-            rec for key, rec in self._by_name.items() if q and q in key
-        ]
+        partials = [rec for key, rec in self._by_name.items() if q and q in key]
         seen: set[str] = set()
         uniq = []
         for r in partials:
@@ -327,17 +326,32 @@ class EgovLawClient:
             with httpx.Client(timeout=self.timeout_sec) as client:
                 resp = client.get(url, headers={"User-Agent": "legal-ai-runtime/0.1"})
                 if resp.status_code in (400, 404):
-                    return {"law_id": law_id, "revisions": [], "error": f"egov_http_{resp.status_code}", "error_kind": "not_found"}
+                    return {
+                        "law_id": law_id,
+                        "revisions": [],
+                        "error": f"egov_http_{resp.status_code}",
+                        "error_kind": "not_found",
+                    }
                 resp.raise_for_status()
                 payload = resp.json()
         except httpx.HTTPStatusError as e:
             if cached_payload is not None:
                 return {**cached_payload, "stale": True, "warning": f"egov_http_{e.response.status_code}"}
-            return {"law_id": law_id, "revisions": [], "error": f"egov_http_{e.response.status_code}", "error_kind": "network"}
+            return {
+                "law_id": law_id,
+                "revisions": [],
+                "error": f"egov_http_{e.response.status_code}",
+                "error_kind": "network",
+            }
         except (httpx.HTTPError, OSError, ValueError) as e:
             if cached_payload is not None:
                 return {**cached_payload, "stale": True, "warning": f"egov_network_error: {type(e).__name__}"}
-            return {"law_id": law_id, "revisions": [], "error": f"egov_network_error: {type(e).__name__}", "error_kind": "network"}
+            return {
+                "law_id": law_id,
+                "revisions": [],
+                "error": f"egov_network_error: {type(e).__name__}",
+                "error_kind": "network",
+            }
 
         now_iso = dt.datetime.now(dt.UTC).isoformat()
         with sqlite3.connect(self.cache_db_path, timeout=5.0) as con:
@@ -347,7 +361,9 @@ class EgovLawClient:
             )
         return payload
 
-    def _get_articles_map(self, law_id: str, revision_id: str, as_of: str | None) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
+    def _get_articles_map(
+        self, law_id: str, revision_id: str, as_of: str | None
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
         if not re.fullmatch(r"[A-Za-z0-9_]+", revision_id):
             return {}, {"error": f"invalid_revision_id: {revision_id}", "error_kind": "not_found"}
 
@@ -423,10 +439,7 @@ class EgovLawClient:
 
         chosen: dict[str, Any] | None = None
         if as_of:
-            enforced_before = [
-                r for r in revisions
-                if (r.get("amendment_enforcement_date") or "0000-00-00") <= as_of
-            ]
+            enforced_before = [r for r in revisions if (r.get("amendment_enforcement_date") or "0000-00-00") <= as_of]
             chosen = enforced_before[0] if enforced_before else revisions[-1]
         else:
             chosen = next(

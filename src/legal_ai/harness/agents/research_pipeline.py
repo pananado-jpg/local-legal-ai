@@ -1,4 +1,5 @@
 """ADK ResearchPipeline (Step 1 QueryPlanner -> Step 2 non-AI MultiSourceRetriever -> Step 3 Triage -> Step 4 Loop + Gate 1)."""
+
 from __future__ import annotations
 
 import asyncio
@@ -153,7 +154,9 @@ class AnswerCitationGateAgent(BaseAgent):
         seen_uris: list[str] = list(ctx.session.state.get("research:seen_uris") or [])
         hydrated_auths: list[dict[str, Any]] = list(ctx.session.state.get("evidence:hydrated_authorities") or [])
         allowed_map = {a["uri"]: a for a in hydrated_auths}
-        traces = list(ctx.session.state.get("hits:search_trace") or ctx.session.state.get("research:search_traces") or [])
+        traces = list(
+            ctx.session.state.get("hits:search_trace") or ctx.session.state.get("research:search_traces") or []
+        )
         plan = ctx.session.state.get("plan:search_plan") or {}
         query_summary = str(plan.get("query_summary") or "")
         if not query_summary and ctx.user_content and ctx.user_content.parts:
@@ -189,7 +192,12 @@ class AnswerCitationGateAgent(BaseAgent):
 
         # 🔴 要確認（聞き返し応答）：ツール未使用かつURI引用なしの場合
         if answer_text and not errors and not used_tools and not hydrated_auths and not cited_uris:
-            has_question = ("？" in answer_text) or ("?" in answer_text) or ("確認" in answer_text) or ("教えてください" in answer_text)
+            has_question = (
+                ("？" in answer_text)
+                or ("?" in answer_text)
+                or ("確認" in answer_text)
+                or ("教えてください" in answer_text)
+            )
             if has_question and not makes_legal_claim:
                 pkt = _build_packet_dict(
                     query_summary=query_summary,
@@ -201,7 +209,10 @@ class AnswerCitationGateAgent(BaseAgent):
                 )
                 yield Event(
                     author=self.name,
-                    content=types.Content(role="model", parts=[types.Part(text="[関所1 確認質問モード] 前提確認のためユーザーへ質問を返します。")]),
+                    content=types.Content(
+                        role="model",
+                        parts=[types.Part(text="[関所1 確認質問モード] 前提確認のためユーザーへ質問を返します。")],
+                    ),
                     actions=EventActions(
                         escalate=True,
                         state_delta={
@@ -240,7 +251,9 @@ class AnswerCitationGateAgent(BaseAgent):
             elif doc.get("error_kind") == "network":
                 network_errors.append(f"検証通信エラー: `{uri}` ({doc.get('error', 'network_error')})")
             else:
-                errors.append(f"URI不実在（捏造疑い）: `{uri}` はDBに存在しません。ツールで取得した実在URIのみ引用してください。")
+                errors.append(
+                    f"URI不実在（捏造疑い）: `{uri}` はDBに存在しません。ツールで取得した実在URIのみ引用してください。"
+                )
 
         # ツールで一次資料がヒットしているのに引用URIが0件なら即ブロック (C-4)
         if (hydrated_auths or any_hits or seen_uris) and not verified_auths and not network_errors:
@@ -309,7 +322,10 @@ class AnswerCitationGateAgent(BaseAgent):
                 missing_or_uncertain=network_errors,
                 hydrated=False,
             )
-            msg = f"[関所1 検証不能 (試行{attempt})] 通信エラーのため一部URIの実在検証が完了できませんでした: " + " / ".join(network_errors)
+            msg = (
+                f"[関所1 検証不能 (試行{attempt})] 通信エラーのため一部URIの実在検証が完了できませんでした: "
+                + " / ".join(network_errors)
+            )
             yield Event(
                 author=self.name,
                 content=types.Content(role="model", parts=[types.Part(text=msg)]),
@@ -435,7 +451,7 @@ class MultiSourceRetrieverAgent(BaseAgent):
                     source_type="hanrei",
                     title=it["title"],
                     date=it.get("date"),
-                    meta=f"{it.get('court_level','')} / {it.get('result') or ''}",
+                    meta=f"{it.get('court_level', '')} / {it.get('result') or ''}",
                     snippet=it.get("snippet", "")[:200],
                     score=1.0,
                 )
@@ -516,7 +532,7 @@ class MultiSourceRetrieverAgent(BaseAgent):
                     source_type="fsa_pc",
                     title=it["title"],
                     date=it.get("date"),
-                    meta=f"{it.get('category','')} / {it.get('outcome_tag','')}",
+                    meta=f"{it.get('category', '')} / {it.get('outcome_tag', '')}",
                     snippet=it.get("snippet", "")[:200],
                     score=1.0,
                 )
@@ -538,7 +554,7 @@ class MultiSourceRetrieverAgent(BaseAgent):
             for lid, lname, arts in resolved_targets[:4]:
                 target_arts = arts[:3] if arts else [None]
                 for art in target_arts:
-                    queried.append(f"{lname}({lid}){'#'+art if art else ''}")
+                    queried.append(f"{lname}({lid}){'#' + art if art else ''}")
                     res = await asyncio.to_thread(
                         self._service.egov.get_article,
                         law_id=lid,
@@ -623,7 +639,9 @@ class CitationGateAgent(BaseAgent):
             yield Event(
                 author=self.name,
                 content=types.Content(role="model", parts=[types.Part(text=f"[関所1 NG (試行{attempt})] {errors}")]),
-                actions=EventActions(state_delta={"gate:attempt": attempt, "gate:errors": errors, "gate:status": status}),
+                actions=EventActions(
+                    state_delta={"gate:attempt": attempt, "gate:errors": errors, "gate:status": status}
+                ),
             )
             return
 
@@ -640,7 +658,9 @@ class CitationGateAgent(BaseAgent):
             yield Event(
                 author=self.name,
                 content=types.Content(role="model", parts=[types.Part(text=f"[関所1 NG (試行{attempt})] {errors}")]),
-                actions=EventActions(state_delta={"gate:attempt": attempt, "gate:errors": errors, "gate:status": status}),
+                actions=EventActions(
+                    state_delta={"gate:attempt": attempt, "gate:errors": errors, "gate:status": status}
+                ),
             )
             return
 
@@ -676,9 +696,7 @@ class CitationGateAgent(BaseAgent):
         yield Event(
             author=self.name,
             content=types.Content(role="model", parts=[types.Part(text=msg)]),
-            actions=EventActions(
-                state_delta={"gate:attempt": attempt, "gate:errors": errors, "gate:status": status}
-            ),
+            actions=EventActions(state_delta={"gate:attempt": attempt, "gate:errors": errors, "gate:status": status}),
         )
 
 

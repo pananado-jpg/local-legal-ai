@@ -1,4 +1,5 @@
 """Runtime configuration loader for legal-ai-runtime."""
+
 from __future__ import annotations
 
 import os
@@ -45,9 +46,7 @@ class GuardsConfig(BaseModel):
 
 
 class ServerConfig(BaseModel):
-    allowed_hosts: list[str] = Field(
-        default_factory=lambda: ["127.0.0.1", "localhost", "[::1]", "testserver"]
-    )
+    allowed_hosts: list[str] = Field(default_factory=lambda: ["127.0.0.1", "localhost", "[::1]", "testserver"])
     api_token: str | None = None
 
 

@@ -1,4 +1,5 @@
 """Read-only adapter for hanrei_DB (schema.sql v0.1 compatible)."""
+
 from __future__ import annotations
 
 import pathlib
@@ -42,7 +43,11 @@ class HanreiAdapter:
 
     def coverage(self) -> dict[str, Any]:
         if not self.available:
-            return {"available": False, "path": str(self.db_path), "note": "hanrei.sqlite 未配置（EdgeXpertまたはローカルE:ミラー後に自動有効化）"}
+            return {
+                "available": False,
+                "path": str(self.db_path),
+                "note": "hanrei.sqlite 未配置（EdgeXpertまたはローカルE:ミラー後に自動有効化）",
+            }
         with self._connect() as con:
             info = dict(con.execute("SELECT key, value FROM build_info").fetchall())
             cov = [dict(r) for r in con.execute("SELECT * FROM coverage").fetchall()]
@@ -224,7 +229,10 @@ class HanreiAdapter:
         except sqlite3.OperationalError:
             pass
         try:
-            cns = [r["norm"] for r in con.execute("SELECT norm FROM case_number WHERE hanrei_id = ? ORDER BY seq", (hanrei_id,))]
+            cns = [
+                r["norm"]
+                for r in con.execute("SELECT norm FROM case_number WHERE hanrei_id = ? ORDER BY seq", (hanrei_id,))
+            ]
             if cns:
                 meta["case_numbers"] = cns
         except sqlite3.OperationalError:
@@ -264,7 +272,9 @@ class HanreiAdapter:
                     "SELECT seq, section, page_from, text FROM paragraph WHERE hanrei_id = ? ORDER BY seq LIMIT 15",
                     (hanrei_id,),
                 ).fetchall()
-                body = "\n\n".join(hns + [f"[¶{p['seq']} {p['section']} p{p['page_from']}]\n{p['text']}" for p in paras])
+                body = "\n\n".join(
+                    hns + [f"[¶{p['seq']} {p['section']} p{p['page_from']}]\n{p['text']}" for p in paras]
+                )
                 return {
                     "found": True,
                     "uri": f"hanrei:{hanrei_id}",
@@ -289,9 +299,7 @@ class HanreiAdapter:
                 "SELECT seq, section, page_from, text FROM paragraph WHERE hanrei_id = ? AND seq BETWEEN ? AND ? ORDER BY seq",
                 (hanrei_id, max(1, para_seq - window), para_seq + window),
             ).fetchall()
-            full_text = "\n\n".join(
-                f"[¶{p['seq']} {p['section']} p{p['page_from']}]\n{p['text']}" for p in ctx
-            )
+            full_text = "\n\n".join(f"[¶{p['seq']} {p['section']} p{p['page_from']}]\n{p['text']}" for p in ctx)
             p_ref = f"p{target['page_from']}" + (
                 f"-{target['page_to']}" if target["page_to"] and target["page_to"] != target["page_from"] else ""
             )

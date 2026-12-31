@@ -1,4 +1,5 @@
 """Read-only adapter for fsa_pc_DB (matches actual fsa_pc_DB schema.sql)."""
+
 from __future__ import annotations
 
 import pathlib
@@ -80,7 +81,12 @@ class FsaPcAdapter:
             if long_terms and not short_terms:
                 fts_clauses.append("(" + " OR ".join('"' + x.replace('"', '""') + '"' for x in long_terms) + ")")
             elif ex_norm:
-                cols = ["q.comment_norm", "q.answer_norm", "coalesce(q.target_ref,'')", "coalesce(q.section_heading,'')"]
+                cols = [
+                    "q.comment_norm",
+                    "q.answer_norm",
+                    "coalesce(q.target_ref,'')",
+                    "coalesce(q.section_heading,'')",
+                ]
                 where.append("(" + " OR ".join(f"instr({c}, ?)" for _ in ex_norm for c in cols) + ")")
                 args.extend(x for x in ex_norm for _ in cols)
 
@@ -124,9 +130,7 @@ class FsaPcAdapter:
             rows = con.execute(
                 "SELECT q.qa_id, q.fsa_pc_id, q.orig_no, q.section_heading, q.target_ref, "
                 "q.comment_text, q.answer_text, q.page_from, q.page_to, q.source_pdf, q.outcome_tag, "
-                "c.published_on, c.fiscal_year, c.category, c.title "
-                + q_from
-                + f" ORDER BY {order} LIMIT ? OFFSET ?",
+                "c.published_on, c.fiscal_year, c.category, c.title " + q_from + f" ORDER BY {order} LIMIT ? OFFSET ?",
                 args + [limit, offset],
             ).fetchall()
 

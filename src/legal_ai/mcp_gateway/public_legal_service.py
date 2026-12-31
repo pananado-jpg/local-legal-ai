@@ -1,4 +1,5 @@
 """Unified Public Legal Knowledge Service + Deterministic Citation Verification & Hydration Gate."""
+
 from __future__ import annotations
 
 import datetime as dt
@@ -125,7 +126,9 @@ class PublicLegalService:
         """金融庁パブコメ検索（監査ログ自動記録付き）。"""
         res = self.fsa_pc.search(**kwargs)
         q_desc = " ".join(kwargs.get("keywords") or []) or str(kwargs.get("law_id") or kwargs.get("guideline") or "*")
-        self.log_search(actor, "pub:fsa_pc", q_desc, int(res.get("total", 0)), matter_id=matter_id, session_id=session_id)
+        self.log_search(
+            actor, "pub:fsa_pc", q_desc, int(res.get("total", 0)), matter_id=matter_id, session_id=session_id
+        )
         return res
 
     def search_hanrei(
@@ -139,7 +142,9 @@ class PublicLegalService:
         """判例DB検索（監査ログ自動記録付き）。"""
         res = self.hanrei.search(**kwargs)
         q_desc = " ".join(kwargs.get("keywords") or []) or str(kwargs.get("law_id") or "*")
-        self.log_search(actor, "pub:hanrei", q_desc, int(res.get("total", 0)), matter_id=matter_id, session_id=session_id)
+        self.log_search(
+            actor, "pub:hanrei", q_desc, int(res.get("total", 0)), matter_id=matter_id, session_id=session_id
+        )
         return res
 
     def _resolve_hanrei(self, parsed: dict[str, Any], context_window: int) -> dict[str, Any]:
@@ -224,9 +229,7 @@ class PublicLegalService:
         if not packet.search_trace:
             errors.append("search_trace が空です。検索したソース・クエリ・収録範囲を必ず記録してください。")
 
-        check = self.verify_and_hydrate_citations(
-            [{"uri": a.uri, "excerpt": a.excerpt} for a in packet.authorities]
-        )
+        check = self.verify_and_hydrate_citations([{"uri": a.uri, "excerpt": a.excerpt} for a in packet.authorities])
         errors.extend(check["errors"])
 
         if errors:

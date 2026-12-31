@@ -62,7 +62,9 @@ def test_ui_static_and_manifest(client: TestClient) -> None:
 
 def test_security_host_origin_and_session_guards(client: TestClient) -> None:
     assert client.get("/api/sessions", headers={"Host": "evil.example:8088"}).status_code == 403
-    assert client.post("/api/sessions", json={"title": "x"}, headers={"Origin": "https://evil.example"}).status_code == 403
+    assert (
+        client.post("/api/sessions", json={"title": "x"}, headers={"Origin": "https://evil.example"}).status_code == 403
+    )
     assert client.get("/api/sessions/bad<script>").status_code == 400
     assert client.get("/api/sessions/S-deadbeef").status_code == 404
 

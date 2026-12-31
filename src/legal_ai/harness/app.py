@@ -1,4 +1,5 @@
 """ADK Runner entrypoint & CLI for legal-ai-runtime."""
+
 from __future__ import annotations
 
 import argparse
@@ -51,9 +52,7 @@ class LegalAiApp:
             )
             self._final_authors = {"AutonomousLegalResearcher", "LegalAnswerSynthesizer"}
         else:
-            self.root_agent, self.service = build_orchestrator(
-                self.cfg, service=service, override_model=override_model
-            )
+            self.root_agent, self.service = build_orchestrator(self.cfg, service=service, override_model=override_model)
             self._final_authors = {self.root_agent.name}
         self.session_service = InMemorySessionService()
         self.runner = Runner(

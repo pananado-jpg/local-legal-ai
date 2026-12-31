@@ -1,4 +1,5 @@
 """2-layer Skill loader (core + domain MD/YAML) -> ADK InstructionProvider."""
+
 from __future__ import annotations
 
 import json

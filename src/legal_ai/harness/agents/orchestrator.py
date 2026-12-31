@@ -1,4 +1,5 @@
 """Root Orchestrator (⑤ 司令塔) routing user requests to ResearchPipeline and summarizing verified evidence."""
+
 from __future__ import annotations
 
 from typing import Any

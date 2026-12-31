@@ -1,4 +1,5 @@
 """ADK Callbacks (non-AI deterministic guards) for model safety, privacy, and KV-cache protection."""
+
 from __future__ import annotations
 
 import json
@@ -50,7 +51,9 @@ def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 14):
     return _before_tool
 
 
-def _record_tool_evidence(tool: BaseTool, args: dict[str, Any], tool_context: ToolContext, resp: dict[str, Any]) -> None:
+def _record_tool_evidence(
+    tool: BaseTool, args: dict[str, Any], tool_context: ToolContext, resp: dict[str, Any]
+) -> None:
     """関所1がツール経由で実在URI・ヒット有無を判定できるよう session.state へ決定論的に記録する。"""
     if not isinstance(resp, dict):
         return

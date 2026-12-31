@@ -52,9 +52,7 @@ def assert_local_only_if_required(cfg: RuntimeConfig) -> None:
         )
     host = (urlparse(cfg.llm.api_base).hostname or "").lower()
     if host not in LOCAL_HOSTS:
-        raise RuntimeError(
-            f"[FAILSAFE BLOCK] 外部ホスト `{host}` へのLLM接続は本番ローカルモードで禁止されています。"
-        )
+        raise RuntimeError(f"[FAILSAFE BLOCK] 外部ホスト `{host}` へのLLM接続は本番ローカルモードで禁止されています。")
 
 
 def probe_local_openai_model(api_base: str | None, timeout_sec: float = 1.5) -> dict[str, Any]:

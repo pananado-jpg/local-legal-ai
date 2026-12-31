@@ -17,9 +17,7 @@ from typing import Any
 KNOWN_SCHEMES: frozenset[str] = frozenset({"law", "fsa_pc", "hanrei"})
 
 # Bracketed URI pattern (supports [...], 【...】, case-insensitive schemes, and balanced parens like #III-3-3(1))
-ANY_BRACKET_URI_RE = re.compile(
-    r"[\[\【]\s*([A-Za-z][A-Za-z0-9_]{1,15}:[^\]\】\s`」>]+)\s*[\]\】]"
-)
+ANY_BRACKET_URI_RE = re.compile(r"[\[\【]\s*([A-Za-z][A-Za-z0-9_]{1,15}:[^\]\】\s`」>]+)\s*[\]\】]")
 KNOWN_URI_RE = re.compile(r"(?i)(?:law|fsa_pc|hanrei):[^\]\】\s`\)）」>,、。]+")
 
 

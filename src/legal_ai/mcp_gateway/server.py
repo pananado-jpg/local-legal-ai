@@ -1,4 +1,5 @@
 """FastMCP Server exposing public-legal-mcp tools (Spec 3)."""
+
 from __future__ import annotations
 
 from typing import Any

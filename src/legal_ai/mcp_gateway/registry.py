@@ -3,6 +3,7 @@
 Adding a new legal knowledge source (e.g. `fsa_gl` for FSA Supervisory Guidelines)
 requires only registering its scheme resolver here without modifying Gate 1 or BFF.
 """
+
 from __future__ import annotations
 
 from collections.abc import Callable

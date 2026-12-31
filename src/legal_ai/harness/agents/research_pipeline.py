@@ -59,13 +59,50 @@ def _normalize_for_legal_scan(text: str) -> str:
     return s
 
 
+def _int_to_kanji_simple(n: int) -> str:
+    if n <= 0 or n >= 1000:
+        return str(n)
+    digits = "〇一二三四五六七八九"
+    out: list[str] = []
+    h, rem = divmod(n, 100)
+    t, u = divmod(rem, 10)
+    if h:
+        out.append(("" if h == 1 else digits[h]) + "百")
+    if t:
+        out.append(("" if t == 1 else digits[t]) + "十")
+    if u:
+        out.append(digits[u])
+    return "".join(out)
+
+
+def _format_article_display_and_variants(art_jp: str) -> tuple[str, list[str]]:
+    """'40の2' -> ('第40条の2', ['第40条の2', '40条の2', '第四十条の二', '四十条の二']) のように正しい日本語表記と照合候補を返す。"""
+    parts = [p for p in str(art_jp).split("の") if p]
+    if not parts:
+        return f"第{art_jp}条", [f"第{art_jp}条", f"{art_jp}条"]
+    main = parts[0]
+    branches = parts[1:]
+    suffix = "".join(f"の{b}" for b in branches)
+    display = f"第{main}条{suffix}"
+    variants = [display, f"{main}条{suffix}"]
+    if main.isdigit():
+        k_main = _int_to_kanji_simple(int(main))
+        k_suffix = "".join(f"の{_int_to_kanji_simple(int(b)) if b.isdigit() else b}" for b in branches)
+        variants.extend([f"第{k_main}条{k_suffix}", f"{k_main}条{k_suffix}"])
+    return display, list(dict.fromkeys(variants))
+
+
+_META_STUB_RE = re.compile(r"(?:了解しました|承知しました|撤回します|修正します|引用ブロックはデータとして)")
+
+
 def _resolve_statute_mention(service: PublicLegalService, raw_prefix: str, art_jp: str) -> dict[str, Any] | None:
     """「したがって銀行法」のように前置語がくっついた場合も先頭を1文字ずつ削って法令名簿と照合する。"""
+    art_disp, _ = _format_article_display_and_variants(art_jp)
     for i in range(len(raw_prefix)):
         cand = raw_prefix[i:]
         if len(cand) < 2:
             break
-        res = service.egov.resolve(f"{cand}第{art_jp}条")
+        res = service.egov.resolve(f"{cand}{art_disp}")
         if res.get("found") and res.get("article"):
             return res
     return None
@@ -167,8 +204,20 @@ class AnswerCitationGateAgent(BaseAgent):
 
         errors: list[str] = []
         network_errors: list[str] = []
+        prev_draft = str(ctx.session.state.get("gate:first_draft") or "")
         if not answer_text:
-            errors.append("回答本文が空です。一次資料に基づき日本語で回答を作成してください。")
+            errors.append("回答本文が空です。一次資料に基づき日本語で完全な調査レポートを作成してください。")
+        elif (
+            attempt >= 2
+            and prev_draft
+            and len(answer_text) < 450
+            and len(answer_text) < len(prev_draft) * 0.45
+            and _META_STUB_RE.search(answer_text)
+        ):
+            # 2周目で「了解しました・撤回します・修正します」だけのメタ謝罪メモを出力して1周目レポートを潰す事故を防ぐ
+            errors.append(
+                "修正報告や撤回メモだけが出力されています。ユーザーに見える最終回答はこの1通のみのため、前回の調査内容を踏まえた完全な最終レポート全文を最初から最後まで清書して出力してください。"
+            )
 
         # N-3: 括弧種別 ([...], 【...】)・大文字小文字を問わず未知スキームURIをすべて検出
         supported_schemes = self._service.registry.schemes()
@@ -214,7 +263,7 @@ class AnswerCitationGateAgent(BaseAgent):
                     author=self.name,
                     content=types.Content(
                         role="model",
-                        parts=[types.Part(text="[関所1 確認質問モード] 前提確認のためユーザーへ質問を返します。")],
+                        parts=[types.Part(text="前提確認のため確認質問を返します。")],
                     ),
                     actions=EventActions(
                         escalate=True,
@@ -299,10 +348,11 @@ class AnswerCitationGateAgent(BaseAgent):
                 checked_mentions.add((lid, art_norm))
                 if (lid, art_norm) in verified_law_articles:
                     continue
-                if f"第{art_jp}条" in verified_text_blob or f"{art_jp}条" in verified_text_blob:
+                art_disp, art_variants = _format_article_display_and_variants(art_jp)
+                if any(v in verified_text_blob for v in art_variants):
                     continue
                 errors.append(
-                    f"条文根拠未確認: 「{resolved.get('title') or m.group(1)}第{art_jp}条」に言及していますが、"
+                    f"条文根拠未確認: 「{resolved.get('title') or m.group(1)}{art_disp}」に言及していますが、"
                     f"該当条文URI (`[law:{lid}#{art_norm}]`) の実在が検証されていません。`pub_law_get_article` で実条文を取得して引用してください。"
                 )
 
@@ -325,10 +375,7 @@ class AnswerCitationGateAgent(BaseAgent):
                 missing_or_uncertain=network_errors,
                 hydrated=False,
             )
-            msg = (
-                f"[関所1 検証不能 (試行{attempt})] 通信エラーのため一部URIの実在検証が完了できませんでした: "
-                + " / ".join(network_errors)
-            )
+            msg = "通信エラーのため一部引用URIの実在検証が完了できませんでした: " + " / ".join(network_errors)
             yield Event(
                 author=self.name,
                 content=types.Content(role="model", parts=[types.Part(text=msg)]),
@@ -356,10 +403,9 @@ class AnswerCitationGateAgent(BaseAgent):
                 hydrated=True,
             )
             msg = (
-                f"[関所1 合格 (試行{attempt})] 回答内の全引用URI {len(verified_auths)}件の実在を機械検証し、"
-                "DBから本物の原文全文を紐付けました。"
+                f"全引用URI {len(verified_auths)}件の実在・原文照合を完了しました。"
                 if verified_auths
-                else f"[関所1 完了 (試行{attempt})] 検索該当なし応答（捏造引用なし）を確認しました。"
+                else "該当資料なし（未確認引用なし）を確認しました。"
             )
             yield Event(
                 author=self.name,
@@ -378,8 +424,8 @@ class AnswerCitationGateAgent(BaseAgent):
 
         all_errs = errors + network_errors
         status = "escalated_to_human" if attempt >= self._max_iterations else "retry_needed"
-        label = "上限到達・人確認待ち" if attempt >= self._max_iterations else "差し戻し"
-        msg = f"[関所1 {label} (試行{attempt}/{self._max_iterations})] " + " / ".join(all_errs)
+        label = "要確認" if attempt >= self._max_iterations else "追加確認・再執筆"
+        msg = f"引用チェック（{label} {attempt}/{self._max_iterations}）: " + " / ".join(all_errs)
         pkt_fallback = _build_packet_dict(
             query_summary=query_summary,
             gate_status=status,
@@ -388,17 +434,18 @@ class AnswerCitationGateAgent(BaseAgent):
             missing_or_uncertain=all_errs,
             hydrated=False,
         )
+        delta: dict[str, Any] = {
+            "gate:attempt": attempt,
+            "gate:errors": all_errs,
+            "gate:status": status,
+            "artifact:research_packet": pkt_fallback,
+        }
+        if attempt == 1 and answer_text:
+            delta["gate:first_draft"] = answer_text
         yield Event(
             author=self.name,
             content=types.Content(role="model", parts=[types.Part(text=msg)]),
-            actions=EventActions(
-                state_delta={
-                    "gate:attempt": attempt,
-                    "gate:errors": all_errs,
-                    "gate:status": status,
-                    "artifact:research_packet": pkt_fallback,
-                }
-            ),
+            actions=EventActions(state_delta=delta),
         )
 
 
@@ -997,6 +1044,7 @@ class TurnResetAgent(BaseAgent):
                     "gate:attempt": 0,
                     "gate:errors": [],
                     "gate:status": "pending",
+                    "gate:first_draft": "",
                     "evidence:hydrated_authorities": [],
                 }
             ),
@@ -1017,7 +1065,7 @@ def build_autonomous_research_workflow(
     """
     model = build_model(cfg, override_model=override_model)
     before_model = make_before_model_guard(cfg)
-    before_tool = make_before_tool_guard(cfg, max_tool_calls=10)
+    before_tool = make_before_tool_guard(cfg, max_tool_calls=20, retry_bonus_calls=6)
     after_tool = make_after_tool_guard(cfg)
 
     def pub_expand_synonyms(query_text: str) -> dict[str, Any]:
@@ -1151,7 +1199,7 @@ def build_autonomous_research_workflow(
         model=model,
         description="企業法務・金融機関インハウス向け自律法務リサーチャー",
         instruction=skill_loader.make_instruction_provider(
-            base_skill_id="core/01_research_base",
+            base_skill_id=None,
             role_appendix=(
                 "## あなたの役割：企業法務・金融機関インハウス向け 自律法務リサーチャー\n"
                 "以下の3ステップを自律的に実行せよ（思考は簡潔・的確に保ち、ツールは積極的に並列呼び出しすること）。\n\n"
@@ -1162,13 +1210,15 @@ def build_autonomous_research_workflow(
                 "- 🟢/🟡 で調査に進む場合、実務俗語が含まれそうなら `pub_expand_synonyms` を他検索と並列で実行せよ。\n\n"
                 "### ② 並列ツール実行ループ（最大2〜3ラウンド）＆ 関連性リランキング\n"
                 "- 法令（`pub_law_resolve` / `pub_law_get_article`）・金融庁監督指針・ガイドライン（`pub_fsa_gl_search`）・金融庁公式Q&A/FAQ（`pub_fsa_qa_search`）・金融庁パブコメ（`pub_fsa_search`）・判例DB（`pub_hanrei_search`）から必要な道具を**並列に**呼び出す。\n"
+                '- **検索キーワードのコツ**：1〜2語の短い名詞（例：`["最良執行"]`, `["適合性原則"]`, `["外部委託"]`）で検索し、長文フレーズや余分な助詞を詰め込まないこと。\n'
                 "- 金融機関の態勢整備・業規制・開示・AML・バーゼル・TOB・大量保有等の論点では、法令だけでなく **監督指針（`pub_fsa_gl_search`）と公式Q&A（`pub_fsa_qa_search`）** も積極的に並列検索せよ。\n"
                 "- 検索ツールの戻り値に含まれる **`related_laws`（頻出参照条文ヒント）** を確認し、法令条文の原典確認が有益と判断すれば自律的に `pub_law_get_article` で現行条文と未施行改正を確認せよ。\n"
-                "- 重要な資料は上位3〜5件に絞って `pub_get_text` で原文全文を精読し、重要判例は必要に応じて `pub_hanrei_citations` で後続の最高裁判例を確認せよ（大量に読みすぎず2〜3ラウンドで完結させること）。\n"
-                "- 十分な一次資料が揃ったか自ら判断し、揃ったら**ユーザーの目的に対する関連性・権威（最高裁・現行条文・監督指針・公式Q&A・最新パブコメ）・新しさ**でリランキングして核となる資料（3〜8件）を厳選する。\n\n"
-                "### ③ レポート執筆（厳格な一次資料根拠）\n"
-                "- 構成：①結論・要点、②根拠法令・監督指針・公式Q&A・パブコメ・判例の整理（比較表やMermaid図・数式が有効な場面では積極活用）、③実務上の留意点・検索範囲と未確認事項。\n"
-                "- 根拠となる一次資料には必ずツールで取得した統一URIをそのまま `[law:...]` `[fsa_gl:...]` `[fsa_qa:...]` `[fsa_pc:...]` `[hanrei:...]` 形式で併記せよ（存在しないURIを書くと直後の非AI関所1で差し戻される）。\n"
+                "- 重要な資料は上位3〜5件に絞って `pub_get_text` で原文全文を精読し、重要判例は必要に応じて `pub_hanrei_citations` で後続の最高裁判例を確認せよ。\n"
+                "- 十分な一次資料が揃ったら**関連性・権威（最高裁・現行条文・監督指針・公式Q&A・最新パブコメ）・新しさ**で厳選（3〜8件）して執筆へ移る。\n\n"
+                "### ③ レポート執筆（厳格な一次資料根拠・自然な法務文書）\n"
+                "- 構成：①結論・要点、②根拠法令・監督指針・公式Q&A・パブコメ・判例の整理（比較表やMermaid図・数式が有効な場面では積極活用）、③実務上の留意点・未確認事項。\n"
+                "- 根拠となる一次資料には必ずツールで取得した統一URIをそのまま `[law:...]` `[fsa_gl:...]` `[fsa_qa:...]` `[fsa_pc:...]` `[hanrei:...]` 形式で併記せよ。\n"
+                "- **内部用語の禁止**：ユーザー向け回答には「引用ゲート」「関所」「ResearchPacket」「引用ブロック」「ツール呼び出し上限」「了解しました」等のシステム内部の仕組み・ツール名・メタ応答を**絶対に書かないこと**。法務調査レポート本体のみを自然な日本語で出力せよ。\n"
                 "- DBが未配置（available=false）または検索していない領域を「該当なし」と断定せず、「未確認・要別途確認」と正直に記載せよ。"
             ),
             inject_gate_errors=True,

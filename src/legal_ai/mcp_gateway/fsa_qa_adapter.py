@@ -96,7 +96,16 @@ class FsaQaAdapter:
         raw_words = [x for w in (keywords or []) for x in re.split(r"[\s　]+", w.strip()) if x]
         for w in raw_words:
             ex = self.synonyms.expand_term(w)["expanded"] if use_synonyms else [w]
-            ex_norm = list(dict.fromkeys(_squash(x) for x in ex if _squash(x)))
+            expanded_variants: list[str] = []
+            for x in ex:
+                sq = _squash(x)
+                if sq:
+                    expanded_variants.append(sq)
+                    if "の" in sq and len(sq) >= 4:
+                        no_no = sq.replace("の", "")
+                        if len(no_no) >= 3:
+                            expanded_variants.append(no_no)
+            ex_norm = list(dict.fromkeys(expanded_variants))
             expanded_log[w] = ex_norm
             long_terms = [x for x in ex_norm if len(x) >= 3]
             short_terms = [x for x in ex_norm if len(x) < 3]
@@ -144,8 +153,17 @@ class FsaQaAdapter:
                 args.append(law_id)
 
         q_from = f" FROM {frm} WHERE " + (" AND ".join(where) or "1")
+        match_mode = "and"
         with self._connect() as con:
             total, doc_hits = con.execute("SELECT count(*), count(DISTINCT q.doc_slug)" + q_from, args).fetchone()
+            if total == 0 and len(fts_clauses) >= 2 and where and where[0] == "qa_fts MATCH ?":
+                args_or = list(args)
+                args_or[0] = " OR ".join(fts_clauses)
+                t_or, d_or = con.execute("SELECT count(*), count(DISTINCT q.doc_slug)" + q_from, args_or).fetchone()
+                if t_or > 0:
+                    args = args_or
+                    total, doc_hits = t_or, d_or
+                    match_mode = "or_fallback"
             rows = con.execute(
                 "SELECT q.qa_uid, q.doc_slug, q.orig_no, q.section_heading, q.target_ref, "
                 "q.question_text, q.answer_text, q.page_from, q.page_to, "
@@ -224,6 +242,7 @@ class FsaQaAdapter:
                 "limit": limit,
                 "has_more": (offset + len(items)) < total,
                 "expanded": expanded_log,
+                "match_mode": match_mode,
                 "items": items,
                 "related_laws": related_laws,
                 "coverage_note": cov_note,

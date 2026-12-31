@@ -133,7 +133,7 @@ def test_skill_loader_2layer_composition(sample_cfg: RuntimeConfig) -> None:
     assert "共通鉄則" in prompt
     assert "汎用法務調査" in prompt
     assert "金融庁規制・パブコメ調査" in prompt
-    assert "差し戻し指摘" in prompt
+    assert "再執筆指示" in prompt
 
 
 def test_offline_search_hanrei_fsa_and_egov_cache(service: PublicLegalService) -> None:

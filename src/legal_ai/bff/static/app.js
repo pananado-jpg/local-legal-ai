@@ -1509,7 +1509,7 @@ function appendMessageElement(msg, opts = {}) {
              <strong class="with-ico">${ico("warn", "ico-sm")}<span>${
                msg.gate_status === "verification_unavailable"
                  ? "外部API通信エラーのため一部引用URIの実在検証が完了できませんでした"
-                 : "関所1 未通過（人確認必須）：引用URIの不実在または未検証の主張が検出されました"
+                 : "一部の引用に未確認の箇所があります（原文をご確認ください）"
              }</span></strong>
              ${
                (msg.gate_errors || msg.research_packet?.missing_or_uncertain || []).length
@@ -1878,6 +1878,20 @@ async function consumeSessionSse(streamSessionId, fetchPromise, run, originalQue
             run.steps.delete("orchestrator");
           }
           run.steps.set(payload.step, payload);
+          // 差し戻し再執筆が始まったら、前回ドラフトが残ったまま末尾に追記される混乱を防ぐためライブ回答欄を切り替え
+          if (
+            String(payload.step || "").startsWith("CitationGate1") &&
+            payload.status === "warning" &&
+            String(payload.label || "").includes("再執筆")
+          ) {
+            run.answerText = "";
+            run.autoCollapsed = false;
+            if (isCurrent()) {
+              const liveCard = document.querySelector("#chat-feed .msg-card.streaming");
+              const ab = liveCard?.querySelector(".live-answer-body");
+              if (ab) ab.innerHTML = `<div class="muted-note">引用根拠を追加確認し、最終レポートを再構成しています...</div>`;
+            }
+          }
           if (isCurrent()) {
             const traceBar = $("step-trace-bar");
             if (traceBar) {

@@ -25,8 +25,14 @@ def make_before_model_guard(cfg: RuntimeConfig):
     return _before_model
 
 
-def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 14):
-    """外部系ツールへの機密固有名詞漏洩ブロック＋ローカルLLM無限ツール呼び出し防止ガード。"""
+_EXEMPT_META_TOOLS = frozenset({"pub_expand_synonyms", "pub_law_resolve", "pub_coverage_status"})
+
+
+def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 20, retry_bonus_calls: int = 6):
+    """外部系ツールへの機密固有名詞漏洩ブロック＋ローカルLLM無限ツール呼び出し防止ガード。
+    - 軽量メタツール（俗語展開・法令ID解決・収録範囲確認）は上限カウント対象外。
+    - 差し戻し（gate:attempt >= 1）時はリトライ用追加枠を自動付与しデッドロックを防ぐ。
+    """
     blocked = [t for t in cfg.guards.blocked_private_terms if t]
 
     def _before_tool(tool: BaseTool, args: dict[str, Any], tool_context: ToolContext) -> dict[str, Any] | None:
@@ -36,15 +42,19 @@ def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 14):
             if found:
                 return {
                     "blocked": True,
-                    "error": f"[関所3 固有名詞検出ブロック] 外部検索クエリに機密語 {found} が含まれています。一般論へ置き換えてください。",
+                    "error": f"[機密語ブロック] 外部検索クエリに機密語 {found} が含まれています。一般論へ置き換えてください。",
                 }
+        tool_context.state["research:used_tools"] = True
+        if tool.name in _EXEMPT_META_TOOLS:
+            return None
+        attempt = int(tool_context.state.get("gate:attempt") or 0)
+        effective_limit = max_tool_calls + (attempt * retry_bonus_calls)
         cnt = int(tool_context.state.get("research:tool_calls") or 0) + 1
         tool_context.state["research:tool_calls"] = cnt
-        tool_context.state["research:used_tools"] = True
-        if cnt > max_tool_calls:
+        if cnt > effective_limit:
             return {
                 "blocked": True,
-                "error": f"ツール呼び出し上限({max_tool_calls}回)に達しました。これまでに取得した一次資料のみで回答を執筆してください。",
+                "error": f"ツール呼び出し上限({effective_limit}回)に達しました。これまでに取得した一次資料のみで完全な回答レポートを執筆してください。",
             }
         return None
 
@@ -84,7 +94,13 @@ def _record_tool_evidence(
         tool_context.state["research:any_hits"] = True
 
     # 検索証跡を自動蓄積（ResearchPacket.search_trace へ反映するため）
-    if tool.name in ("pub_fsa_search", "pub_hanrei_search", "pub_law_get_article"):
+    if tool.name in (
+        "pub_fsa_search",
+        "pub_fsa_gl_search",
+        "pub_fsa_qa_search",
+        "pub_hanrei_search",
+        "pub_law_get_article",
+    ):
         traces: list[dict[str, Any]] = list(tool_context.state.get("research:search_traces") or [])
         q_list = [str(v) for k, v in (args or {}).items() if k in ("keywords", "law_id", "article") and v]
         hits_total = int(resp.get("total", 1 if resp.get("found") else 0))

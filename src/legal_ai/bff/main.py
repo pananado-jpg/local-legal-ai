@@ -863,12 +863,22 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         gate_st = result.get("gate_status") or "unknown"
                         gate_errors = pkt.get("missing_or_uncertain") or []
                         step_st = "warning" if gate_st in ("escalated_to_human", "verification_unavailable") else "done"
+                        gate_label_map = {
+                            "passed": f"引用チェック完了（実在確認済 {len(citations)}件）",
+                            "clarification": "確認質問を出力",
+                            "no_hits": "該当資料なし（確認完了）",
+                            "verification_unavailable": "一部引用の照合通信エラー",
+                            "escalated_to_human": f"一部引用が未確認（要確認・確認済 {len(citations)}件）",
+                        }
                         await _emit(
                             "step_update",
                             {
                                 "step": "gate1",
                                 "status": step_st,
-                                "label": f"関所1: {gate_st}（検証済み引用 {len(citations)}件）",
+                                "label": gate_label_map.get(
+                                    gate_st,
+                                    f"引用チェック: {gate_st}（確認済 {len(citations)}件）",
+                                ),
                             },
                         )
                         assistant_msg = {
@@ -1076,7 +1086,11 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     {
                         "step": "gate1",
                         "status": "warning" if egov_errors else "done",
-                        "label": f"関所1: {direct_gate_status}（実在URI {len(citations)}件）",
+                        "label": (
+                            f"引用チェック完了（実在URI {len(citations)}件）"
+                            if not egov_errors
+                            else f"一部照合エラー（確認済URI {len(citations)}件）"
+                        ),
                     },
                 )
 

@@ -60,8 +60,8 @@ AGENT_STEP_LABELS: dict[str, str] = {
     "MultiSourceRetriever": "Step 2: 公開DB・e-Gov 並列直接検索（非AI）",
     "TriageSelector": "Step 3: 候補トリアージ（精読対象厳選）",
     "DeepReader": "Step 4a: 一次資料の原文精読",
-    "PacketSynthesizer": "Step 4a: 一次資料精読 & ResearchPacket 清書",
-    "CitationGate1": "関所1（非AI 全引用URI実在検証＆原文紐付け）",
+    "PacketSynthesizer": "Step 4a: 一次資料精読 & 要点整理",
+    "CitationGate1": "引用チェック",
 }
 
 
@@ -235,12 +235,18 @@ class LegalAiApp:
                         "EvidenceHydrator",
                         "CitationGate1",
                     )
-                    else "回答生成完了"
+                    else "ドラフト生成完了"
+                )
+                step_status = (
+                    "warning"
+                    if author == "CitationGate1"
+                    and ("再執筆" in short_note or "要確認" in short_note or "通信エラー" in short_note)
+                    else "done"
                 )
                 yield {
                     "type": "step",
                     "step": f"{author}_{tool_round}",
-                    "status": "done",
+                    "status": step_status,
                     "label": f"{base_label}：{short_note}",
                 }
 

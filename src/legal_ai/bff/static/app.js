@@ -269,6 +269,35 @@ async function fetchStatus() {
     </div>
   `);
   $("db-status-cards").innerHTML = cards.join("");
+  const envSummary = $("modal-env-summary");
+  if (envSummary) {
+    envSummary.textContent = `env: ${data.env} | llm_mode: ${llm.allow_external_llm ? "dev" : "local-only (外部通信ブロック)"}`;
+  }
+  const dot = $("status-indicator");
+  if (dot) {
+    const allOk = Boolean(fsa.available && egov.available && (llm.online || hanrei.available));
+    dot.classList.toggle("all-ok", allOk);
+  }
+}
+
+function startDraftSession() {
+  state.activeSessionId = null;
+  $("active-session-title").textContent = "新規法務調査";
+  const pill = $("gate-status-pill");
+  if (pill) {
+    pill.className = "gate-pill";
+    pill.textContent = "関所1 待機中";
+  }
+  const traceBar = $("step-trace-bar");
+  if (traceBar) {
+    traceBar.classList.add("hidden");
+    traceBar.innerHTML = "";
+  }
+  renderMessages([]);
+  document.querySelectorAll(".session-item.active").forEach((el) => el.classList.remove("active"));
+  switchMobilePane("pane-center");
+  const inp = $("chat-input");
+  if (inp) inp.focus();
 }
 
 async function createSession(title = "新規法務調査") {
@@ -279,33 +308,48 @@ async function createSession(title = "新規法務調査") {
   });
   const rec = await res.json();
   state.activeSessionId = rec.session_id;
-  await refreshSessions();
-  renderMessages(rec.messages || []);
   $("active-session-title").textContent = rec.title;
   return rec;
 }
 
+async function deleteSession(sessionId) {
+  await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+  if (state.activeSessionId === sessionId) {
+    startDraftSession();
+  }
+  await refreshSessions();
+}
+
 async function refreshSessions() {
-  const res = await fetch("/api/sessions");
+  const res = await fetch("/api/sessions?non_empty=true");
   const data = await res.json();
   state.sessions = data.sessions || [];
   const box = $("session-list");
   if (!state.sessions.length) {
-    box.innerHTML = `<div class="status-card muted">まだセッションがありません</div>`;
+    box.innerHTML = `<div class="status-card muted">質問を送信すると、ここに履歴が保存されます</div>`;
     return;
   }
   box.innerHTML = state.sessions
     .map(
       (s) => `
-      <button type="button" class="session-item ${s.session_id === state.activeSessionId ? "active" : ""}" data-sid="${s.session_id}">
-        <div class="session-item-title">${escapeHtml(s.title)}</div>
-        <div class="session-item-meta">${s.message_count}件のやり取り・${escapeHtml(formatLocalTime(s.updated_at))}</div>
-      </button>
+      <div class="session-row">
+        <button type="button" class="session-item ${s.session_id === state.activeSessionId ? "active" : ""}" data-sid="${s.session_id}">
+          <div class="session-item-title">${escapeHtml(s.title)}</div>
+          <div class="session-item-meta">${s.message_count}件のやり取り・${escapeHtml(formatLocalTime(s.updated_at))}</div>
+        </button>
+        <button type="button" class="session-del-btn" data-del-sid="${s.session_id}" title="このセッションを削除">✕</button>
+      </div>
     `
     )
     .join("");
   box.querySelectorAll(".session-item").forEach((btn) => {
     btn.addEventListener("click", () => loadSession(btn.dataset.sid));
+  });
+  box.querySelectorAll(".session-del-btn").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      deleteSession(btn.dataset.delSid);
+    });
   });
 }
 
@@ -1061,8 +1105,29 @@ async function sendQuery(text) {
   }
 }
 
+function openStatusModal() {
+  const m = $("status-modal");
+  if (!m) return;
+  m.classList.remove("hidden");
+  fetchStatus();
+}
+
+function closeStatusModal() {
+  const m = $("status-modal");
+  if (m) m.classList.add("hidden");
+}
+
 function initEvents() {
-  $("btn-new-session").addEventListener("click", () => createSession());
+  $("btn-new-session").addEventListener("click", () => startDraftSession());
+  $("btn-open-status").addEventListener("click", () => openStatusModal());
+  $("btn-close-status").addEventListener("click", () => closeStatusModal());
+  $("btn-refresh-status").addEventListener("click", () => fetchStatus());
+  $("status-modal").addEventListener("click", (e) => {
+    if (e.target === $("status-modal")) closeStatusModal();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeStatusModal();
+  });
   $("theme-toggle").addEventListener("click", () => {
     const root = document.documentElement;
     root.dataset.theme = root.dataset.theme === "dark" ? "light" : "dark";
@@ -1082,10 +1147,6 @@ function initEvents() {
 
   $("sort-select").addEventListener("change", (e) => {
     state.sort = e.target.value;
-  });
-
-  document.querySelectorAll(".preset-btn").forEach((btn) => {
-    btn.addEventListener("click", () => sendQuery(btn.dataset.query));
   });
 
   $("btn-open-uri").addEventListener("click", () => openViewer($("direct-uri-input").value.trim()));
@@ -1109,6 +1170,6 @@ function initEvents() {
 
 (async function boot() {
   initEvents();
-  await fetchStatus();
-  await createSession("実データ法務調査");
+  await Promise.all([fetchStatus(), refreshSessions()]);
+  startDraftSession();
 })();

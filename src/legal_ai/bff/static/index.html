@@ -7,7 +7,7 @@
   <title>local-legal-ai | 3-Pane Legal Workbench</title>
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
-  <link rel="stylesheet" href="/static/styles.css?v=10" />
+  <link rel="stylesheet" href="/static/styles.css?v=12" />
   <script defer src="https://cdn.jsdelivr.net/npm/marked@14.1.2/marked.min.js" crossorigin="anonymous"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/mermaid@11.4.0/dist/mermaid.min.js" crossorigin="anonymous"></script>
@@ -26,6 +26,9 @@
           <button id="mode-direct" class="mode-btn active" data-mode="direct"><span class="label-full">⚡ 実データ高速調査</span><span class="label-short">⚡ 高速</span></button>
           <button id="mode-adk" class="mode-btn" data-mode="adk"><span class="label-full">🤖 Google ADK 司令塔</span><span class="label-short">🤖 AI調査</span></button>
         </div>
+        <button id="btn-open-status" class="icon-btn status-btn" title="接続DB・システム状態">
+          ⚙<span id="status-indicator" class="status-dot"></span>
+        </button>
         <button id="theme-toggle" class="icon-btn" title="ライト/ダーク切替">◐</button>
       </div>
     </header>
@@ -33,56 +36,22 @@
     <!-- Main 3-Pane Layout (Antigravity Style) -->
     <main class="workbench">
 
-      <!-- LEFT PANE: Sessions, DB Status, Quick Examples -->
-      <aside class="pane pane-left active-mobile" id="pane-left">
+      <!-- LEFT PANE: Session History Only (Clean Sidebar) -->
+      <aside class="pane pane-left" id="pane-left">
         <div class="pane-header">
-          <span class="pane-title">セッション &amp; 知識基盤</span>
+          <span class="pane-title">セッション履歴</span>
           <button id="btn-new-session" class="btn-primary-sm">+ 新規調査</button>
         </div>
 
         <div class="pane-scroll">
           <section class="sidebar-section">
-            <div class="section-label">進行中セッション</div>
             <div id="session-list" class="session-list"></div>
-          </section>
-
-          <section class="sidebar-section">
-            <div class="section-label">すぐ試せる実データ質問</div>
-            <div class="preset-list">
-              <button class="preset-btn" data-query="アマ成り">
-                <span class="preset-tag tag-fsa">パブコメ</span>
-                「アマ成り」（シソーラス展開）
-              </button>
-              <button class="preset-btn" data-query="外部委託 再委託">
-                <span class="preset-tag tag-fsa">パブコメ</span>
-                外部委託・再委託の監督指針
-              </button>
-              <button class="preset-btn" data-query="銀行法12条の2 外部委託">
-                <span class="preset-tag tag-law">e-Gov+パブコメ</span>
-                銀行法12条の2 × 外部委託
-              </button>
-              <button class="preset-btn" data-query="金商法38条 適合性原則">
-                <span class="preset-tag tag-law">e-Gov+パブコメ</span>
-                金商法38条 × 適合性原則
-              </button>
-              <button class="preset-btn" data-query="5%ルール">
-                <span class="preset-tag tag-fsa">シソーラス</span>
-                「5%ルール」（大量保有報告書）
-              </button>
-            </div>
-          </section>
-
-          <section class="sidebar-section">
-            <div class="section-label">接続中データベース（実データ）</div>
-            <div id="db-status-cards" class="status-cards">
-              <div class="status-card muted">読み込み中...</div>
-            </div>
           </section>
         </div>
       </aside>
 
       <!-- CENTER PANE: Orchestrator Chat + Live ADK Step Trace -->
-      <section class="pane pane-center" id="pane-center">
+      <section class="pane pane-center active-mobile" id="pane-center">
         <div class="pane-header">
           <div class="center-header-title">
             <span class="pane-title" id="active-session-title">新規法務調査</span>
@@ -95,12 +64,12 @@
           <div class="welcome-box">
             <h2>ローカル完結・法務AI ワークベンチ</h2>
             <p>
-              左の「すぐ試せる実データ質問」を選ぶか、下の入力欄に相談・キーワード・法令名（例：<code>銀行法12条の2 外部委託</code>、<code>アマ成り</code>）を入力してください。
+              下の入力欄に相談・キーワード・法令名（例：<code>銀行法12条の2 外部委託</code>、<code>適合性原則</code>、<code>変動証拠金と当初証拠金の違い</code>）を入力してください。
             </p>
             <div class="welcome-chips">
               <span class="chip chip-fsa">金融庁パブコメ 34,753 Q&amp;A</span>
-              <span class="chip chip-law">e-Gov 法令API v2（未施行改正対応）</span>
-              <span class="chip chip-gate">関所1：非AI実在検証＋原文自動添付</span>
+              <span class="chip chip-gate">判例DB 68,045件</span>
+              <span class="chip chip-law">e-Gov 法令API v2</span>
             </div>
           </div>
         </div>
@@ -159,12 +128,31 @@
 
     <!-- Mobile Bottom Tab Bar (Android PWA) -->
     <nav class="mobile-tabs">
-      <button class="mobile-tab active" data-target="pane-left">一覧</button>
-      <button class="mobile-tab" data-target="pane-center">チャット</button>
-      <button class="mobile-tab" data-target="pane-right">原文ビューワー</button>
+      <button class="mobile-tab" data-target="pane-left">履歴</button>
+      <button class="mobile-tab active" data-target="pane-center">チャット</button>
+      <button class="mobile-tab" data-target="pane-right">原文</button>
     </nav>
   </div>
 
-  <script defer src="/static/app.js?v=11"></script>
+  <!-- Settings / System & DB Status Modal -->
+  <div id="status-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="status-modal-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <span id="status-modal-title" class="pane-title">⚙ システム状態・接続データベース</span>
+        <div class="modal-header-actions">
+          <button id="btn-refresh-status" class="btn-secondary-sm" type="button">再確認</button>
+          <button id="btn-close-status" class="icon-btn" type="button" title="閉じる">✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div id="modal-env-summary" class="modal-env-summary"></div>
+        <div id="db-status-cards" class="status-cards">
+          <div class="status-card muted">読み込み中...</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script defer src="/static/app.js?v=12"></script>
 </body>
 </html>

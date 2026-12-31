@@ -7,6 +7,7 @@ import datetime as dt
 import json
 import pathlib
 import re
+import sqlite3
 import uuid
 from typing import Any, AsyncGenerator
 
@@ -88,6 +89,70 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
     sessions: dict[str, SessionRecord] = {}
     adk_app_holder: dict[str, Any] = {"instance": None}
 
+    session_db_path = runtime_cfg.resolve_path(runtime_cfg.paths.session_db)
+    session_db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def _init_session_db() -> None:
+        with sqlite3.connect(session_db_path) as con:
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ui_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    matter_id TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    messages_json TEXT NOT NULL
+                )
+                """
+            )
+            for row in con.execute(
+                "SELECT session_id, title, matter_id, created_at, updated_at, messages_json FROM ui_sessions"
+            ).fetchall():
+                try:
+                    msgs = json.loads(row[5]) if row[5] else []
+                except Exception:
+                    msgs = []
+                if msgs:
+                    sessions[row[0]] = SessionRecord(
+                        session_id=row[0],
+                        title=row[1],
+                        matter_id=row[2],
+                        created_at=row[3],
+                        updated_at=row[4],
+                        messages=msgs,
+                    )
+
+    def _persist_session(rec: SessionRecord) -> None:
+        if not rec.messages:
+            return
+        with sqlite3.connect(session_db_path) as con:
+            con.execute(
+                """
+                INSERT INTO ui_sessions (session_id, title, matter_id, created_at, updated_at, messages_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    title = excluded.title,
+                    matter_id = excluded.matter_id,
+                    updated_at = excluded.updated_at,
+                    messages_json = excluded.messages_json
+                """,
+                (
+                    rec.session_id,
+                    rec.title,
+                    rec.matter_id,
+                    rec.created_at,
+                    rec.updated_at,
+                    json.dumps(rec.messages, ensure_ascii=False),
+                ),
+            )
+
+    def _delete_persisted_session(session_id: str) -> None:
+        with sqlite3.connect(session_db_path) as con:
+            con.execute("DELETE FROM ui_sessions WHERE session_id = ?", (session_id,))
+
+    _init_session_db()
+
     app = FastAPI(
         title="local-legal-ai 3-Pane Workbench",
         version="0.1.0",
@@ -145,8 +210,10 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         }
 
     @app.get("/api/sessions")
-    async def list_sessions() -> dict[str, Any]:
+    async def list_sessions(non_empty: bool = Query(default=False)) -> dict[str, Any]:
         ordered = sorted(sessions.values(), key=lambda s: s.updated_at, reverse=True)
+        if non_empty:
+            ordered = [s for s in ordered if len(s.messages) > 0]
         return {
             "sessions": [
                 {
@@ -173,6 +240,12 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         if session_id not in sessions:
             raise HTTPException(status_code=404, detail="session_not_found")
         return sessions[session_id].model_dump()
+
+    @app.delete("/api/sessions/{session_id}")
+    async def delete_session(session_id: str) -> dict[str, Any]:
+        sessions.pop(session_id, None)
+        await asyncio.to_thread(_delete_persisted_session, session_id)
+        return {"deleted": True, "session_id": session_id}
 
     @app.post("/api/search/quick")
     async def quick_search(req: QuickSearchRequest) -> dict[str, Any]:
@@ -311,6 +384,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         user_msg = {"role": "user", "text": req.message, "at": _now_iso(), "mode": req.mode}
         rec.messages.append(user_msg)
         rec.updated_at = _now_iso()
+        await asyncio.to_thread(_persist_session, rec)
 
         async def _event_gen() -> AsyncGenerator[dict[str, str], None]:
             def _pack(event: str, payload: dict[str, Any]) -> dict[str, str]:
@@ -402,6 +476,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     }
                     rec.messages.append(assistant_msg)
                     rec.updated_at = _now_iso()
+                    await asyncio.to_thread(_persist_session, rec)
                     yield _pack("assistant_message", assistant_msg)
                     if citations:
                         yield _pack("viewer_suggest", {"uri": citations[0]["uri"]})
@@ -541,6 +616,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             }
             rec.messages.append(assistant_msg)
             rec.updated_at = _now_iso()
+            await asyncio.to_thread(_persist_session, rec)
             yield _pack("assistant_message", assistant_msg)
             if citations:
                 yield _pack("viewer_suggest", {"uri": citations[0]["uri"]})

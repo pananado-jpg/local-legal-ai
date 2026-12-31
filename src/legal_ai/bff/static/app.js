@@ -821,7 +821,7 @@ function renderSessionList() {
   const box = $("session-list");
   if (!box) return;
   if (!state.sessions.length) {
-    box.innerHTML = `<div class="status-card muted">質問を送信すると、ここに履歴が保存されます</div>`;
+    box.innerHTML = "";
     return;
   }
   box.innerHTML = state.sessions

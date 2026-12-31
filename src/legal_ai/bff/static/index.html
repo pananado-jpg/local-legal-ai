@@ -7,7 +7,7 @@
   <title>local-legal-ai | 3-Pane Legal Workbench</title>
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous" />
-  <link rel="stylesheet" href="/static/styles.css?v=9" />
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
   <script defer src="https://cdn.jsdelivr.net/npm/marked@14.1.2/marked.min.js" crossorigin="anonymous"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/mermaid@11.4.0/dist/mermaid.min.js" crossorigin="anonymous"></script>
@@ -18,13 +18,13 @@
     <header class="topbar">
       <div class="topbar-left">
         <span class="brand-dot"></span>
-        <span class="brand-title">local-legal-ai</span>
+        <span class="brand-title"><span class="label-full">local-legal-ai</span><span class="label-short">Legal AI</span></span>
         <span class="badge badge-mono" id="env-badge">connecting...</span>
       </div>
       <div class="topbar-right">
         <div class="mode-switch" title="検索モード切替">
-          <button id="mode-direct" class="mode-btn active" data-mode="direct">⚡ 実データ高速調査</button>
-          <button id="mode-adk" class="mode-btn" data-mode="adk">🤖 Google ADK 司令塔</button>
+          <button id="mode-direct" class="mode-btn active" data-mode="direct"><span class="label-full">⚡ 実データ高速調査</span><span class="label-short">⚡ 高速</span></button>
+          <button id="mode-adk" class="mode-btn" data-mode="adk"><span class="label-full">🤖 Google ADK 司令塔</span><span class="label-short">🤖 AI調査</span></button>
         </div>
         <button id="theme-toggle" class="icon-btn" title="ライト/ダーク切替">◐</button>
       </div>

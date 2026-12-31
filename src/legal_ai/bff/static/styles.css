@@ -521,18 +521,40 @@ html, body {
 .viewer-title { margin: 0 0 8px 0; font-size: 14.5px; line-height: 1.45; }
 
 /* Mobile Responsive (Android PWA) */
+.label-short { display: none; }
 .mobile-tabs { display: none; }
 @media (max-width: 960px) {
-  .hint-text, .composer-hint { display: none; }
-  .workbench { display: block; position: relative; }
+  .label-full { display: none; }
+  .label-short { display: inline; }
+  #env-badge, .hint-text, .composer-hint, .sort-label { display: none; }
+  .topbar {
+    height: auto; min-height: 48px; padding: 6px 10px; gap: 6px;
+  }
+  .topbar-left, .topbar-right { gap: 6px; }
+  .brand-title { font-size: 13.5px; white-space: nowrap; }
+  .mode-switch { flex-shrink: 0; }
+  .mode-btn { padding: 5px 9px; font-size: 12px; white-space: nowrap; }
+  .icon-btn { width: 32px; height: 32px; flex-shrink: 0; }
+  .workbench { display: block; position: relative; min-height: 0; }
   .pane { display: none; height: 100%; border-right: none; }
   .pane.active-mobile { display: flex; }
+  .pane-scroll { padding: 10px 10px 24px 10px; }
+  .chat-feed { padding: 10px 10px 16px 10px; gap: 10px; }
+  .composer { padding: 8px 10px; gap: 6px; }
+  .composer textarea { font-size: 15px; } /* prevent iOS/Android auto-zoom */
+  .composer-actions { justify-content: flex-end; }
+  .composer-right-controls { width: 100%; justify-content: space-between; }
+  .sort-select { flex: 1; max-width: 170px; padding: 7px 8px; font-size: 13px; }
+  .btn-primary { padding: 8px 16px; font-size: 13.5px; white-space: nowrap; }
+  .result-toolbar { top: -10px; padding: 6px 8px; font-size: 11.5px; }
   .mobile-tabs {
-    display: grid; grid-template-columns: repeat(3, 1fr); height: 48px; flex-shrink: 0;
+    display: grid; grid-template-columns: repeat(3, 1fr);
+    min-height: 52px; padding-bottom: env(safe-area-inset-bottom, 0px); flex-shrink: 0;
     border-top: 1px solid var(--border); background: var(--surface);
   }
   .mobile-tab {
     border: none; background: transparent; color: var(--muted); font-size: 13px; font-weight: 700; cursor: pointer;
+    padding: 8px 4px;
   }
   .mobile-tab.active { color: var(--primary); border-top: 2px solid var(--primary); }
 }

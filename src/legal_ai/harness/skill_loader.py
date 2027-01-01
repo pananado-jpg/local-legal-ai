@@ -24,11 +24,13 @@ class SkillLoader:
         self.skills_dir = skills_dir
         self._cache: dict[str, tuple[dict, str]] = {}
 
-    def load(self, skill_id: str) -> tuple[dict, str]:
+    def load(self, skill_id: str, required: bool = False) -> tuple[dict, str]:
         if skill_id in self._cache:
             return self._cache[skill_id]
         path = self.skills_dir / f"{skill_id}.md"
         if not path.exists():
+            if required:
+                raise FileNotFoundError(f"Required skill file missing: {path} (skills_dir={self.skills_dir})")
             return {}, ""
         parsed = _split_frontmatter(path.read_text(encoding="utf-8"))
         self._cache[skill_id] = parsed
@@ -42,11 +44,11 @@ class SkillLoader:
         gate_errors: list[str] | None = None,
     ) -> str:
         sections: list[str] = []
-        _, common_body = self.load("core/00_common_guardrails")
+        _, common_body = self.load("core/00_common_guardrails", required=True)
         if common_body:
             sections.append(common_body)
         if base_skill_id:
-            _, base_body = self.load(base_skill_id)
+            _, base_body = self.load(base_skill_id, required=True)
             if base_body:
                 sections.append(base_body)
         if domain_skill_id:

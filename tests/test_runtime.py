@@ -303,7 +303,12 @@ async def test_adk_multi_source_retriever_and_gate_loop(service: PublicLegalServ
         sub_agents=[FakeSynthesizer(), CitationGateAgent("CitationGate1", service=service, max_iterations=2)],
         max_iterations=2,
     )
-    await session_service.create_session(app_name="test-app", user_id="u1", session_id="s-loop")
+    await session_service.create_session(
+        app_name="test-app",
+        user_id="u1",
+        session_id="s-loop",
+        state={"research:seen_uris": ["hanrei:H0000002#1"]},
+    )
     runner2 = Runner(agent=loop, app_name="test-app", session_service=session_service)
     async for _ in runner2.run_async(
         user_id="u1", session_id="s-loop", new_message=types.Content(role="user", parts=[types.Part(text="verify")])

@@ -5,14 +5,19 @@ from __future__ import annotations
 import pathlib
 import re
 import sqlite3
-import unicodedata
+from contextlib import AbstractContextManager
 from typing import Any
 
+from .query_utils import (
+    escape_like,
+    expand_word_variants,
+    normalize_article_filter,
+    normalize_keywords,
+    open_ro_sqlite,
+    safe_external_url,
+    sanitize_text_input,
+)
 from .synonyms import SynonymExpander
-
-
-def _squash(s: str) -> str:
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", s or ""))
 
 
 def _norm_ws(s: str) -> str:
@@ -28,10 +33,8 @@ class FsaGlAdapter:
     def available(self) -> bool:
         return self.db_path.exists() and self.db_path.stat().st_size > 0
 
-    def _connect(self) -> sqlite3.Connection:
-        con = sqlite3.connect(f"file:{self.db_path.as_posix()}?mode=ro", uri=True)
-        con.row_factory = sqlite3.Row
-        return con
+    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        return open_ro_sqlite(self.db_path)
 
     def coverage(self) -> dict[str, Any]:
         if not self.available:
@@ -99,85 +102,104 @@ class FsaGlAdapter:
                 "coverage_note": "fsa_gl.sqlite 未配置",
             }
 
-        where: list[str] = []
-        args: list[Any] = []
-        fts_clauses: list[str] = []
+        kw_fts_clauses: list[str] = []
+        kw_instr_clauses: list[str] = []
+        kw_instr_args: list[Any] = []
+        filter_where: list[str] = []
+        filter_args: list[Any] = []
         expanded_log: dict[str, list[str]] = {}
 
-        raw_words = [x for w in (keywords or []) for x in re.split(r"[\s　]+", w.strip()) if x]
+        raw_words = normalize_keywords(keywords)
+        cols = ["s.heading", "s.breadcrumb", "s.body_norm", "s.section_raw"]
         for w in raw_words:
-            ex = self.synonyms.expand_term(w)["expanded"] if use_synonyms else [w]
-            expanded_variants: list[str] = []
-            for x in ex:
-                sq = _squash(x)
-                if sq:
-                    expanded_variants.append(sq)
-                    # 例: 「適合性の原則」→「適合性原則」等の助詞「の」揺らぎを吸収
-                    if "の" in sq and len(sq) >= 4:
-                        no_no = sq.replace("の", "")
-                        if len(no_no) >= 3:
-                            expanded_variants.append(no_no)
-            ex_norm = list(dict.fromkeys(expanded_variants))
+            ex_norm = expand_word_variants(w, self.synonyms, use_synonyms=use_synonyms)
             expanded_log[w] = ex_norm
             long_terms = [x for x in ex_norm if len(x) >= 3]
             short_terms = [x for x in ex_norm if len(x) < 3]
             if long_terms and not short_terms:
-                fts_clauses.append("(" + " OR ".join('"' + x.replace('"', '""') + '"' for x in long_terms) + ")")
+                kw_fts_clauses.append("(" + " OR ".join('"' + x.replace('"', '""') + '"' for x in long_terms) + ")")
             elif ex_norm:
-                cols = ["s.heading", "s.breadcrumb", "s.body_norm", "s.section_raw"]
-                where.append("(" + " OR ".join(f"instr({c}, ?)" for _ in ex_norm for c in cols) + ")")
-                args.extend(x for x in ex_norm for _ in cols)
+                kw_instr_clauses.append("(" + " OR ".join(f"instr({c}, ?)" for _ in ex_norm for c in cols) + ")")
+                kw_instr_args.extend(x for x in ex_norm for _ in cols)
 
-        frm = "section s JOIN guideline_doc d USING (doc_slug)"
+        if doc_slug:
+            filter_where.append("s.doc_slug = ?")
+            filter_args.append(sanitize_text_input(doc_slug))
+        if category:
+            filter_where.append("d.category = ?")
+            filter_args.append(sanitize_text_input(category))
+        if sector:
+            filter_where.append("d.sector LIKE ? ESCAPE '\\'")
+            filter_args.append(f"%{escape_like(sector)}%")
+        if node_role:
+            filter_where.append("s.node_role = ?")
+            filter_args.append(sanitize_text_input(node_role))
+        if law_id:
+            clean_lid = sanitize_text_input(law_id)
+            art_jp = normalize_article_filter(article)
+            if art_jp:
+                filter_where.append(
+                    "s.section_uid IN (SELECT section_uid FROM statute_ref WHERE law_id = ? AND (article = ? OR article LIKE ?))"
+                )
+                filter_args.extend([clean_lid, art_jp, f"{art_jp}の%"])
+            else:
+                filter_where.append("s.section_uid IN (SELECT section_uid FROM statute_ref WHERE law_id = ?)")
+                filter_args.append(clean_lid)
+
+        base_frm = "section s JOIN guideline_doc d USING (doc_slug)"
         date_order = (
             "coalesce(d.revision_date, '0000-00-00') ASC, s.doc_slug, s.sort_key"
             if sort == "oldest"
             else "coalesce(d.revision_date, '0000-00-00') DESC, s.doc_slug, s.sort_key"
         )
-        order = date_order
-        if fts_clauses:
+        if kw_fts_clauses:
             frm = "section_fts JOIN section s ON s.rid = section_fts.rowid JOIN guideline_doc d USING (doc_slug)"
-            where.insert(0, "section_fts MATCH ?")
-            args.insert(0, " AND ".join(fts_clauses))
-            if sort == "relevance":
-                order = "bm25(section_fts, 2.0, 4.0, 2.5, 1.0), " + date_order
-
-        if doc_slug:
-            where.append("s.doc_slug = ?")
-            args.append(doc_slug)
-        if category:
-            where.append("d.category = ?")
-            args.append(category)
-        if sector:
-            where.append("d.sector LIKE ?")
-            args.append(f"%{sector}%")
-        if node_role:
-            where.append("s.node_role = ?")
-            args.append(node_role)
-        if law_id:
-            if article:
-                art_jp = article.replace("_", "の").replace("-", "の")
-                where.append(
-                    "s.section_uid IN (SELECT section_uid FROM statute_ref WHERE law_id = ? AND (article = ? OR article LIKE ?))"
-                )
-                args.extend([law_id, art_jp, f"{art_jp}%"])
-            else:
-                where.append("s.section_uid IN (SELECT section_uid FROM statute_ref WHERE law_id = ?)")
-                args.append(law_id)
+            where = ["section_fts MATCH ?"] + kw_instr_clauses + filter_where
+            args: list[Any] = [" AND ".join(kw_fts_clauses)] + kw_instr_args + filter_args
+            order = "bm25(section_fts, 2.0, 4.0, 2.5, 1.0), " + date_order if sort == "relevance" else date_order
+        else:
+            frm = base_frm
+            where = list(kw_instr_clauses) + filter_where
+            args = list(kw_instr_args) + filter_args
+            order = date_order
 
         q_from = f" FROM {frm} WHERE " + (" AND ".join(where) or "1")
         match_mode = "and"
         with self._connect() as con:
             total, doc_hits = con.execute("SELECT count(*), count(DISTINCT s.doc_slug)" + q_from, args).fetchone()
-            # 複数語AND検索で0件だった場合、自動でOR検索（BM25順位）へフォールバックし取りこぼしを防ぐ
-            if total == 0 and len(fts_clauses) >= 2 and where and where[0] == "section_fts MATCH ?":
-                args_or = list(args)
-                args_or[0] = " OR ".join(fts_clauses)
-                t_or, d_or = con.execute("SELECT count(*), count(DISTINCT s.doc_slug)" + q_from, args_or).fetchone()
-                if t_or > 0:
-                    args = args_or
-                    total, doc_hits = t_or, d_or
-                    match_mode = "or_fallback"
+            # H-6: 複数語AND検索（長語+短語の混在を含む）で0件だった場合、自動でORフォールバック
+            total_kw_groups = len(kw_fts_clauses) + len(kw_instr_clauses)
+            if total == 0 and total_kw_groups >= 2:
+                if kw_fts_clauses and not kw_instr_clauses:
+                    args_or = list(args)
+                    args_or[0] = " OR ".join(kw_fts_clauses)
+                    t_or, d_or = con.execute("SELECT count(*), count(DISTINCT s.doc_slug)" + q_from, args_or).fetchone()
+                    if t_or > 0:
+                        args = args_or
+                        total, doc_hits = t_or, d_or
+                        match_mode = "or_fallback"
+                else:
+                    or_parts: list[str] = []
+                    or_args: list[Any] = []
+                    if kw_fts_clauses:
+                        or_parts.append("s.rid IN (SELECT rowid FROM section_fts WHERE section_fts MATCH ?)")
+                        or_args.append(" OR ".join(kw_fts_clauses))
+                    if kw_instr_clauses:
+                        or_parts.extend(kw_instr_clauses)
+                        or_args.extend(kw_instr_args)
+                    where_or = ["(" + " OR ".join(or_parts) + ")"] + filter_where
+                    args_or = or_args + filter_args
+                    q_from_or = f" FROM {base_frm} WHERE " + " AND ".join(where_or)
+                    t_or, d_or = con.execute(
+                        "SELECT count(*), count(DISTINCT s.doc_slug)" + q_from_or,
+                        args_or,
+                    ).fetchone()
+                    if t_or > 0:
+                        q_from = q_from_or
+                        args = args_or
+                        order = date_order
+                        total, doc_hits = t_or, d_or
+                        match_mode = "or_fallback"
             rows = con.execute(
                 "SELECT s.section_uid, s.doc_slug, s.section_raw, s.section_norm, s.sort_key, "
                 "s.depth, s.node_role, s.heading, s.breadcrumb, s.page_from, s.page_to, s.body_raw, "
@@ -258,7 +280,11 @@ class FsaGlAdapter:
     def get_text(self, section_uid: str, context_window: int = 1) -> dict[str, Any]:
         """section_uid = 'city#III-1-2' の原文全文・階層パンくず・子節一覧・法令参照・公式PDFリンクを返す。"""
         if not self.available:
-            return {"found": False, "error": "fsa_gl_db_unavailable"}
+            return {
+                "found": False,
+                "error": "fsa_gl_db_unavailable",
+                "error_kind": "db_unavailable",
+            }
         with self._connect() as con:
             r = con.execute(
                 "SELECT s.*, d.title AS doc_title, d.short_title, d.category, d.sector, "
@@ -270,6 +296,7 @@ class FsaGlAdapter:
                 return {
                     "found": False,
                     "error": f"section_uid_{section_uid}_not_found",
+                    "error_kind": "not_found",
                 }
 
             pg = (
@@ -277,12 +304,13 @@ class FsaGlAdapter:
                 if r["page_to"] and r["page_to"] != r["page_from"]
                 else f"p{r['page_from']}"
             )
-            pdf_url = r["pdf_url"] or ""
+            pdf_url = safe_external_url(r["pdf_url"]) or ""
             source_url = (
                 f"{pdf_url}#page={r['page_from']}"
                 if pdf_url and r["page_from"] and pdf_url.lower().endswith(".pdf")
                 else (pdf_url or None)
             )
+            page_url = safe_external_url(r["index_url"])
 
             children = [
                 {
@@ -341,7 +369,7 @@ class FsaGlAdapter:
                 "breadcrumb": r["breadcrumb"],
                 "as_of": r["revision_date"],
                 "page_ref": pg,
-                "page_url": r["index_url"],
+                "page_url": page_url,
                 "source_url": source_url,
                 "body_raw": r["body_raw"],
                 "children": children,

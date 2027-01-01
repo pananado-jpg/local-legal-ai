@@ -17,7 +17,49 @@ const state = {
   uiClockTimer: null,
   syncPollTimer: null,
   lastViewerText: "",
+  viewGen: 0,
+  viewerGen: 0,
+  creatingSession: false,
 };
+
+let authPromise = null;
+let authEpoch = 0;
+
+async function promptLogin() {
+  const token = window.prompt("API認証トークン（LEGAL_AI_API_TOKEN）を入力してください:");
+  if (!token || !token.trim()) {
+    showToast("認証が必要です（401 Unauthorized）", "warn");
+    return false;
+  }
+  const loginRes = await fetch("/api/auth/login", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: token.trim() }),
+  });
+  if (!loginRes.ok) {
+    showToast("APIトークンが一致しません", "warn");
+    return false;
+  }
+  authEpoch += 1;
+  showToast("認証に成功しました", "ok");
+  return true;
+}
+
+async function apiFetch(url, opts = {}) {
+  const epoch = authEpoch;
+  const res = await fetch(url, { credentials: "same-origin", ...opts });
+  if (res.status !== 401) return res;
+  if (authEpoch === epoch) {
+    if (!authPromise) {
+      authPromise = promptLogin().finally(() => {
+        authPromise = null;
+      });
+    }
+    if (!(await authPromise)) return res;
+  }
+  return await fetch(url, { credentials: "same-origin", ...opts });
+}
 
 const DRAFT_NEW_KEY = "__new__";
 const STORAGE_ACTIVE_SID = "local_legal_ai_active_sid";
@@ -148,13 +190,30 @@ function classifyUri(uri) {
   return "law";
 }
 
+function safeExternalUrl(url) {
+  if (!url) return "";
+  try {
+    const parsed = new URL(String(url).trim());
+    if (parsed.protocol !== "https:") return "";
+    return parsed.href;
+  } catch {
+    return "";
+  }
+}
+
 function sanitizeHtml(html) {
   const raw = String(html || "");
   if (window.DOMPurify && typeof window.DOMPurify.sanitize === "function") {
     return window.DOMPurify.sanitize(raw, {
-      FORBID_TAGS: ["img", "iframe", "style", "script", "object", "embed", "form", "input", "textarea", "svg", "math", "meta", "base"],
-      FORBID_ATTR: ["onerror", "onload", "onclick", "onmouseover", "onfocus", "style"],
-      ALLOWED_URI_REGEXP: /^https?:\/\//i,
+      ALLOWED_TAGS: [
+        "p", "br", "strong", "b", "em", "i", "u", "s", "del", "code", "pre",
+        "blockquote", "ul", "ol", "li", "h1", "h2", "h3", "h4", "h5", "h6",
+        "table", "thead", "tbody", "tr", "th", "td", "hr", "a", "span", "sup", "sub",
+      ],
+      ALLOWED_ATTR: ["href", "title", "colspan", "rowspan", "align"],
+      ALLOW_DATA_ATTR: false,
+      ALLOW_ARIA_ATTR: false,
+      ALLOWED_URI_REGEXP: /^https:\/\//i,
     });
   }
   return `<pre>${escapeHtml(raw)}</pre>`;
@@ -394,6 +453,7 @@ async function renderMermaidDiagrams(rootEl) {
     startOnLoad: false,
     theme: isDark ? "dark" : "default",
     securityLevel: "strict",
+    suppressErrorRendering: true,
     fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Kaku Gothic ProN", sans-serif',
   });
   for (const wrap of wraps) {
@@ -419,8 +479,11 @@ function switchMobilePane(targetId) {
 }
 
 async function fetchStatus() {
-  const res = await fetch("/api/status", { cache: "no-store" });
-  if (!res.ok) return;
+  const res = await apiFetch("/api/status", { cache: "no-store" });
+  if (!res.ok) {
+    $("env-badge").textContent = res.status === 401 ? "auth required" : `error (${res.status})`;
+    return;
+  }
   const data = await res.json();
   state.statusData = data;
   if (Array.isArray(data.sources?.schemes) && data.sources.schemes.length) {
@@ -454,7 +517,7 @@ async function fetchStatus() {
         <span class="${fsaGl.available ? "status-ok" : "status-off"}">${fsaGl.available ? "ONLINE" : "OFFLINE"}</span>
       </div>
       <div class="status-card-sub">
-        ${fsaGl.available ? `${Number(fsaGl.docs).toLocaleString()}文書 / ${Number(fsaGl.sections).toLocaleString()}節（最新改訂 ${fsaGl.newest || "?"}）` : (fsaGl.note || "未配置")}
+        ${fsaGl.available ? `${Number(fsaGl.docs).toLocaleString()}文書 / ${Number(fsaGl.sections).toLocaleString()}節（最新改訂 ${escapeHtml(fsaGl.newest || "?")}）` : escapeHtml(fsaGl.note || "未配置")}
       </div>
     </div>
   `);
@@ -465,7 +528,7 @@ async function fetchStatus() {
         <span class="${fsaQa.available ? "status-ok" : "status-off"}">${fsaQa.available ? "ONLINE" : "OFFLINE"}</span>
       </div>
       <div class="status-card-sub">
-        ${fsaQa.available ? `${Number(fsaQa.docs).toLocaleString()}文書 / ${Number(fsaQa.qa_total).toLocaleString()}問（最新改訂 ${fsaQa.newest || "?"}）` : (fsaQa.note || "未配置")}
+        ${fsaQa.available ? `${Number(fsaQa.docs).toLocaleString()}文書 / ${Number(fsaQa.qa_total).toLocaleString()}問（最新改訂 ${escapeHtml(fsaQa.newest || "?")}）` : escapeHtml(fsaQa.note || "未配置")}
       </div>
     </div>
   `);
@@ -476,18 +539,24 @@ async function fetchStatus() {
         <span class="${fsa.available ? "status-ok" : "status-off"}">${fsa.available ? "ONLINE" : "OFFLINE"}</span>
       </div>
       <div class="status-card-sub">
-        ${fsa.available ? `${Number(fsa.cases).toLocaleString()}案件 / ${Number(fsa.qa_total).toLocaleString()} Q&A (${fsa.oldest}〜${fsa.newest})` : (fsa.note || "未配置")}
+        ${fsa.available ? `${Number(fsa.cases).toLocaleString()}案件 / ${Number(fsa.qa_total).toLocaleString()} Q&amp;A (${escapeHtml(fsa.oldest)}〜${escapeHtml(fsa.newest)})` : escapeHtml(fsa.note || "未配置")}
       </div>
     </div>
   `);
+  const egovStatusText = !egov.available
+    ? "OFFLINE"
+    : egov.allow_network
+      ? "ONLINE"
+      : "CACHE ONLY";
+  const egovStatusCls = egov.available && egov.allow_network ? "status-ok" : "status-off";
   cards.push(`
     <div class="status-card">
       <div class="status-card-head">
         <span>e-Gov 法令API v2</span>
-        <span class="status-ok">ONLINE</span>
+        <span class="${egovStatusCls}">${egovStatusText}</span>
       </div>
       <div class="status-card-sub">
-        法令名簿 ${Number(egov.laws_master_count).toLocaleString()}本 / シソーラス ${data.sources.synonyms_groups}グループ
+        法令名簿 ${Number(egov.laws_master_count || 0).toLocaleString()}本 / シソーラス ${escapeHtml(data.sources.synonyms_groups)}グループ${egov.allow_network ? "" : "（外部通信OFF）"}
       </div>
     </div>
   `);
@@ -498,7 +567,7 @@ async function fetchStatus() {
         <span class="${hanrei.available ? "status-ok" : "status-off"}">${hanrei.available ? "ONLINE" : "STANDBY"}</span>
       </div>
       <div class="status-card-sub">
-        ${hanrei.available ? `収録 ${Number(hanrei.total || hanrei.build_info?.["入れた件数"] || 0).toLocaleString()}件 (${hanrei.oldest || "?"}〜${hanrei.newest || "?"})` : "ローカル高速ディスク配置で自動有効化"}
+        ${hanrei.available ? `収録 ${Number(hanrei.total || hanrei.build_info?.["入れた件数"] || 0).toLocaleString()}件 (${escapeHtml(hanrei.oldest || "?")}〜${escapeHtml(hanrei.newest || "?")})` : escapeHtml(hanrei.note || "ローカル高速ディスク配置で自動有効化")}
       </div>
     </div>
   `);
@@ -520,20 +589,24 @@ async function fetchStatus() {
 
 function buildWelcomeMetricsHtml() {
   const d = state.statusData;
-  const lawCnt = d?.sources?.egov?.laws_master_count ? Number(d.sources.egov.laws_master_count).toLocaleString() : "9,594";
-  const glCnt = d?.sources?.fsa_gl?.sections ? Number(d.sources.fsa_gl.sections).toLocaleString() : null;
-  const qaCnt = d?.sources?.fsa_qa?.qa_total ? Number(d.sources.fsa_qa.qa_total).toLocaleString() : null;
-  const fsaCnt = d?.sources?.fsa_pc?.qa_total ? Number(d.sources.fsa_pc.qa_total).toLocaleString() : "34,753";
-  const hanCnt = d?.sources?.hanrei?.total ? Number(d.sources.hanrei.total).toLocaleString() : "68,045";
-  const llmName = d?.llm?.online ? escapeHtml(d.llm.active_model || d.llm.model) : "STANDBY";
+  if (!d) {
+    return `<span><i class="metric-dot law"></i>接続状況を確認中…</span>`;
+  }
+  const egov = d.sources?.egov || {};
+  const gl = d.sources?.fsa_gl || {};
+  const qa = d.sources?.fsa_qa || {};
+  const fsa = d.sources?.fsa_pc || {};
+  const han = d.sources?.hanrei || {};
+  const fmtMetric = (avail, val) => (avail ? Number(val || 0).toLocaleString() : "未接続");
+  const llmName = d.llm?.online ? escapeHtml(d.llm.active_model || d.llm.model) : "STANDBY";
   const parts = [
-    `<span><i class="metric-dot law"></i>法令 <b>${lawCnt}</b></span>`,
-    glCnt ? `<span><i class="metric-dot gl"></i>監督指針 <b>${glCnt}</b></span>` : null,
-    qaCnt ? `<span><i class="metric-dot qa"></i>公式Q&amp;A <b>${qaCnt}</b></span>` : null,
-    `<span><i class="metric-dot fsa"></i>パブコメ <b>${fsaCnt}</b></span>`,
-    `<span><i class="metric-dot hanrei"></i>判例 <b>${hanCnt}</b></span>`,
+    `<span><i class="metric-dot law"></i>法令 <b>${fmtMetric(egov.available, egov.laws_master_count)}</b></span>`,
+    `<span><i class="metric-dot gl"></i>監督指針 <b>${fmtMetric(gl.available, gl.sections)}</b></span>`,
+    `<span><i class="metric-dot qa"></i>公式Q&amp;A <b>${fmtMetric(qa.available, qa.qa_total)}</b></span>`,
+    `<span><i class="metric-dot fsa"></i>パブコメ <b>${fmtMetric(fsa.available, fsa.qa_total)}</b></span>`,
+    `<span><i class="metric-dot hanrei"></i>判例 <b>${fmtMetric(han.available, han.total)}</b></span>`,
     `<span><i class="metric-dot llm"></i>${llmName}</span>`,
-  ].filter(Boolean);
+  ];
   return parts.join(`<span class="metric-sep">·</span>`);
 }
 
@@ -627,13 +700,18 @@ async function stopActiveSession() {
   if (!sid || !isSessionRunning(sid)) return;
   abortSessionStream(sid);
   try {
-    await fetch(`/api/sessions/${encodeURIComponent(sid)}/cancel`, { method: "POST" });
+    await apiFetch(`/api/sessions/${encodeURIComponent(sid)}/cancel`, { method: "POST" });
   } catch {
     // ignore
   }
-  renderActiveRunOverlay(sid);
-  showToast("実行を停止しました", "info");
-  await loadSession(sid, { preserveScroll: true });
+  if (state.activeSessionId === sid) {
+    renderActiveRunOverlay(sid);
+    showToast("実行を停止しました", "info");
+    await loadSession(sid, { preserveScroll: true });
+  } else {
+    showToast("バックグラウンド実行を停止しました", "info");
+    await refreshSessions();
+  }
 }
 
 function ensureUiClockLoop() {
@@ -768,6 +846,12 @@ function updateGatePill(gateStatus) {
   } else if (gateStatus === "clarification") {
     pill.className = "gate-pill info";
     pill.innerHTML = `${ico("info", "ico-xs")} 確認質問`;
+  } else if (gateStatus === "partial") {
+    pill.className = "gate-pill warn";
+    pill.innerHTML = `${ico("warn", "ico-xs")} 一部DB未接続`;
+  } else if (gateStatus === "query_too_short") {
+    pill.className = "gate-pill";
+    pill.innerHTML = `${ico("info", "ico-xs")} 未検索`;
   } else if (gateStatus === "no_hits") {
     pill.className = "gate-pill";
     pill.innerHTML = `${ico("check", "ico-xs")} 該当なし`;
@@ -784,6 +868,7 @@ function updateGatePill(gateStatus) {
 }
 
 function startDraftSession() {
+  state.viewGen += 1;
   saveCurrentDraft();
   // Never abort running background sessions when starting a new parallel session!
   state.activeSessionId = null;
@@ -802,19 +887,14 @@ function startDraftSession() {
 }
 
 async function createSession(title = "新規法務調査") {
-  const res = await fetch("/api/sessions", {
+  // H-C: DOM・activeSessionId を副作用で書き換えず、生成レコードのみ返す
+  const res = await apiFetch("/api/sessions", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ title }),
   });
   if (!res.ok) throw new Error(`セッション作成に失敗しました (HTTP ${res.status})`);
-  const rec = await res.json();
-  state.activeSessionId = rec.session_id;
-  state.activeUpdatedAt = rec.updated_at;
-  state.activeMessageCount = 0;
-  persistActiveSessionPointer(rec.session_id);
-  $("active-session-title").textContent = rec.title;
-  return rec;
+  return await res.json();
 }
 
 function requestDeleteSession(sessionId) {
@@ -835,9 +915,18 @@ function requestDeleteSession(sessionId) {
 
 async function deleteSession(sessionId) {
   abortSessionStream(sessionId);
+  try {
+    const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+    if (!res.ok) {
+      showToast(`セッション削除に失敗しました (HTTP ${res.status})`, "warn");
+      return;
+    }
+  } catch {
+    showToast("通信エラーにより削除できませんでした", "warn");
+    return;
+  }
   state.drafts.delete(sessionId);
   state.unreadDone.delete(sessionId);
-  await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
   showToast("セッションを削除しました", "info");
   if (state.activeSessionId === sessionId) {
     startDraftSession();
@@ -887,7 +976,7 @@ function renderSessionList() {
 
 async function refreshSessions() {
   const prevById = new Map(state.sessions.map((s) => [s.session_id, s]));
-  const res = await fetch("/api/sessions?non_empty=true", { cache: "no-store" });
+  const res = await apiFetch("/api/sessions?non_empty=true", { cache: "no-store" });
   if (!res.ok) return null;
   const data = await res.json();
   state.sessions = data.sessions || [];
@@ -905,19 +994,27 @@ async function refreshSessions() {
 
 async function loadSession(sessionId, opts = {}) {
   const { preserveScroll = false, silent = false } = opts;
+  // HIGH-1: 単調増加世代カウンタで遅延応答による画面・下書きの上書きを防止
   const switching = state.activeSessionId !== sessionId;
-  if (switching) {
+  if (!silent && switching) {
     saveCurrentDraft();
   }
+  const expectedGen = silent ? state.viewGen : ++state.viewGen;
+  const expectedActiveForSilent = silent ? state.activeSessionId : sessionId;
   const feed = $("chat-feed");
   const prevScrollTop = preserveScroll && feed ? feed.scrollTop : 0;
 
-  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { cache: "no-store" });
+  const res = await apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { cache: "no-store" });
+  if (state.viewGen !== expectedGen) return false;
+  if (silent && state.activeSessionId !== expectedActiveForSilent) return false;
   if (!res.ok) {
     if (!silent) showToast("セッションが見つかりません", "warn");
     return false;
   }
   const rec = await res.json();
+  if (state.viewGen !== expectedGen) return false;
+  if (silent && state.activeSessionId !== expectedActiveForSilent) return false;
+
   state.activeSessionId = rec.session_id;
   state.activeUpdatedAt = rec.updated_at;
   state.activeMessageCount = (rec.messages || []).length;
@@ -935,7 +1032,7 @@ async function loadSession(sessionId, opts = {}) {
   if (preserveScroll && feed) {
     feed.scrollTop = prevScrollTop;
   }
-  if (switching) {
+  if (!silent && switching) {
     restoreDraftFor(rec.session_id);
   }
   if (rec.running && !state.liveRuns.has(rec.session_id)) {
@@ -1186,9 +1283,11 @@ function attachDirectSearchControls(card, msg) {
     sort: meta.sort || "relevance",
     hlTerms: buildHighlightTerms(meta.query, dr.synonyms_expanded),
     fsaGlAvailable: Boolean(meta.fsa_gl_available || dr.fsa_gl_available),
+    fsaGlNote: meta.fsa_gl_note || dr.fsa_gl_note || "",
     fsaGlTotal: Number(meta.fsa_gl_total || 0),
     fsaGlShown: Number(meta.fsa_gl_shown || 0),
     fsaQaAvailable: Boolean(meta.fsa_qa_available || dr.fsa_qa_available),
+    fsaQaNote: meta.fsa_qa_note || dr.fsa_qa_note || "",
     fsaQaTotal: Number(meta.fsa_qa_total || 0),
     fsaQaShown: Number(meta.fsa_qa_shown || 0),
     fsaAvailable: meta.fsa_available !== false && dr.fsa_available !== false,
@@ -1217,6 +1316,10 @@ function attachDirectSearchControls(card, msg) {
   card.appendChild(loadMoreBar);
 
   const renderInitialDirectBody = (lawItems, glItems, qaItems, fsaItems, hanItems, synHits) => {
+    if (dr.query_too_short) {
+      bodyEl.innerHTML = `<div class="muted-note">検索語が記号のみまたは短すぎるため未検索です。具体的なキーワードや法令名を入力してください。</div>`;
+      return;
+    }
     let html = "";
     if (synHits && synHits.length) {
       html += `<div class="syn-banner">シソーラス展開: ${synHits
@@ -1224,11 +1327,15 @@ function attachDirectSearchControls(card, msg) {
         .join(" / ")}</div>`;
     }
     html += renderLawCardsHtml(lawItems);
-    if (ctrl.fsaGlAvailable && glItems && glItems.length) {
+    if (!ctrl.fsaGlAvailable) {
+      html += `<div class="hit-section-title">監督指針・ガイドライン</div><div class="db-warn-note with-ico">${ico("warn", "ico-xs")}<span>監督指針DB未接続（${escapeHtml(ctrl.fsaGlNote || "未配置")}）</span></div>`;
+    } else if (glItems && glItems.length) {
       html += `<div class="hit-section-title">監督指針・ガイドライン（全 ${ctrl.fsaGlTotal} 件）</div>`;
       html += `<div class="qa-hit-list" data-src="fsa_gl">${renderFsaGlHitCardsHtml(glItems, 1, ctrl.hlTerms)}</div>`;
     }
-    if (ctrl.fsaQaAvailable && qaItems && qaItems.length) {
+    if (!ctrl.fsaQaAvailable) {
+      html += `<div class="hit-section-title">金融庁公式 Q&amp;A / FAQ</div><div class="db-warn-note with-ico">${ico("warn", "ico-xs")}<span>公式Q&amp;A DB未接続（${escapeHtml(ctrl.fsaQaNote || "未配置")}）</span></div>`;
+    } else if (qaItems && qaItems.length) {
       html += `<div class="hit-section-title">金融庁公式 Q&amp;A / FAQ（全 ${ctrl.fsaQaTotal} 件）</div>`;
       html += `<div class="qa-hit-list" data-src="fsa_qa">${renderFsaQaHitCardsHtml(qaItems, 1, ctrl.hlTerms)}</div>`;
     }
@@ -1365,7 +1472,7 @@ function attachDirectSearchControls(card, msg) {
         hanrei: ctrl.hanreiShown,
       };
       const offset = offsetMap[src] || 0;
-      const res = await fetch("/api/search/quick", {
+      const res = await apiFetch("/api/search/quick", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1411,6 +1518,8 @@ function attachDirectSearchControls(card, msg) {
           if (typeof bucket.total === "number") ctrl.hanreiTotal = bucket.total;
         }
       }
+    } catch {
+      showToast("追加結果の読み込みに失敗しました", "warn");
     } finally {
       ctrl.loading = false;
       renderControls();
@@ -1419,10 +1528,9 @@ function attachDirectSearchControls(card, msg) {
 
   const reloadSorted = async (newSort) => {
     ctrl.loading = true;
-    ctrl.sort = newSort;
     renderControls();
     try {
-      const res = await fetch("/api/search/quick", {
+      const res = await apiFetch("/api/search/quick", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1436,6 +1544,7 @@ function attachDirectSearchControls(card, msg) {
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
+      ctrl.sort = newSort;
       const lawItems = data.results?.law || [];
       const gl = data.results?.fsa_gl || {};
       const qa = data.results?.fsa_qa || {};
@@ -1446,9 +1555,13 @@ function attachDirectSearchControls(card, msg) {
       const fsaItems = fsa.items || [];
       const hanItems = han.items || [];
       ctrl.fsaGlAvailable = Boolean(gl.available);
+      ctrl.fsaGlNote = gl.note || "";
       ctrl.fsaQaAvailable = Boolean(qa.available);
+      ctrl.fsaQaNote = qa.note || "";
       ctrl.fsaAvailable = fsa.available !== false;
+      ctrl.fsaNote = fsa.note || "";
       ctrl.hanreiAvailable = han.available !== false;
+      ctrl.hanreiNote = han.note || "";
       ctrl.fsaGlTotal = Number(gl.total || 0);
       ctrl.fsaGlShown = glItems.length;
       ctrl.fsaQaTotal = Number(qa.total || 0);
@@ -1460,6 +1573,8 @@ function attachDirectSearchControls(card, msg) {
       extraWrap.innerHTML = "";
       renderInitialDirectBody(lawItems, glItems, qaItems, fsaItems, hanItems, data.synonyms_expanded || []);
       card.scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch {
+      showToast("並び替えの読み込みに失敗しました", "warn");
     } finally {
       ctrl.loading = false;
       renderControls();
@@ -1504,12 +1619,16 @@ function appendMessageElement(msg, opts = {}) {
          </details>`
       : "";
     const gateWarnHtml =
-      msg.gate_status === "escalated_to_human" || msg.gate_status === "verification_unavailable"
-        ? `<div class="gate-warning-banner ${msg.gate_status === "verification_unavailable" ? "warn" : "danger"}">
+      msg.gate_status === "escalated_to_human" ||
+      msg.gate_status === "verification_unavailable" ||
+      msg.gate_status === "partial"
+        ? `<div class="gate-warning-banner ${msg.gate_status === "escalated_to_human" ? "danger" : "warn"}">
              <strong class="with-ico">${ico("warn", "ico-sm")}<span>${
                msg.gate_status === "verification_unavailable"
-                 ? "外部API通信エラーのため一部引用URIの実在検証が完了できませんでした"
-                 : "一部の引用に未確認の箇所があります（原文をご確認ください）"
+                 ? "ソース障害・通信エラーのため一部検証が完了できませんでした"
+                 : msg.gate_status === "partial"
+                   ? "一部データベースが未接続のため、接続済みソースのみを検索しました"
+                   : "一部の引用に未確認の箇所があります（原文をご確認ください）"
              }</span></strong>
              ${
                (msg.gate_errors || msg.research_packet?.missing_or_uncertain || []).length
@@ -1573,20 +1692,24 @@ function renderMessages(messages, opts = {}) {
 
 async function openViewer(uri) {
   if (!uri) return;
+  const myViewerGen = ++state.viewerGen;
   $("viewer-uri-pill").textContent = uri;
   $("viewer-body").innerHTML = `<div class="viewer-empty">実DB・e-Govから原文を読み込み中... (${escapeHtml(uri)})</div>`;
   switchMobilePane("pane-right");
 
   try {
-    const res = await fetch(`/api/viewer/resolve?uri=${encodeURIComponent(uri)}`);
+    const res = await apiFetch(`/api/viewer/resolve?uri=${encodeURIComponent(uri)}`);
+    if (state.viewerGen !== myViewerGen) return;
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       $("viewer-body").innerHTML = `<div class="viewer-card"><strong>取得できませんでした</strong><p>${escapeHtml(err.detail || res.statusText)}</p></div>`;
       return;
     }
     const payload = await res.json();
+    if (state.viewerGen !== myViewerGen) return;
     renderViewer(payload);
   } catch (e) {
+    if (state.viewerGen !== myViewerGen) return;
     $("viewer-body").innerHTML = `<div class="viewer-card"><strong>通信エラー</strong><p>${escapeHtml(String(e))}</p></div>`;
   }
 }
@@ -1598,15 +1721,17 @@ function renderViewer(payload) {
 
   if (viewer_kind === "fsa_gl") {
     const links = [];
-    if (data.source_url) {
+    const safeSrc = safeExternalUrl(data.source_url);
+    const safePage = safeExternalUrl(data.page_url);
+    if (safeSrc) {
       const pdfLabel = data.page_ref ? `原本PDF (${data.page_ref})` : "原本PDF";
       links.push(
-        `<a class="ext-link-btn primary" href="${escapeHtml(data.source_url)}" target="_blank" rel="noopener noreferrer">${ico("pdf", "ico-xs")}<span>${escapeHtml(pdfLabel)}</span></a>`
+        `<a class="ext-link-btn primary" href="${escapeHtml(safeSrc)}" target="_blank" rel="noopener noreferrer">${ico("pdf", "ico-xs")}<span>${escapeHtml(pdfLabel)}</span></a>`
       );
     }
-    if (data.page_url) {
+    if (safePage) {
       links.push(
-        `<a class="ext-link-btn" href="${escapeHtml(data.page_url)}" target="_blank" rel="noopener noreferrer">${ico("link", "ico-xs")}<span>金融庁 一覧ページ</span></a>`
+        `<a class="ext-link-btn" href="${escapeHtml(safePage)}" target="_blank" rel="noopener noreferrer">${ico("link", "ico-xs")}<span>金融庁 一覧ページ</span></a>`
       );
     }
     const linksHtml = links.length ? `<div class="viewer-links">${links.join("")}</div>` : "";
@@ -1650,7 +1775,7 @@ function renderViewer(payload) {
       ${linksHtml}
       ${data.breadcrumb ? `<div class="viewer-loc-note with-ico">${ico("pin", "ico-xs")}<span>${escapeHtml(data.breadcrumb)}</span></div>` : ""}
       <div class="viewer-card highlight">
-        <div class="viewer-card-label"><span>${escapeHtml(data.section_raw || "")} ${escapeHtml(data.heading || "")}</span><span>原本実在検証済</span></div>
+        <div class="viewer-card-label"><span>${escapeHtml(data.section_raw || "")} ${escapeHtml(data.heading || "")}</span><span>DB原文</span></div>
         <div class="viewer-text">${escapeHtml(data.body_raw || data.full_text || "")}</div>
       </div>
       ${navHtml}
@@ -1662,15 +1787,17 @@ function renderViewer(payload) {
 
   if (viewer_kind === "fsa_qa") {
     const links = [];
-    if (data.source_url) {
+    const safeSrc = safeExternalUrl(data.source_url);
+    const safePage = safeExternalUrl(data.page_url);
+    if (safeSrc) {
       const lbl = data.format === "xlsx" ? `原本Excel (${data.page_ref || ""})` : `原本PDF (${data.page_ref || ""})`;
       links.push(
-        `<a class="ext-link-btn primary" href="${escapeHtml(data.source_url)}" target="_blank" rel="noopener noreferrer">${ico("pdf", "ico-xs")}<span>${escapeHtml(lbl)}</span></a>`
+        `<a class="ext-link-btn primary" href="${escapeHtml(safeSrc)}" target="_blank" rel="noopener noreferrer">${ico("pdf", "ico-xs")}<span>${escapeHtml(lbl)}</span></a>`
       );
     }
-    if (data.page_url) {
+    if (safePage) {
       links.push(
-        `<a class="ext-link-btn" href="${escapeHtml(data.page_url)}" target="_blank" rel="noopener noreferrer">${ico("link", "ico-xs")}<span>金融庁 掲載ページ</span></a>`
+        `<a class="ext-link-btn" href="${escapeHtml(safePage)}" target="_blank" rel="noopener noreferrer">${ico("link", "ico-xs")}<span>金融庁 掲載ページ</span></a>`
       );
     }
     const linksHtml = links.length ? `<div class="viewer-links">${links.join("")}</div>` : "";
@@ -1692,7 +1819,7 @@ function renderViewer(payload) {
         <div class="viewer-text">${escapeHtml(data.question_text || "")}</div>
       </div>
       <div class="viewer-card highlight">
-        <div class="viewer-card-label"><span>【回答】（金融庁公式見解）</span><span>DB実在検証済</span></div>
+        <div class="viewer-card-label"><span>【回答】（金融庁公式見解）</span><span>DB原文</span></div>
         <div class="viewer-text">${escapeHtml(data.answer_text || "")}</div>
       </div>
     `;
@@ -1701,15 +1828,17 @@ function renderViewer(payload) {
 
   if (viewer_kind === "fsa_pc") {
     const links = [];
-    if (data.source_url) {
+    const safeSrc = safeExternalUrl(data.source_url);
+    const safePage = safeExternalUrl(data.page_url);
+    if (safeSrc) {
       const pdfLabel = data.page_ref ? `原本ファイル (${data.page_ref})` : "原本ファイル";
       links.push(
-        `<a class="ext-link-btn primary" href="${escapeHtml(data.source_url)}" target="_blank" rel="noopener noreferrer">${ico("pdf", "ico-xs")}<span>${escapeHtml(pdfLabel)}</span></a>`
+        `<a class="ext-link-btn primary" href="${escapeHtml(safeSrc)}" target="_blank" rel="noopener noreferrer">${ico("pdf", "ico-xs")}<span>${escapeHtml(pdfLabel)}</span></a>`
       );
     }
-    if (data.page_url) {
+    if (safePage) {
       links.push(
-        `<a class="ext-link-btn" href="${escapeHtml(data.page_url)}" target="_blank" rel="noopener noreferrer">${ico("link", "ico-xs")}<span>金融庁 公式ページ</span></a>`
+        `<a class="ext-link-btn" href="${escapeHtml(safePage)}" target="_blank" rel="noopener noreferrer">${ico("link", "ico-xs")}<span>金融庁 公式ページ</span></a>`
       );
     }
     const linksHtml = links.length ? `<div class="viewer-links">${links.join("")}</div>` : "";
@@ -1732,7 +1861,7 @@ function renderViewer(payload) {
         <div class="viewer-text">${escapeHtml(data.comment_text || "")}</div>
       </div>
       <div class="viewer-card highlight">
-        <div class="viewer-card-label"><span>【金融庁の考え方】（原文ハイライト）</span><span>DB実在検証済</span></div>
+        <div class="viewer-card-label"><span>【金融庁の考え方】</span><span>DB原文</span></div>
         <div class="viewer-text">${escapeHtml(data.answer_text || "")}</div>
       </div>
     `;
@@ -1744,6 +1873,11 @@ function renderViewer(payload) {
     const lawLinksHtml = egovUrl
       ? `<div class="viewer-links"><a class="ext-link-btn primary" href="${egovUrl}" target="_blank" rel="noopener noreferrer">${ico("link", "ico-xs")}<span>e-Gov 法令検索</span></a></div>`
       : "";
+    const lawVersionLabel = data.stale
+      ? "ローカルキャッシュ版（通信不可）"
+      : data.requested_as_of
+        ? `時点指定版 (${data.requested_as_of})`
+        : "現行施行版";
     const upcoming = data.upcoming_amendments || [];
     const upHtml = upcoming.length
       ? `<div class="viewer-card">
@@ -1768,7 +1902,7 @@ function renderViewer(payload) {
       </div>
       ${lawLinksHtml}
       <div class="viewer-card highlight">
-        <div class="viewer-card-label"><span>条文原文</span><span>現行施行版</span></div>
+        <div class="viewer-card-label"><span>条文原文</span><span>${escapeHtml(lawVersionLabel)}</span></div>
         <div class="viewer-text">${escapeHtml(data.full_text || JSON.stringify(data, null, 2))}</div>
       </div>
       ${upHtml}
@@ -1786,8 +1920,9 @@ function renderViewer(payload) {
           `<button type="button" class="uri-chip hanrei" data-uri="hanrei:${escapeHtml(c.hanrei_id)}">${escapeHtml(c.short_name)} (${escapeHtml(c.hanrei_id)})</button>`
       )
       .join(" ");
-    const hanreiLinksHtml = data.source_url
-      ? `<div class="viewer-links"><a class="ext-link-btn primary" href="${escapeHtml(data.source_url)}" target="_blank" rel="noopener noreferrer">${ico("pdf", "ico-xs")}<span>裁判所 原本PDF (${escapeHtml(data.page_ref || "p1")})</span></a></div>`
+    const safeHanreiSrc = safeExternalUrl(data.source_url);
+    const hanreiLinksHtml = safeHanreiSrc
+      ? `<div class="viewer-links"><a class="ext-link-btn primary" href="${escapeHtml(safeHanreiSrc)}" target="_blank" rel="noopener noreferrer">${ico("pdf", "ico-xs")}<span>裁判所 原本PDF (${escapeHtml(data.page_ref || "p1")})</span></a></div>`
       : "";
     const hanreiLoc = [data.court_name, (data.case_numbers || []).join("・"), data.case_type, data.result]
       .filter(Boolean)
@@ -1804,7 +1939,7 @@ function renderViewer(payload) {
       ${hanreiLinksHtml}
       ${hanreiLoc ? `<div class="viewer-loc-note with-ico">${ico("pin", "ico-xs")}<span>${escapeHtml(hanreiLoc)}</span></div>` : ""}
       <div class="viewer-card highlight">
-        <div class="viewer-card-label"><span>該当段落・前後文脈</span><span>原本一致検証済</span></div>
+        <div class="viewer-card-label"><span>該当段落・前後文脈</span><span>DB原文</span></div>
         <div class="viewer-text">${escapeHtml(data.full_text || "")}</div>
       </div>
       ${citedBy ? `<div class="viewer-card"><div class="viewer-card-label"><span>後続の引用判例（最高裁優先）</span></div><div class="citation-bar">${citedBy}</div></div>` : ""}
@@ -1814,8 +1949,9 @@ function renderViewer(payload) {
   }
 
   // Generic Primary Source Viewer for extensible schemes (e.g. fsa_gl — N-8)
-  const genericLink = data.source_url
-    ? `<div class="viewer-links"><a class="ext-link-btn primary" href="${escapeHtml(data.source_url)}" target="_blank" rel="noopener noreferrer">${ico("pdf", "ico-xs")}<span>原本ファイル</span></a></div>`
+  const safeGenSrc = safeExternalUrl(data.source_url);
+  const genericLink = safeGenSrc
+    ? `<div class="viewer-links"><a class="ext-link-btn primary" href="${escapeHtml(safeGenSrc)}" target="_blank" rel="noopener noreferrer">${ico("pdf", "ico-xs")}<span>原本ファイル</span></a></div>`
     : "";
   body.innerHTML = `
     <h3 class="viewer-title">${escapeHtml(data.title || uri)}</h3>
@@ -1911,6 +2047,14 @@ async function consumeSessionSse(streamSessionId, fetchPromise, run, originalQue
               traceBar.scrollTop = traceBar.scrollHeight;
             }
           }
+        } else if (evName === "answer_reset") {
+          run.answerText = "";
+          run.autoCollapsed = false;
+          if (isCurrent()) {
+            const liveCard = document.querySelector("#chat-feed .msg-card.streaming");
+            const ab = liveCard?.querySelector(".live-answer-body");
+            if (ab) ab.innerHTML = `<div class="muted-note">引用根拠を追加確認し、最終レポートを再構成しています...</div>`;
+          }
         } else if (evName === "thought_delta") {
           run.thoughtText += payload.delta || "";
           if (isCurrent()) {
@@ -1965,8 +2109,13 @@ async function consumeSessionSse(streamSessionId, fetchPromise, run, originalQue
           throw new Error(payload.detail || "ストリーム処理中にエラーが発生しました");
         } else if (evName === "done") {
           receivedDone = true;
-          if (payload.already_done && isCurrent()) {
-            await loadSession(streamSessionId);
+          if (payload.already_done) {
+            if (state.liveRuns.get(streamSessionId) === run) {
+              state.liveRuns.delete(streamSessionId);
+            }
+            if (isCurrent()) {
+              await loadSession(streamSessionId, { preserveScroll: true, silent: true });
+            }
           }
         }
       }
@@ -1992,7 +2141,7 @@ async function consumeSessionSse(streamSessionId, fetchPromise, run, originalQue
       state.liveRuns.delete(streamSessionId);
     }
     if (isCurrent()) {
-      syncComposerState();
+      renderActiveRunOverlay(streamSessionId);
     }
     await refreshSessions();
   }
@@ -2013,7 +2162,7 @@ function attachToRunningSession(sessionId) {
   };
   state.liveRuns.set(sessionId, run);
   renderActiveRunOverlay(sessionId);
-  const fetchPromise = fetch(`/api/sessions/${encodeURIComponent(sessionId)}/events`, {
+  const fetchPromise = apiFetch(`/api/sessions/${encodeURIComponent(sessionId)}/events`, {
     method: "GET",
     signal: controller.signal,
   });
@@ -2023,21 +2172,40 @@ function attachToRunningSession(sessionId) {
 async function sendQuery(text) {
   const q = text.trim();
   if (!q) return;
+  if (state.creatingSession) return;
   if (state.activeSessionId && isSessionRunning(state.activeSessionId)) return;
 
-  if (!state.activeSessionId) {
+  // H-C: 送信開始時に viewGen を進め、進行中の silent 再読込や新規作成中のセッション切替との混線を物理防止
+  const startGen = ++state.viewGen;
+  const reqMode = state.mode;
+  const reqSort = state.sort;
+  let streamSessionId = state.activeSessionId;
+
+  if (!streamSessionId) {
+    state.creatingSession = true;
     try {
-      await createSession(q.slice(0, 28));
+      const rec = await createSession(q.slice(0, 28));
+      streamSessionId = rec.session_id;
+      if (state.viewGen === startGen) {
+        state.activeSessionId = rec.session_id;
+        state.activeUpdatedAt = rec.updated_at;
+        state.activeMessageCount = 0;
+        persistActiveSessionPointer(rec.session_id);
+        $("active-session-title").textContent = rec.title;
+      }
     } catch (e) {
-      appendMessageElement({ role: "assistant", text: `エラーが発生しました: ${String(e)}`, at: new Date().toISOString() });
+      if (state.viewGen === startGen) {
+        appendMessageElement({ role: "assistant", text: `エラーが発生しました: ${String(e)}`, at: new Date().toISOString() });
+      }
       return;
+    } finally {
+      state.creatingSession = false;
     }
   }
 
-  const streamSessionId = state.activeSessionId;
   const controller = new AbortController();
   const run = {
-    mode: state.mode,
+    mode: reqMode,
     controller,
     steps: new Map(),
     thoughtText: "",
@@ -2047,24 +2215,26 @@ async function sendQuery(text) {
     thinkElapsedSec: "0.0",
   };
   state.liveRuns.set(streamSessionId, run);
-
-  $("chat-input").value = "";
-  autoResizeComposer();
   state.drafts.delete(streamSessionId);
   state.drafts.delete(DRAFT_NEW_KEY);
-  state.activeMessageCount += 1;
-  switchMobilePane("pane-center");
-  appendMessageElement({ role: "user", text: q, at: new Date().toISOString() });
-  renderActiveRunOverlay(streamSessionId);
+
+  // ユーザーが新規作成中に別セッションへ切り替えていない場合のみ現在画面へ反映（切替済みならバックグラウンド実行）
+  if (state.viewGen === startGen && state.activeSessionId === streamSessionId) {
+    $("chat-input").value = "";
+    autoResizeComposer();
+    state.activeMessageCount += 1;
+    switchMobilePane("pane-center");
+    appendMessageElement({ role: "user", text: q, at: new Date().toISOString() });
+    renderActiveRunOverlay(streamSessionId);
+  }
   refreshSessions();
 
-  const fetchPromise = fetch(`/api/sessions/${encodeURIComponent(streamSessionId)}/stream`, {
+  const fetchPromise = apiFetch(`/api/sessions/${encodeURIComponent(streamSessionId)}/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message: q, mode: state.mode, sort: state.sort }),
+    body: JSON.stringify({ message: q, mode: reqMode, sort: reqSort }),
     signal: controller.signal,
   });
-  // Fire and track per-session so user can switch or create parallel sessions immediately!
   consumeSessionSse(streamSessionId, fetchPromise, run, q);
 }
 
@@ -2183,11 +2353,12 @@ function initEvents() {
     // ignore
   }
   initEvents();
+  const bootGen = state.viewGen;
   await Promise.all([fetchStatus(), refreshSessions()]);
   const initialSid = getInitialSessionIdFromLocation();
   if (initialSid && (await loadSession(initialSid, { silent: true }))) {
     // Restored last active session seamlessly across reloads
-  } else {
+  } else if (state.viewGen === bootGen) {
     startDraftSession();
   }
   startBackgroundSyncLoop();

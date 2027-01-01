@@ -7,6 +7,7 @@ Security guarantee:
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import pathlib
@@ -207,7 +208,7 @@ class EgovLawClient:
         self._load_master(law_master_json)
 
     def _init_cache_db(self) -> None:
-        with sqlite3.connect(self.cache_db_path, timeout=5.0) as con:
+        with contextlib.closing(sqlite3.connect(self.cache_db_path, timeout=5.0)) as con:
             con.execute("PRAGMA journal_mode=WAL;")
             con.execute("PRAGMA busy_timeout=5000;")
             con.executescript(
@@ -235,6 +236,7 @@ class EgovLawClient:
                 "DELETE FROM law_data_cache WHERE parser_version IS NULL OR parser_version != ?",
                 (PARSER_VERSION,),
             )
+            con.commit()
 
     def _load_master(self, path: pathlib.Path) -> None:
         if not path.exists():
@@ -324,9 +326,24 @@ class EgovLawClient:
                 "error": f"invalid_law_id: {law_id}",
                 "error_kind": "not_found",
             }
+        # H-8 & R2-12: 法令名簿が未読込・欠損している場合も外部APIへは一切送信しない（機密語流出防止）
+        if not self._by_id:
+            return {
+                "law_id": law_id,
+                "revisions": [],
+                "error": "law_master_missing_outbound_blocked",
+                "error_kind": "db_unavailable",
+            }
+        if law_id not in self._by_id:
+            return {
+                "law_id": law_id,
+                "revisions": [],
+                "error": f"unknown_law_id_not_in_master: {law_id}",
+                "error_kind": "not_found",
+            }
 
         cached_payload: dict[str, Any] | None = None
-        with sqlite3.connect(self.cache_db_path, timeout=5.0) as con:
+        with contextlib.closing(sqlite3.connect(self.cache_db_path, timeout=5.0)) as con:
             row = con.execute(
                 "SELECT fetched_at, payload_json FROM law_revisions_cache WHERE law_id = ?",
                 (law_id,),
@@ -385,11 +402,12 @@ class EgovLawClient:
             }
 
         now_iso = dt.datetime.now(dt.UTC).isoformat()
-        with sqlite3.connect(self.cache_db_path, timeout=5.0) as con:
+        with contextlib.closing(sqlite3.connect(self.cache_db_path, timeout=5.0)) as con:
             con.execute(
                 "INSERT OR REPLACE INTO law_revisions_cache(law_id, fetched_at, payload_json) VALUES (?, ?, ?)",
                 (law_id, now_iso, json.dumps(payload, ensure_ascii=False)),
             )
+            con.commit()
         return payload
 
     def _get_articles_map(
@@ -402,7 +420,7 @@ class EgovLawClient:
             }
 
         cached_articles: dict[str, dict[str, Any]] | None = None
-        with sqlite3.connect(self.cache_db_path, timeout=5.0) as con:
+        with contextlib.closing(sqlite3.connect(self.cache_db_path, timeout=5.0)) as con:
             row = con.execute(
                 "SELECT articles_json, parser_version FROM law_data_cache WHERE law_revision_id = ?",
                 (revision_id,),
@@ -441,7 +459,7 @@ class EgovLawClient:
         _walk_articles(data.get("law_full_text"), articles)
 
         now_iso = dt.datetime.now(dt.UTC).isoformat()
-        with sqlite3.connect(self.cache_db_path, timeout=5.0) as con:
+        with contextlib.closing(sqlite3.connect(self.cache_db_path, timeout=5.0)) as con:
             con.execute(
                 "INSERT OR REPLACE INTO law_data_cache(law_revision_id, law_id, as_of, fetched_at, articles_json, parser_version) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -454,6 +472,7 @@ class EgovLawClient:
                     PARSER_VERSION,
                 ),
             )
+            con.commit()
         return articles, {}
 
     def get_article(
@@ -489,8 +508,19 @@ class EgovLawClient:
 
         chosen: dict[str, Any] | None = None
         if as_of:
-            enforced_before = [r for r in revisions if (r.get("amendment_enforcement_date") or "0000-00-00") <= as_of]
-            chosen = enforced_before[0] if enforced_before else revisions[-1]
+            enforced_before = [
+                r for r in revisions if r.get("amendment_enforcement_date") and r["amendment_enforcement_date"] <= as_of
+            ]
+            if not enforced_before:
+                return {
+                    "found": False,
+                    "law_id": law_id,
+                    "law_title": self._by_id.get(law_id, {}).get("title", law_id),
+                    "requested_as_of": as_of,
+                    "error": f"no_revision_enforced_on_or_before_{as_of}",
+                    "error_kind": "not_found",
+                }
+            chosen = enforced_before[0]
         else:
             chosen = next(
                 (r for r in revisions if r.get("current_revision_status") == "CurrentEnforced"),

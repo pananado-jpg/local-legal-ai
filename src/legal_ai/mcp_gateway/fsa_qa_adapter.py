@@ -5,14 +5,19 @@ from __future__ import annotations
 import pathlib
 import re
 import sqlite3
-import unicodedata
+from contextlib import AbstractContextManager
 from typing import Any
 
+from .query_utils import (
+    escape_like,
+    expand_word_variants,
+    normalize_article_filter,
+    normalize_keywords,
+    open_ro_sqlite,
+    safe_external_url,
+    sanitize_text_input,
+)
 from .synonyms import SynonymExpander
-
-
-def _squash(s: str) -> str:
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", s or ""))
 
 
 def _norm_ws(s: str) -> str:
@@ -28,10 +33,8 @@ class FsaQaAdapter:
     def available(self) -> bool:
         return self.db_path.exists() and self.db_path.stat().st_size > 0
 
-    def _connect(self) -> sqlite3.Connection:
-        con = sqlite3.connect(f"file:{self.db_path.as_posix()}?mode=ro", uri=True)
-        con.row_factory = sqlite3.Row
-        return con
+    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        return open_ro_sqlite(self.db_path)
 
     def coverage(self) -> dict[str, Any]:
         if not self.available:
@@ -88,82 +91,102 @@ class FsaQaAdapter:
                 "coverage_note": "fsa_qa.sqlite 未配置",
             }
 
-        where: list[str] = []
-        args: list[Any] = []
-        fts_clauses: list[str] = []
+        kw_fts_clauses: list[str] = []
+        kw_instr_clauses: list[str] = []
+        kw_instr_args: list[Any] = []
+        filter_where: list[str] = []
+        filter_args: list[Any] = []
         expanded_log: dict[str, list[str]] = {}
 
-        raw_words = [x for w in (keywords or []) for x in re.split(r"[\s　]+", w.strip()) if x]
+        raw_words = normalize_keywords(keywords)
+        cols = [
+            "q.question_norm",
+            "q.answer_norm",
+            "coalesce(q.section_heading,'')",
+            "coalesce(q.target_ref,'')",
+        ]
         for w in raw_words:
-            ex = self.synonyms.expand_term(w)["expanded"] if use_synonyms else [w]
-            expanded_variants: list[str] = []
-            for x in ex:
-                sq = _squash(x)
-                if sq:
-                    expanded_variants.append(sq)
-                    if "の" in sq and len(sq) >= 4:
-                        no_no = sq.replace("の", "")
-                        if len(no_no) >= 3:
-                            expanded_variants.append(no_no)
-            ex_norm = list(dict.fromkeys(expanded_variants))
+            ex_norm = expand_word_variants(w, self.synonyms, use_synonyms=use_synonyms)
             expanded_log[w] = ex_norm
             long_terms = [x for x in ex_norm if len(x) >= 3]
             short_terms = [x for x in ex_norm if len(x) < 3]
             if long_terms and not short_terms:
-                fts_clauses.append("(" + " OR ".join('"' + x.replace('"', '""') + '"' for x in long_terms) + ")")
+                kw_fts_clauses.append("(" + " OR ".join('"' + x.replace('"', '""') + '"' for x in long_terms) + ")")
             elif ex_norm:
-                cols = [
-                    "q.question_norm",
-                    "q.answer_norm",
-                    "coalesce(q.section_heading,'')",
-                    "coalesce(q.target_ref,'')",
-                ]
-                where.append("(" + " OR ".join(f"instr({c}, ?)" for _ in ex_norm for c in cols) + ")")
-                args.extend(x for x in ex_norm for _ in cols)
+                kw_instr_clauses.append("(" + " OR ".join(f"instr({c}, ?)" for _ in ex_norm for c in cols) + ")")
+                kw_instr_args.extend(x for x in ex_norm for _ in cols)
 
-        frm = "qa_item q JOIN qa_doc d USING (doc_slug)"
+        if doc_slug:
+            filter_where.append("q.doc_slug = ?")
+            filter_args.append(sanitize_text_input(doc_slug))
+        if sector:
+            filter_where.append("d.sector LIKE ? ESCAPE '\\'")
+            filter_args.append(f"%{escape_like(sector)}%")
+        if law_id:
+            clean_lid = sanitize_text_input(law_id)
+            art_jp = normalize_article_filter(article)
+            if art_jp:
+                filter_where.append(
+                    "q.qa_uid IN (SELECT qa_uid FROM statute_ref WHERE law_id = ? AND (article = ? OR article LIKE ?))"
+                )
+                filter_args.extend([clean_lid, art_jp, f"{art_jp}の%"])
+            else:
+                filter_where.append("q.qa_uid IN (SELECT qa_uid FROM statute_ref WHERE law_id = ?)")
+                filter_args.append(clean_lid)
+
+        base_frm = "qa_item q JOIN qa_doc d USING (doc_slug)"
         date_order = (
             "coalesce(d.revision_date, '0000-00-00') ASC, q.doc_slug, q.seq"
             if sort == "oldest"
             else "coalesce(d.revision_date, '0000-00-00') DESC, q.doc_slug, q.seq"
         )
-        order = date_order
-        if fts_clauses:
+        if kw_fts_clauses:
             frm = "qa_fts JOIN qa_item q ON q.rid = qa_fts.rowid JOIN qa_doc d USING (doc_slug)"
-            where.insert(0, "qa_fts MATCH ?")
-            args.insert(0, " AND ".join(fts_clauses))
-            if sort == "relevance":
-                order = "bm25(qa_fts, 2.0, 2.0, 3.0, 1.0), " + date_order
-
-        if doc_slug:
-            where.append("q.doc_slug = ?")
-            args.append(doc_slug)
-        if sector:
-            where.append("d.sector LIKE ?")
-            args.append(f"%{sector}%")
-        if law_id:
-            if article:
-                art_jp = article.replace("_", "の").replace("-", "の")
-                where.append(
-                    "q.qa_uid IN (SELECT qa_uid FROM statute_ref WHERE law_id = ? AND (article = ? OR article LIKE ?))"
-                )
-                args.extend([law_id, art_jp, f"{art_jp}%"])
-            else:
-                where.append("q.qa_uid IN (SELECT qa_uid FROM statute_ref WHERE law_id = ?)")
-                args.append(law_id)
+            where = ["qa_fts MATCH ?"] + kw_instr_clauses + filter_where
+            args: list[Any] = [" AND ".join(kw_fts_clauses)] + kw_instr_args + filter_args
+            order = "bm25(qa_fts, 2.0, 2.0, 3.0, 1.0), " + date_order if sort == "relevance" else date_order
+        else:
+            frm = base_frm
+            where = list(kw_instr_clauses) + filter_where
+            args = list(kw_instr_args) + filter_args
+            order = date_order
 
         q_from = f" FROM {frm} WHERE " + (" AND ".join(where) or "1")
         match_mode = "and"
         with self._connect() as con:
             total, doc_hits = con.execute("SELECT count(*), count(DISTINCT q.doc_slug)" + q_from, args).fetchone()
-            if total == 0 and len(fts_clauses) >= 2 and where and where[0] == "qa_fts MATCH ?":
-                args_or = list(args)
-                args_or[0] = " OR ".join(fts_clauses)
-                t_or, d_or = con.execute("SELECT count(*), count(DISTINCT q.doc_slug)" + q_from, args_or).fetchone()
-                if t_or > 0:
-                    args = args_or
-                    total, doc_hits = t_or, d_or
-                    match_mode = "or_fallback"
+            total_kw_groups = len(kw_fts_clauses) + len(kw_instr_clauses)
+            if total == 0 and total_kw_groups >= 2:
+                if kw_fts_clauses and not kw_instr_clauses:
+                    args_or = list(args)
+                    args_or[0] = " OR ".join(kw_fts_clauses)
+                    t_or, d_or = con.execute("SELECT count(*), count(DISTINCT q.doc_slug)" + q_from, args_or).fetchone()
+                    if t_or > 0:
+                        args = args_or
+                        total, doc_hits = t_or, d_or
+                        match_mode = "or_fallback"
+                else:
+                    or_parts: list[str] = []
+                    or_args: list[Any] = []
+                    if kw_fts_clauses:
+                        or_parts.append("q.rid IN (SELECT rowid FROM qa_fts WHERE qa_fts MATCH ?)")
+                        or_args.append(" OR ".join(kw_fts_clauses))
+                    if kw_instr_clauses:
+                        or_parts.extend(kw_instr_clauses)
+                        or_args.extend(kw_instr_args)
+                    where_or = ["(" + " OR ".join(or_parts) + ")"] + filter_where
+                    args_or = or_args + filter_args
+                    q_from_or = f" FROM {base_frm} WHERE " + " AND ".join(where_or)
+                    t_or, d_or = con.execute(
+                        "SELECT count(*), count(DISTINCT q.doc_slug)" + q_from_or,
+                        args_or,
+                    ).fetchone()
+                    if t_or > 0:
+                        q_from = q_from_or
+                        args = args_or
+                        order = date_order
+                        total, doc_hits = t_or, d_or
+                        match_mode = "or_fallback"
             rows = con.execute(
                 "SELECT q.qa_uid, q.doc_slug, q.orig_no, q.section_heading, q.target_ref, "
                 "q.question_text, q.answer_text, q.page_from, q.page_to, "
@@ -251,7 +274,11 @@ class FsaQaAdapter:
     def get_text(self, qa_uid: str) -> dict[str, Any]:
         """qa_uid = 'tob_qa#Q001' の完全な原文（質問＋回答＋親節＋公式URL）を返す。"""
         if not self.available:
-            return {"found": False, "error": "fsa_qa_db_unavailable"}
+            return {
+                "found": False,
+                "error": "fsa_qa_db_unavailable",
+                "error_kind": "db_unavailable",
+            }
         with self._connect() as con:
             r = con.execute(
                 "SELECT q.*, d.title AS doc_title, d.short_title, d.sector, "
@@ -260,7 +287,11 @@ class FsaQaAdapter:
                 (qa_uid,),
             ).fetchone()
             if not r:
-                return {"found": False, "error": f"qa_uid_{qa_uid}_not_found"}
+                return {
+                    "found": False,
+                    "error": f"qa_uid_{qa_uid}_not_found",
+                    "error_kind": "not_found",
+                }
 
             pg = (
                 f"row {r['page_from']}"
@@ -271,12 +302,30 @@ class FsaQaAdapter:
                     else f"p{r['page_from']}"
                 )
             )
-            src_url = r["source_url"] or ""
+            src_url = safe_external_url(r["source_url"]) or ""
             source_url_with_page = (
                 f"{src_url}#page={r['page_from']}"
                 if src_url and r["page_from"] and src_url.lower().endswith(".pdf")
                 else (src_url or None)
             )
+            page_url = safe_external_url(r["index_url"])
+
+            statutes: list[dict[str, Any]] = []
+            try:
+                statutes = [
+                    {
+                        "law_id": sr["law_id"],
+                        "law_title": sr["law_title"],
+                        "article": sr["article"],
+                        "raw": sr["raw"],
+                    }
+                    for sr in con.execute(
+                        "SELECT law_id, law_title, article, raw FROM statute_ref WHERE qa_uid = ? LIMIT 15",
+                        (qa_uid,),
+                    ).fetchall()
+                ]
+            except sqlite3.OperationalError:
+                pass
 
             parts = [f"文書: {r['doc_title']}（改訂日: {r['revision_date'] or '不明'} / {r['orig_no']} / {pg}）"]
             if r["section_heading"]:
@@ -302,8 +351,9 @@ class FsaQaAdapter:
                 "as_of": r["revision_date"],
                 "page_ref": pg,
                 "format": r["format"],
-                "page_url": r["index_url"],
+                "page_url": page_url,
                 "source_url": source_url_with_page,
+                "statute_refs": statutes,
                 "question_text": r["question_text"],
                 "answer_text": r["answer_text"],
                 "full_text": full_text,

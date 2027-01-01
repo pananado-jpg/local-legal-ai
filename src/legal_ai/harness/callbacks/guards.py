@@ -26,9 +26,18 @@ def make_before_model_guard(cfg: RuntimeConfig):
 
 
 _EXEMPT_META_TOOLS = frozenset({"pub_expand_synonyms", "pub_law_resolve", "pub_coverage_status"})
+_SEARCH_RETRIEVAL_TOOLS = frozenset(
+    {
+        "pub_fsa_search",
+        "pub_fsa_gl_search",
+        "pub_fsa_qa_search",
+        "pub_hanrei_search",
+        "pub_law_get_article",
+    }
+)
 
 
-def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 20, retry_bonus_calls: int = 6):
+def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 12, retry_bonus_calls: int = 5):
     """外部系ツールへの機密固有名詞漏洩ブロック＋ローカルLLM無限ツール呼び出し防止ガード。
     - 軽量メタツール（俗語展開・法令ID解決・収録範囲確認）は上限カウント対象外。
     - 差し戻し（gate:attempt >= 1）時はリトライ用追加枠を自動付与しデッドロックを防ぐ。
@@ -86,12 +95,31 @@ def _record_tool_evidence(
     items = resp.get("items")
     if isinstance(items, list):
         for it in items:
-            if isinstance(it, dict) and it.get("uri"):
-                _add(it["uri"])
+            if isinstance(it, dict):
+                if it.get("uri"):
+                    _add(it["uri"])
+                if it.get("doc_uri"):
+                    _add(it["doc_uri"])
 
     if added_any:
-        tool_context.state["research:seen_uris"] = seen[:200]
+        tool_context.state["research:seen_uris"] = seen[:500]
         tool_context.state["research:any_hits"] = True
+
+    # H-1: 実際の一次資料検索・取得ツールが利用可能ソースに対して実行された場合のみ search_executed=True
+    if tool.name in _SEARCH_RETRIEVAL_TOOLS and not resp.get("blocked"):
+        err_kind = str(resp.get("error_kind") or "")
+        if resp.get("available") is False or err_kind in (
+            "offline",
+            "network",
+            "db_unavailable",
+        ):
+            unavail: list[str] = list(tool_context.state.get("research:unavailable_sources") or [])
+            tag = f"{tool.name}:{err_kind or 'unavailable'}"
+            if tag not in unavail:
+                unavail.append(tag)
+                tool_context.state["research:unavailable_sources"] = unavail
+        else:
+            tool_context.state["research:search_executed"] = True
 
     # 検索証跡を自動蓄積（ResearchPacket.search_trace へ反映するため）
     if tool.name in (

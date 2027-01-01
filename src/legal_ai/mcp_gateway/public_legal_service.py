@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import re
 import sqlite3
 import threading
 import unicodedata
+from collections.abc import Iterator
 from typing import Any
 
 from legal_ai.config import RuntimeConfig
@@ -17,6 +19,7 @@ from .fsa_gl_adapter import FsaGlAdapter
 from .fsa_pc_adapter import FsaPcAdapter
 from .fsa_qa_adapter import FsaQaAdapter
 from .hanrei_adapter import HanreiAdapter
+from .query_utils import normalize_keywords, sanitize_text_input
 from .registry import SourceRegistry
 from .synonyms import SynonymExpander
 from .uri import KNOWN_SCHEMES, format_law_uri, parse_unified_uri
@@ -68,11 +71,17 @@ class PublicLegalService:
         self.registry.register("fsa_qa", self._resolve_fsa_qa)
         self.registry.register("law", self._resolve_law)
 
-    def _connect_audit(self) -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connect_audit(self) -> Iterator[sqlite3.Connection]:
         con = sqlite3.connect(self.audit_db_path, timeout=5.0)
         con.execute("PRAGMA journal_mode=WAL;")
+        con.execute("PRAGMA secure_delete=ON;")
         con.execute("PRAGMA busy_timeout=5000;")
-        return con
+        try:
+            yield con
+            con.commit()
+        finally:
+            con.close()
 
     def _init_audit_db(self) -> None:
         with self._audit_lock, self._connect_audit() as con:
@@ -108,26 +117,29 @@ class PublicLegalService:
         with self._audit_lock:
             if session_id and session_id in self._deleted_session_ids:
                 return
+            safe_query = sanitize_text_input(query)[:500]
             with self._connect_audit() as con:
                 con.execute(
                     "INSERT INTO search_log(at, actor, source, query, hits, matter_id, session_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
                     (
                         dt.datetime.now(dt.UTC).isoformat(),
-                        actor,
-                        source,
-                        query[:500],
+                        sanitize_text_input(actor),
+                        sanitize_text_input(source),
+                        safe_query,
                         int(hits),
-                        matter_id,
-                        session_id,
+                        sanitize_text_input(matter_id) if matter_id else None,
+                        sanitize_text_input(session_id) if session_id else None,
                     ),
                 )
 
     def purge_session_audit(self, session_id: str) -> None:
-        """N-6: ロック内で削除済み登録＋既存ログ削除を原子的に行い、遅延書き込みによる残存も防ぐ。"""
+        """N-6 & M-1: ロック内で削除済み登録＋既存ログ削除＋WAL切り詰めを原子的に行い平文残存も防ぐ。"""
         with self._audit_lock:
             self._deleted_session_ids.add(session_id)
             with self._connect_audit() as con:
                 con.execute("DELETE FROM search_log WHERE session_id = ?", (session_id,))
+                con.commit()
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE);")
 
     def search_fsa_pc(
         self,
@@ -139,7 +151,9 @@ class PublicLegalService:
     ) -> dict[str, Any]:
         """金融庁パブコメ検索（監査ログ自動記録付き）。"""
         res = self.fsa_pc.search(**kwargs)
-        q_desc = " ".join(kwargs.get("keywords") or []) or str(kwargs.get("law_id") or kwargs.get("guideline") or "*")
+        q_desc = " ".join(normalize_keywords(kwargs.get("keywords"))) or sanitize_text_input(
+            kwargs.get("law_id") or kwargs.get("guideline") or "*"
+        )
         self.log_search(
             actor,
             "pub:fsa_pc",
@@ -160,7 +174,9 @@ class PublicLegalService:
     ) -> dict[str, Any]:
         """判例DB検索（監査ログ自動記録付き）。"""
         res = self.hanrei.search(**kwargs)
-        q_desc = " ".join(kwargs.get("keywords") or []) or str(kwargs.get("law_id") or "*")
+        q_desc = " ".join(normalize_keywords(kwargs.get("keywords"))) or sanitize_text_input(
+            kwargs.get("law_id") or "*"
+        )
         self.log_search(
             actor,
             "pub:hanrei",
@@ -181,7 +197,9 @@ class PublicLegalService:
     ) -> dict[str, Any]:
         """金融庁監督指針・ガイドライン検索（監査ログ自動記録付き）。"""
         res = self.fsa_gl.search(**kwargs)
-        q_desc = " ".join(kwargs.get("keywords") or []) or str(kwargs.get("doc_slug") or kwargs.get("law_id") or "*")
+        q_desc = " ".join(normalize_keywords(kwargs.get("keywords"))) or sanitize_text_input(
+            kwargs.get("doc_slug") or kwargs.get("law_id") or "*"
+        )
         self.log_search(
             actor,
             "pub:fsa_gl",
@@ -202,7 +220,9 @@ class PublicLegalService:
     ) -> dict[str, Any]:
         """金融庁公式Q&A/FAQ検索（監査ログ自動記録付き）。"""
         res = self.fsa_qa.search(**kwargs)
-        q_desc = " ".join(kwargs.get("keywords") or []) or str(kwargs.get("doc_slug") or kwargs.get("law_id") or "*")
+        q_desc = " ".join(normalize_keywords(kwargs.get("keywords"))) or sanitize_text_input(
+            kwargs.get("doc_slug") or kwargs.get("law_id") or "*"
+        )
         self.log_search(
             actor,
             "pub:fsa_qa",
@@ -237,8 +257,14 @@ class PublicLegalService:
     def get_text(self, uri: str, context_window: int = 1) -> dict[str, Any]:
         return self.registry.get_text(uri, context_window=context_window)
 
-    def verify_and_hydrate_citations(self, citations: list[dict[str, Any]]) -> dict[str, Any]:
-        """非AI決定論的関所: 各引用URIのDB実在と抜粋一致を検証し、原文全文(full_text)を自動添付する。"""
+    def verify_and_hydrate_citations(
+        self,
+        citations: list[dict[str, Any]],
+        *,
+        require_excerpt: bool = False,
+        seen_uris: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """非AI決定論的関所: 各引用URIの取得実績・DB実在と抜粋一致を検証し、原文全文(full_text)を自動添付する。"""
         results: list[dict[str, Any]] = []
         errors: list[str] = []
         network_errors: list[str] = []
@@ -246,18 +272,31 @@ class PublicLegalService:
         for item in citations:
             uri = str(item.get("uri") or "").strip()
             excerpt = str(item.get("excerpt") or item.get("quoted_snippet") or "").strip()
+            if seen_uris is not None and uri not in seen_uris:
+                err = f"未取得URI引用: `{uri}` は本ターンの検索・精読で取得されていません。"
+                errors.append(err)
+                results.append(
+                    {
+                        "uri": uri,
+                        "exists": False,
+                        "error_kind": "unseen_uri",
+                        "snippet_match": "none",
+                        "error": err,
+                    }
+                )
+                continue
             rec = self.get_text(uri)
             if not rec.get("found"):
                 err_kind = rec.get("error_kind") or "not_found"
-                if err_kind == "network":
-                    err = f"検証通信エラー: `{uri}` ({rec.get('error', 'network_error')})"
+                if err_kind in ("network", "offline", "db_unavailable"):
+                    err = f"検証不能（ソース未接続/通信エラー）: `{uri}` ({rec.get('error', err_kind)})"
                     network_errors.append(err)
                     errors.append(err)
                     results.append(
                         {
                             "uri": uri,
                             "exists": None,
-                            "error_kind": "network",
+                            "error_kind": err_kind,
                             "snippet_match": "none",
                             "error": err,
                         }
@@ -277,16 +316,21 @@ class PublicLegalService:
                 continue
 
             full_text = rec.get("full_text") or ""
-            snippet_match = "skipped_empty"
-            if excerpt:
-                clean_ex = excerpt.strip("…・.「」『』\"' ")
-                if _norm_for_match(clean_ex) in _norm_for_match(full_text):
-                    snippet_match = "exact_norm"
+            clean_ex = excerpt.strip("…・.「」『』\"' \t\r\n")
+            norm_ex = _norm_for_match(clean_ex)
+            if not norm_ex or (require_excerpt and len(norm_ex) < 8):
+                if require_excerpt:
+                    snippet_match = "too_short"
+                    errors.append(f"抜粋不足: `{uri}` の excerpt は原文から8文字以上の連続抜粋を記載してください。")
                 else:
-                    snippet_match = "mismatch"
-                    errors.append(
-                        f"抜粋不一致: `{uri}` の excerpt が DB原文と一致しません。要約・言い換えをせず原文から正確に抜き出してください。"
-                    )
+                    snippet_match = "skipped_empty"
+            elif norm_ex in _norm_for_match(full_text):
+                snippet_match = "exact_norm"
+            else:
+                snippet_match = "mismatch"
+                errors.append(
+                    f"抜粋不一致: `{uri}` の excerpt が DB原文と一致しません。要約・言い換えをせず原文から正確に抜き出してください。"
+                )
 
             results.append(
                 {
@@ -307,13 +351,24 @@ class PublicLegalService:
             "results": results,
         }
 
-    def verify_and_hydrate_packet(self, packet: ResearchPacket) -> tuple[bool, list[str], ResearchPacket]:
+    def verify_and_hydrate_packet(
+        self,
+        packet: ResearchPacket,
+        *,
+        seen_uris: set[str] | None = None,
+    ) -> tuple[bool, list[str], ResearchPacket]:
         """関所1（ResearchPacket 専用）: 検証＋原文全文(full_text)の無改変自動添付を実行する。"""
         errors: list[str] = []
         if not packet.search_trace:
             errors.append("search_trace が空です。検索したソース・クエリ・収録範囲を必ず記録してください。")
+        if not packet.authorities:
+            errors.append("authorities が0件です。根拠となる一次資料URIを1件以上含めてください。")
 
-        check = self.verify_and_hydrate_citations([{"uri": a.uri, "excerpt": a.excerpt} for a in packet.authorities])
+        check = self.verify_and_hydrate_citations(
+            [{"uri": a.uri, "excerpt": a.excerpt} for a in packet.authorities],
+            require_excerpt=True,
+            seen_uris=seen_uris,
+        )
         errors.extend(check["errors"])
 
         if errors:

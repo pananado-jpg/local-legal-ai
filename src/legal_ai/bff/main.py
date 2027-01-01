@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import datetime as dt
 import hmac
 import json
 import pathlib
 import re
 import sqlite3
+import sys
 import threading
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -146,11 +148,17 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
     session_db_path = runtime_cfg.resolve_path(runtime_cfg.paths.session_db)
     session_db_path.parent.mkdir(parents=True, exist_ok=True)
 
-    def _connect_session_db() -> sqlite3.Connection:
+    @contextlib.contextmanager
+    def _connect_session_db() -> Iterator[sqlite3.Connection]:
         con = sqlite3.connect(session_db_path, timeout=5.0)
         con.execute("PRAGMA journal_mode=WAL;")
+        con.execute("PRAGMA secure_delete=ON;")
         con.execute("PRAGMA busy_timeout=5000;")
-        return con
+        try:
+            yield con
+            con.commit()
+        finally:
+            con.close()
 
     def _init_session_db() -> None:
         with session_io_lock, _connect_session_db() as con:
@@ -217,6 +225,8 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             sessions.pop(session_id, None)
             with _connect_session_db() as con:
                 con.execute("DELETE FROM ui_sessions WHERE session_id = ?", (session_id,))
+                con.commit()
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE);")
             svc.purge_session_audit(session_id)
 
     _init_session_db()
@@ -234,11 +244,20 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         if allowed_hosts and "*" not in allowed_hosts and host_only not in allowed_hosts:
             return JSONResponse({"detail": "untrusted_host"}, status_code=403)
 
-        # Optional Bearer/Header token guard when exposed beyond localhost (e.g. Tailscale)
-        if api_token and request.url.path.startswith("/api/"):
+        # Optional Bearer/Header/HttpOnly-Cookie token guard when exposed beyond localhost (H-D)
+        if (
+            api_token
+            and request.url.path.startswith("/api/")
+            and request.url.path not in ("/api/auth/login", "/api/auth/logout")
+        ):
             auth_hdr = request.headers.get("authorization", "")
             tok_hdr = request.headers.get("x-legal-ai-token", "")
-            supplied = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else tok_hdr.strip()
+            tok_cookie = request.cookies.get("legal_ai_token", "")
+            supplied = (
+                auth_hdr[7:].strip()
+                if auth_hdr.lower().startswith("bearer ")
+                else (tok_hdr.strip() or tok_cookie.strip())
+            )
             if not supplied or not hmac.compare_digest(supplied, api_token):
                 return JSONResponse({"detail": "unauthorized"}, status_code=401)
 
@@ -275,7 +294,10 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         syn_res = svc.synonyms.expand_text(raw_q)
         law_refs = _extract_law_candidates_from_query(raw_q, svc)
 
-        tokens = [t for t in re.split(r"[\s　]+", raw_q) if len(t) >= 2]
+        # HIGH-5: 1文字クエリ（「株」等）や記号・ワイルドカードのみのクエリで全件走査 (WHERE 1) になる事故を防止
+        raw_tokens = [t for t in re.split(r"[\s　、。,.?？!！/・%_＊*「」『』()（）\[\]【】\"'`]+", raw_q) if t]
+        long_tokens = [t for t in raw_tokens if len(t) >= 2]
+        tokens = long_tokens if long_tokens else raw_tokens
         if len(tokens) == 1 and len(tokens[0]) > 14 and syn_res["hits"]:
             search_words = [h["matched_in_query"] for h in syn_res["hits"]][:3]
         else:
@@ -283,6 +305,29 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
 
         primary_law_id = law_refs[0]["law_id"] if law_refs else None
         primary_article = law_refs[0].get("article") if law_refs else None
+
+        # 有効な検索語も法令解決も0件の場合は全件走査せず安全に空結果を返す
+        if not search_words and not primary_law_id:
+            empty_bucket = {
+                "available": True,
+                "total": 0,
+                "items": [],
+                "note": "query_too_short",
+            }
+            return {
+                "query": raw_q,
+                "query_too_short": True,
+                "synonyms_expanded": syn_res["hits"],
+                "laws_resolved": law_refs,
+                "egov_errors": [],
+                "results": {
+                    "law": [],
+                    "fsa_gl": dict(empty_bucket),
+                    "fsa_qa": dict(empty_bucket),
+                    "fsa_pc": dict(empty_bucket),
+                    "hanrei": dict(empty_bucket),
+                },
+            }
 
         async def _fsa() -> dict[str, Any]:
             if "fsa_pc" not in sources:
@@ -293,29 +338,15 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     "note": "source_excluded",
                 }
             use_kw = search_words if not (law_refs and len(tokens) <= 1) else None
-            r = await asyncio.to_thread(
-                svc.search_fsa_pc,
-                actor="ui_direct",
-                matter_id=matter_id,
-                session_id=session_id,
-                keywords=use_kw,
-                law_id=primary_law_id if not use_kw else None,
-                article=primary_article if not use_kw else None,
-                category=category,
-                outcome_tag=outcome_tag,
-                date_from=date_from,
-                limit=limit,
-                offset=offset,
-                sort=sort,
-            )
-            if r.get("available") and r.get("total", 0) == 0 and primary_law_id:
+            try:
                 r = await asyncio.to_thread(
                     svc.search_fsa_pc,
                     actor="ui_direct",
                     matter_id=matter_id,
                     session_id=session_id,
-                    law_id=primary_law_id,
-                    article=primary_article,
+                    keywords=use_kw,
+                    law_id=primary_law_id if not use_kw else None,
+                    article=primary_article if not use_kw else None,
                     category=category,
                     outcome_tag=outcome_tag,
                     date_from=date_from,
@@ -323,7 +354,30 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     offset=offset,
                     sort=sort,
                 )
-            return r
+                if r.get("available") and r.get("total", 0) == 0 and primary_law_id:
+                    r = await asyncio.to_thread(
+                        svc.search_fsa_pc,
+                        actor="ui_direct",
+                        matter_id=matter_id,
+                        session_id=session_id,
+                        law_id=primary_law_id,
+                        article=primary_article,
+                        category=category,
+                        outcome_tag=outcome_tag,
+                        date_from=date_from,
+                        limit=limit,
+                        offset=offset,
+                        sort=sort,
+                    )
+                return r
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "available": False,
+                    "total": 0,
+                    "items": [],
+                    "error": f"fsa_pc_error: {type(exc).__name__}",
+                    "note": f"DB読込エラー ({type(exc).__name__})",
+                }
 
         async def _hanrei() -> dict[str, Any]:
             if "hanrei" not in sources:
@@ -334,19 +388,28 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     "note": "source_excluded",
                 }
             use_kw = search_words if not (law_refs and len(tokens) <= 1) else None
-            return await asyncio.to_thread(
-                svc.search_hanrei,
-                actor="ui_direct",
-                matter_id=matter_id,
-                session_id=session_id,
-                keywords=use_kw,
-                law_id=primary_law_id if not use_kw else None,
-                article=primary_article if not use_kw else None,
-                date_from=date_from,
-                limit=limit,
-                offset=offset,
-                sort=sort,
-            )
+            try:
+                return await asyncio.to_thread(
+                    svc.search_hanrei,
+                    actor="ui_direct",
+                    matter_id=matter_id,
+                    session_id=session_id,
+                    keywords=use_kw,
+                    law_id=primary_law_id if not use_kw else None,
+                    article=primary_article if not use_kw else None,
+                    date_from=date_from,
+                    limit=limit,
+                    offset=offset,
+                    sort=sort,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "available": False,
+                    "total": 0,
+                    "items": [],
+                    "error": f"hanrei_error: {type(exc).__name__}",
+                    "note": f"DB読込エラー ({type(exc).__name__})",
+                }
 
         async def _laws() -> tuple[list[dict[str, Any]], list[str]]:
             if "law" not in sources or not law_refs:
@@ -354,13 +417,17 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             out: list[dict[str, Any]] = []
             egov_errs: list[str] = []
             for lr in law_refs[:3]:
-                res = await asyncio.to_thread(
-                    svc.egov.get_article,
-                    law_id=lr["law_id"],
-                    article=lr.get("article"),
-                    paragraph=lr.get("paragraph"),
-                    include_unenforced=True,
-                )
+                try:
+                    res = await asyncio.to_thread(
+                        svc.egov.get_article,
+                        law_id=lr["law_id"],
+                        article=lr.get("article"),
+                        paragraph=lr.get("paragraph"),
+                        include_unenforced=True,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    egov_errs.append(f"e-Gov取得エラー: {lr.get('title') or lr['law_id']} ({type(exc).__name__})")
+                    continue
                 if res.get("found"):
                     out.append(
                         {
@@ -387,31 +454,40 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     "note": "source_excluded",
                 }
             use_kw = search_words if not (law_refs and len(tokens) <= 1) else None
-            r = await asyncio.to_thread(
-                svc.search_fsa_gl,
-                actor="ui_direct",
-                matter_id=matter_id,
-                session_id=session_id,
-                keywords=use_kw,
-                law_id=primary_law_id if not use_kw else None,
-                article=primary_article if not use_kw else None,
-                limit=limit,
-                offset=offset,
-                sort=sort,
-            )
-            if r.get("available") and r.get("total", 0) == 0 and primary_law_id:
+            try:
                 r = await asyncio.to_thread(
                     svc.search_fsa_gl,
                     actor="ui_direct",
                     matter_id=matter_id,
                     session_id=session_id,
-                    law_id=primary_law_id,
-                    article=primary_article,
+                    keywords=use_kw,
+                    law_id=primary_law_id if not use_kw else None,
+                    article=primary_article if not use_kw else None,
                     limit=limit,
                     offset=offset,
                     sort=sort,
                 )
-            return r
+                if r.get("available") and r.get("total", 0) == 0 and primary_law_id:
+                    r = await asyncio.to_thread(
+                        svc.search_fsa_gl,
+                        actor="ui_direct",
+                        matter_id=matter_id,
+                        session_id=session_id,
+                        law_id=primary_law_id,
+                        article=primary_article,
+                        limit=limit,
+                        offset=offset,
+                        sort=sort,
+                    )
+                return r
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "available": False,
+                    "total": 0,
+                    "items": [],
+                    "error": f"fsa_gl_error: {type(exc).__name__}",
+                    "note": f"DB読込エラー ({type(exc).__name__})",
+                }
 
         async def _fsa_qa() -> dict[str, Any]:
             if "fsa_qa" not in sources:
@@ -422,31 +498,40 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     "note": "source_excluded",
                 }
             use_kw = search_words if not (law_refs and len(tokens) <= 1) else None
-            r = await asyncio.to_thread(
-                svc.search_fsa_qa,
-                actor="ui_direct",
-                matter_id=matter_id,
-                session_id=session_id,
-                keywords=use_kw,
-                law_id=primary_law_id if not use_kw else None,
-                article=primary_article if not use_kw else None,
-                limit=limit,
-                offset=offset,
-                sort=sort,
-            )
-            if r.get("available") and r.get("total", 0) == 0 and primary_law_id:
+            try:
                 r = await asyncio.to_thread(
                     svc.search_fsa_qa,
                     actor="ui_direct",
                     matter_id=matter_id,
                     session_id=session_id,
-                    law_id=primary_law_id,
-                    article=primary_article,
+                    keywords=use_kw,
+                    law_id=primary_law_id if not use_kw else None,
+                    article=primary_article if not use_kw else None,
                     limit=limit,
                     offset=offset,
                     sort=sort,
                 )
-            return r
+                if r.get("available") and r.get("total", 0) == 0 and primary_law_id:
+                    r = await asyncio.to_thread(
+                        svc.search_fsa_qa,
+                        actor="ui_direct",
+                        matter_id=matter_id,
+                        session_id=session_id,
+                        law_id=primary_law_id,
+                        article=primary_article,
+                        limit=limit,
+                        offset=offset,
+                        sort=sort,
+                    )
+                return r
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "available": False,
+                    "total": 0,
+                    "items": [],
+                    "error": f"fsa_qa_error: {type(exc).__name__}",
+                    "note": f"DB読込エラー ({type(exc).__name__})",
+                }
 
         (
             fsa_res,
@@ -471,11 +556,20 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
 
     @app.get("/api/status")
     async def api_status() -> dict[str, Any]:
+        async def _safe_cov(fn: Any, label: str) -> dict[str, Any]:
+            try:
+                return await asyncio.to_thread(fn)
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "available": False,
+                    "note": f"{label} 読込エラー ({type(exc).__name__})",
+                }
+
         fsa_cov, fsa_gl_cov, fsa_qa_cov, hanrei_cov = await asyncio.gather(
-            asyncio.to_thread(svc.fsa_pc.coverage),
-            asyncio.to_thread(svc.fsa_gl.coverage),
-            asyncio.to_thread(svc.fsa_qa.coverage),
-            asyncio.to_thread(svc.hanrei.coverage),
+            _safe_cov(svc.fsa_pc.coverage, "fsa_pc"),
+            _safe_cov(svc.fsa_gl.coverage, "fsa_gl"),
+            _safe_cov(svc.fsa_qa.coverage, "fsa_qa"),
+            _safe_cov(svc.hanrei.coverage, "hanrei"),
         )
         llm_probe = (
             await asyncio.to_thread(probe_local_openai_model, runtime_cfg.llm.api_base, 0.8)
@@ -502,13 +596,38 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 "fsa_qa": fsa_qa_cov,
                 "hanrei": hanrei_cov,
                 "egov": {
-                    "available": True,
+                    "available": len(svc.egov._by_id) > 0,
+                    "online": bool(runtime_cfg.egov.allow_network),
                     "laws_master_count": len(svc.egov._by_id),
                     "allow_network": runtime_cfg.egov.allow_network,
                 },
                 "synonyms_groups": len(svc.synonyms.groups),
             },
         }
+
+    @app.post("/api/auth/login")
+    async def auth_login(payload: dict[str, Any] | None = None) -> JSONResponse:
+        """H-D: LEGAL_AI_API_TOKEN 有効時に UI から HttpOnly Cookie セッションを発行する。"""
+        if not api_token:
+            return JSONResponse({"authenticated": True, "token_required": False})
+        supplied = str((payload or {}).get("token") or "").strip()
+        if not supplied or not hmac.compare_digest(supplied, api_token):
+            return JSONResponse({"detail": "invalid_token"}, status_code=401)
+        resp = JSONResponse({"authenticated": True, "token_required": True})
+        resp.set_cookie(
+            key="legal_ai_token",
+            value=api_token,
+            httponly=True,
+            samesite="strict",
+            path="/api",
+        )
+        return resp
+
+    @app.post("/api/auth/logout")
+    async def auth_logout() -> JSONResponse:
+        resp = JSONResponse({"authenticated": False})
+        resp.delete_cookie(key="legal_ai_token", path="/api")
+        return resp
 
     @app.get("/api/sessions")
     async def list_sessions(non_empty: bool = Query(default=False)) -> dict[str, Any]:
@@ -616,6 +735,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             cancelled = True
         job = session_jobs.pop(session_id, None)
         if job:
+            job["cancelled"] = True
             job["running"] = False
             for q in list(job.get("subscribers") or ()):
                 q.put_nowait(None)
@@ -629,6 +749,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             task.cancel()
         job = session_jobs.pop(session_id, None)
         if job:
+            job["cancelled"] = True
             job["running"] = False
             for q in list(job.get("subscribers") or ()):
                 q.put_nowait(None)
@@ -688,6 +809,18 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         if session_jobs.get(session_id, {}).get("running"):
             raise HTTPException(status_code=409, detail="session_already_running")
 
+        # HIGH-2: 同期的に session_jobs を予約してから await へ進む（並行POSTの競合・取りこぼしcancelを防止）
+        queue: asyncio.Queue[dict[str, str] | None] = asyncio.Queue()
+        job_state: dict[str, Any] = {
+            "running": True,
+            "cancelled": False,
+            "steps": {},
+            "thought_text": "",
+            "answer_text": "",
+            "subscribers": {queue},
+        }
+        session_jobs[session_id] = job_state
+
         rec = sessions[session_id]
         prior_messages = list(rec.messages)
         if not rec.messages:
@@ -703,17 +836,19 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         }
         rec.messages.append(user_msg)
         rec.updated_at = _now_iso()
-        await asyncio.to_thread(_persist_session, rec)
+        try:
+            await asyncio.to_thread(_persist_session, rec)
+        except Exception:
+            job_state["running"] = False
+            if session_jobs.get(session_id) is job_state:
+                session_jobs.pop(session_id, None)
+            raise
 
-        queue: asyncio.Queue[dict[str, str] | None] = asyncio.Queue()
-        job_state: dict[str, Any] = {
-            "running": True,
-            "steps": {},
-            "thought_text": "",
-            "answer_text": "",
-            "subscribers": {queue},
-        }
-        session_jobs[session_id] = job_state
+        if job_state.get("cancelled") or session_id in deleted_sessions:
+            job_state["running"] = False
+            if session_jobs.get(session_id) is job_state:
+                session_jobs.pop(session_id, None)
+            raise HTTPException(status_code=409, detail="session_cancelled")
 
         def _pack(event: str, payload: dict[str, Any]) -> dict[str, str]:
             return {"event": event, "data": json.dumps(payload, ensure_ascii=False)}
@@ -727,6 +862,8 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 job_state["thought_text"] += payload.get("delta") or ""
             elif event == "text_delta":
                 job_state["answer_text"] += payload.get("delta") or ""
+            elif event == "answer_reset":
+                job_state["answer_text"] = ""
             packed = _pack(event, payload)
             for sub_q in list(job_state["subscribers"]):
                 await sub_q.put(packed)
@@ -831,6 +968,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                                         "label": ev["label"],
                                     },
                                 )
+                            elif ev_type == "answer_reset":
+                                text_buf.clear()
+                                await _emit("answer_reset", {})
                             elif ev_type == "result":
                                 if thought_buf:
                                     await _emit(
@@ -1000,9 +1140,17 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         )
                         up = f" ※未施行改正 {it['upcoming_count']}件あり" if it.get("upcoming_count") else ""
                         lines.append(f"- **{it['title']}**（施行日: {it.get('as_of') or '?'}{up}） `[{it['uri']}]`")
+                elif egov_errors:
+                    lines.append("\n#### 1. 関連法令（e-Gov 法令API v2）")
+                for egov_err in egov_errors:
+                    lines.append(f"- ※取得エラー: {egov_err}")
 
                 fsa_gl_shown = (fsa_gl_res.get("items") or [])[:15]
-                if fsa_gl_avail and fsa_gl_shown:
+                if not fsa_gl_avail:
+                    lines.append(
+                        f"\n#### 2. 監督指針・ガイドライン\n- データベース未接続（{fsa_gl_res.get('note', '未配置')}）"
+                    )
+                elif fsa_gl_shown:
                     lines.append(
                         f"\n#### 2. 監督指針・ガイドライン（全 {fsa_gl_res['total']} 件ヒット / 1〜{len(fsa_gl_shown)} 件表示）"
                     )
@@ -1017,7 +1165,11 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         lines.append(f"- **{idx}. {it['title']}** `[{it['uri']}]`\n  > {it['snippet'][:180]}…")
 
                 fsa_qa_shown = (fsa_qa_res.get("items") or [])[:15]
-                if fsa_qa_avail and fsa_qa_shown:
+                if not fsa_qa_avail:
+                    lines.append(
+                        f"\n#### 3. 金融庁公式Q&A / FAQ\n- データベース未接続（{fsa_qa_res.get('note', '未配置')}）"
+                    )
+                elif fsa_qa_shown:
                     lines.append(
                         f"\n#### 3. 金融庁公式Q&A / FAQ（全 {fsa_qa_res['total']} 件ヒット / 1〜{len(fsa_qa_shown)} 件表示）"
                     )
@@ -1073,24 +1225,55 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         )
                         lines.append(f"- **{idx}. {it['title']}** `[{it['uri']}]`\n  > {it['snippet']}…")
 
-                # N-3: Direct search status strictly reflects e-Gov outage & zero-hit reality
-                if egov_errors:
+                # HIGH-6 & H-A: DB障害・未接続ソース・未検索を誠実に集計し、未接続があるのに no_hits/passed と誤認させない
+                query_too_short = bool(q_res.get("query_too_short"))
+                if query_too_short:
+                    lines = [
+                        f"### 未検索：`{req.message[:120]}`",
+                        "- 検索語が記号のみまたは短すぎるため検索を実行しませんでした。具体的なキーワードや法令名を入力してください。",
+                    ]
+
+                source_errors: list[str] = list(egov_errors)
+                unavailable_notes: list[str] = []
+                for label_jp, bucket, avail in (
+                    ("監督指針DB", fsa_gl_res, fsa_gl_avail),
+                    ("金融庁公式Q&A DB", fsa_qa_res, fsa_qa_avail),
+                    ("金融庁パブコメDB", fsa_res, fsa_avail),
+                    ("判例DB", hanrei_res, hanrei_avail),
+                ):
+                    if bucket.get("error"):
+                        source_errors.append(f"{label_jp}: {bucket.get('note') or bucket.get('error')}")
+                    elif not avail:
+                        unavailable_notes.append(f"{label_jp}: 未接続（{bucket.get('note') or '未配置'}）")
+
+                any_local_avail = any((fsa_gl_avail, fsa_qa_avail, fsa_avail, hanrei_avail))
+                if query_too_short:
+                    direct_gate_status = "query_too_short"
+                elif source_errors or (not any_local_avail and not citations):
                     direct_gate_status = "verification_unavailable"
+                elif unavailable_notes:
+                    direct_gate_status = "partial"
                 elif citations:
                     direct_gate_status = "passed"
                 else:
                     direct_gate_status = "no_hits"
 
+                all_direct_warnings = source_errors + unavailable_notes
+                step_gate_label = (
+                    "検索語不足のため未検索"
+                    if query_too_short
+                    else (
+                        f"一部ソース未接続・エラー（確認済URI {len(citations)}件）"
+                        if all_direct_warnings
+                        else f"引用チェック完了（実在URI {len(citations)}件）"
+                    )
+                )
                 await _emit(
                     "step_update",
                     {
                         "step": "gate1",
-                        "status": "warning" if egov_errors else "done",
-                        "label": (
-                            f"引用チェック完了（実在URI {len(citations)}件）"
-                            if not egov_errors
-                            else f"一部照合エラー（確認済URI {len(citations)}件）"
-                        ),
+                        "status": "warning" if (all_direct_warnings or query_too_short) else "done",
+                        "label": step_gate_label,
                     },
                 )
 
@@ -1101,9 +1284,10 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     "mode": "direct",
                     "citations": citations,
                     "gate_status": direct_gate_status,
-                    "gate_errors": egov_errors,
+                    "gate_errors": all_direct_warnings,
                     "direct_results": {
                         "query": req.message,
+                        "query_too_short": query_too_short,
                         "sort": active_sort,
                         "synonyms_expanded": syn_hits,
                         "law": law_items,
@@ -1113,7 +1297,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         "fsa_pc": fsa_items_shown,
                         "hanrei": hanrei_items_shown,
                         "fsa_gl_available": fsa_gl_avail,
+                        "fsa_gl_note": fsa_gl_res.get("note", ""),
                         "fsa_qa_available": fsa_qa_avail,
+                        "fsa_qa_note": fsa_qa_res.get("note", ""),
                         "fsa_available": fsa_avail,
                         "fsa_note": fsa_res.get("note", ""),
                         "hanrei_available": hanrei_avail,
@@ -1124,9 +1310,11 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         "sort": active_sort,
                         "egov_errors": egov_errors,
                         "fsa_gl_available": fsa_gl_avail,
+                        "fsa_gl_note": fsa_gl_res.get("note", ""),
                         "fsa_gl_total": fsa_gl_res.get("total", 0),
                         "fsa_gl_shown": len(fsa_gl_shown),
                         "fsa_qa_available": fsa_qa_avail,
+                        "fsa_qa_note": fsa_qa_res.get("note", ""),
                         "fsa_qa_total": fsa_qa_res.get("total", 0),
                         "fsa_qa_shown": len(fsa_qa_shown),
                         "fsa_available": fsa_avail,
@@ -1155,10 +1343,27 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                await _emit(
-                    "error",
-                    {"detail": f"内部エラーが発生しました ({type(exc).__name__}): {str(exc)[:200]}"},
-                )
+                err_text = f"内部エラーが発生しました ({type(exc).__name__}): {str(exc)[:200]}"
+                if session_id not in deleted_sessions:
+                    err_msg = {
+                        "role": "assistant",
+                        "text": err_text,
+                        "at": _now_iso(),
+                        "mode": req.mode,
+                        "citations": [],
+                        "gate_status": "verification_unavailable",
+                        "gate_errors": [err_text],
+                    }
+                    rec.messages.append(err_msg)
+                    rec.updated_at = _now_iso()
+                    try:
+                        await asyncio.to_thread(_persist_session, rec)
+                    except Exception as persist_exc:  # noqa: BLE001
+                        print(
+                            f"[bff] failed to persist error message for {session_id}: {persist_exc}",
+                            file=sys.stderr,
+                        )
+                await _emit("error", {"detail": err_text})
                 await _emit("done", {"ok": False})
             finally:
                 job_state["running"] = False
@@ -1255,6 +1460,14 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8088)
     args = parser.parse_args()
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        cfg_check = load_config()
+        if not cfg_check.server.api_token:
+            print(
+                f"[SECURITY WARNING] Binding to non-loopback host {args.host}:{args.port} without LEGAL_AI_API_TOKEN. "
+                "Ensure access is restricted at the network layer (e.g. Tailscale ACL / firewall).",
+                file=sys.stderr,
+            )
     uvicorn.run(
         "legal_ai.bff.main:create_app",
         factory=True,

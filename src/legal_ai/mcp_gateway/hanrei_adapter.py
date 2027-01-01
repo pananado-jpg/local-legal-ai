@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import pathlib
-import re
 import sqlite3
-import unicodedata
+from contextlib import AbstractContextManager
 from typing import Any
 
-
-def _squash(s: str) -> str:
-    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", s or ""))
-
+from .query_utils import (
+    normalize_article_filter,
+    normalize_keywords,
+    open_ro_sqlite,
+    safe_external_url,
+    sanitize_text_input,
+    squash,
+)
 
 DIVISION_LABELS: dict[str, str] = {
     "civil": "民事",
@@ -30,10 +33,8 @@ class HanreiAdapter:
     def available(self) -> bool:
         return self.db_path.exists() and self.db_path.stat().st_size > 0
 
-    def _connect(self) -> sqlite3.Connection:
-        con = sqlite3.connect(f"file:{self.db_path.as_posix()}?mode=ro", uri=True)
-        con.row_factory = sqlite3.Row
-        return con
+    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        return open_ro_sqlite(self.db_path)
 
     def _check_v03(self, con: sqlite3.Connection) -> bool:
         if self._has_v03_cols is None:
@@ -85,50 +86,55 @@ class HanreiAdapter:
                 "coverage_note": "hanrei.sqlite 未配置",
             }
 
-        where: list[str] = []
-        args: list[Any] = []
-        short_words: list[str] = []
-        clean_words = [_squash(w) for w in (keywords or []) if _squash(w)]
+        kw_clauses: list[str] = []
+        kw_args: list[Any] = []
+        filter_where: list[str] = []
+        filter_args: list[Any] = []
+        clean_words = [squash(w) for w in normalize_keywords(keywords) if squash(w)]
 
         for w in sorted(clean_words, key=len, reverse=True):
             if len(w) >= 3:
-                where.append(
+                kw_clauses.append(
                     "d.hanrei_id IN (SELECT hanrei_id FROM paragraph WHERE rowid IN (SELECT rowid FROM paragraph_fts WHERE paragraph_fts MATCH ?))"
                 )
-                args.append('"' + w.replace('"', '""') + '"')
+                kw_args.append('"' + w.replace('"', '""') + '"')
             else:
-                short_words.append(w)
+                kw_clauses.append(
+                    "EXISTS (SELECT 1 FROM paragraph p WHERE p.hanrei_id = d.hanrei_id AND instr(p.text_norm, ?))"
+                )
+                kw_args.append(w)
 
         if court:
-            where.append('(c.level = ? OR instr(replace(c.name, " ", ""), ?))')
-            args.extend([court, _squash(court)])
+            clean_court = sanitize_text_input(court)
+            filter_where.append('(c.level = ? OR instr(replace(c.name, " ", ""), ?))')
+            filter_args.extend([clean_court, squash(clean_court)])
         if collection:
-            where.append("d.hanrei_id IN (SELECT hanrei_id FROM collection WHERE name = ?)")
-            args.append(collection)
+            filter_where.append("d.hanrei_id IN (SELECT hanrei_id FROM collection WHERE name = ?)")
+            filter_args.append(sanitize_text_input(collection))
         if law_id:
-            if article:
-                art_jp = article.replace("_", "の").replace("-", "の")
-                where.append("d.hanrei_id IN (SELECT hanrei_id FROM statute_ref WHERE law_id = ? AND article = ?)")
-                args.extend([law_id, art_jp])
+            clean_lid = sanitize_text_input(law_id)
+            art_jp = normalize_article_filter(article)
+            if art_jp:
+                filter_where.append(
+                    "d.hanrei_id IN (SELECT hanrei_id FROM statute_ref WHERE law_id = ? AND (article = ? OR article LIKE ?))"
+                )
+                filter_args.extend([clean_lid, art_jp, f"{art_jp}の%"])
             else:
-                where.append("d.hanrei_id IN (SELECT hanrei_id FROM statute_ref WHERE law_id = ?)")
-                args.append(law_id)
+                filter_where.append("d.hanrei_id IN (SELECT hanrei_id FROM statute_ref WHERE law_id = ?)")
+                filter_args.append(clean_lid)
         if date_from:
-            where.append("d.decided_on >= ?")
-            args.append(date_from)
+            filter_where.append("d.decided_on >= ?")
+            filter_args.append(sanitize_text_input(date_from))
         if date_to:
-            where.append("d.decided_on <= ?")
-            args.append(date_to)
-        for w in short_words:
-            where.append("EXISTS (SELECT 1 FROM paragraph p WHERE p.hanrei_id = d.hanrei_id AND instr(p.text_norm, ?))")
-            args.append(w)
+            filter_where.append("d.decided_on <= ?")
+            filter_args.append(sanitize_text_input(date_to))
 
-        q_from = " FROM decision d JOIN court c USING (court_id) WHERE " + (" AND ".join(where) or "1")
         order_sql = (
             "d.decided_on ASC"
             if sort == "oldest"
             else ("d.decided_on DESC" if sort == "newest" else '(c.level = "最高裁") DESC, d.decided_on DESC')
         )
+        match_mode = "and"
         with self._connect() as con:
             has_v03 = self._check_v03(con)
             if division and has_v03:
@@ -138,13 +144,26 @@ class HanreiAdapter:
                     "行政": "admin",
                     "その他": "other",
                 }
-                div_val = div_map.get(division, division)
-                where.append("d.division = ?")
-                args.append(div_val)
-                q_from = " FROM decision d JOIN court c USING (court_id) WHERE " + (" AND ".join(where) or "1")
+                div_val = div_map.get(division, sanitize_text_input(division))
+                filter_where.append("d.division = ?")
+                filter_args.append(div_val)
+
+            where = list(kw_clauses) + filter_where
+            args: list[Any] = list(kw_args) + filter_args
+            q_from = " FROM decision d JOIN court c USING (court_id) WHERE " + (" AND ".join(where) or "1")
 
             sel_extra = ", d.division, d.case_type" if has_v03 else ""
             total = con.execute("SELECT count(*)" + q_from, args).fetchone()[0]
+            if total == 0 and len(kw_clauses) >= 2:
+                where_or = ["(" + " OR ".join(kw_clauses) + ")"] + filter_where
+                args_or = list(kw_args) + filter_args
+                q_from_or = " FROM decision d JOIN court c USING (court_id) WHERE " + " AND ".join(where_or)
+                t_or = con.execute("SELECT count(*)" + q_from_or, args_or).fetchone()[0]
+                if t_or > 0:
+                    q_from = q_from_or
+                    args = args_or
+                    total = t_or
+                    match_mode = "or_fallback"
             rows = con.execute(
                 "SELECT d.hanrei_id, d.short_name, c.name AS court_name, c.level, d.decided_on, d.title, d.result, d.text_method"
                 + sel_extra
@@ -223,6 +242,10 @@ class HanreiAdapter:
             return {
                 "available": True,
                 "total": total,
+                "offset": offset,
+                "limit": limit,
+                "has_more": (offset + len(items)) < total,
+                "match_mode": match_mode,
                 "items": items,
                 "related_laws": related_laws,
                 "coverage_note": cov_note,
@@ -237,10 +260,11 @@ class HanreiAdapter:
                 (hanrei_id,),
             ).fetchone()
             if sf and sf["url"]:
-                url = sf["url"]
-                if page_from and url.lower().endswith(".pdf"):
-                    url = f"{url}#page={page_from}"
-                meta["source_url"] = url
+                url = safe_external_url(sf["url"])
+                if url:
+                    if page_from and url.lower().endswith(".pdf"):
+                        url = f"{url}#page={page_from}"
+                    meta["source_url"] = url
         except sqlite3.OperationalError:
             pass
         try:
@@ -255,11 +279,31 @@ class HanreiAdapter:
                 meta["case_numbers"] = cns
         except sqlite3.OperationalError:
             pass
+        try:
+            srs = [
+                {
+                    "law_id": sr["law_id"],
+                    "law_title": sr["law_title"],
+                    "article": sr["article"],
+                }
+                for sr in con.execute(
+                    "SELECT law_id, law_title, article FROM statute_ref WHERE hanrei_id = ? AND law_id IS NOT NULL LIMIT 15",
+                    (hanrei_id,),
+                ).fetchall()
+            ]
+            if srs:
+                meta["statute_refs"] = srs
+        except sqlite3.OperationalError:
+            pass
         return meta
 
     def get_text(self, hanrei_id: str, para_seq: int | None = None, window: int = 1) -> dict[str, Any]:
         if not self.available:
-            return {"found": False, "error": "hanrei_db_unavailable"}
+            return {
+                "found": False,
+                "error": "hanrei_db_unavailable",
+                "error_kind": "db_unavailable",
+            }
         with self._connect() as con:
             has_v03 = self._check_v03(con)
             sel_extra = ", d.division, d.case_type" if has_v03 else ""
@@ -270,7 +314,11 @@ class HanreiAdapter:
                 (hanrei_id,),
             ).fetchone()
             if not d:
-                return {"found": False, "error": f"hanrei_id_{hanrei_id}_not_found"}
+                return {
+                    "found": False,
+                    "error": f"hanrei_id_{hanrei_id}_not_found",
+                    "error_kind": "not_found",
+                }
 
             div_label = DIVISION_LABELS.get(d["division"], d["division"]) if has_v03 else None
             base_meta = {

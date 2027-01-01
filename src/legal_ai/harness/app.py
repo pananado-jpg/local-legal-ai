@@ -249,15 +249,18 @@ class LegalAiApp:
                     "status": step_status,
                     "label": f"{base_label}：{short_note}",
                 }
+                if author == "CitationGate1" and "再執筆" in short_note:
+                    yield {"type": "answer_reset"}
 
         updated = await self.session_service.get_session(
             app_name="legal-ai-runtime", user_id=user_id, session_id=session_id
         )
         state = dict(updated.state) if updated else {}
+        resolved_final = str(state.get("artifact:final_answer") or "").strip() or final_text
         yield {
             "type": "result",
             "data": {
-                "final_text": final_text,
+                "final_text": resolved_final,
                 "thought_text": "".join(thought_chunks).strip(),
                 "gate_status": state.get("gate:status"),
                 "research_packet": state.get("artifact:research_packet"),

@@ -18,22 +18,35 @@ from typing import Any
 
 KNOWN_SCHEMES: frozenset[str] = frozenset({"law", "fsa_pc", "fsa_gl", "fsa_qa", "hanrei"})
 
-# Bracketed URI pattern (supports [...], 【...】, case-insensitive schemes, and balanced parens like #III-3-3(1))
-ANY_BRACKET_URI_RE = re.compile(r"[\[\【]\s*([A-Za-z][A-Za-z0-9_]{1,15}:[^\]\】\s`」>]+)\s*[\]\】]")
-KNOWN_URI_RE = re.compile(r"(?i)(?:law|fsa_pc|fsa_gl|fsa_qa|hanrei):[^\]\】\s`\)）」>,、。]+")
+# Bracketed URI pattern: supports [...], 【...】, case-insensitive schemes, and commas/spaces separating multiple URIs
+ANY_BRACKET_URI_RE = re.compile(r"[\[\【]\s*([A-Za-z][A-Za-z0-9_]{1,15}:[^\]\】\s,`」>]+)\s*[\]\】]")
+# Bare known-scheme URI pattern: stops cleanly before punctuation, commas, and Japanese particles (H-3)
+KNOWN_URI_RE = re.compile(r"(?i)(?:law|fsa_pc|fsa_gl|fsa_qa|hanrei):[A-Za-z0-9_@.#:\-~の]+")
+_MERMAID_FENCE_RE = re.compile(r"```(?:mermaid|mmd)[^\n]*\n[\s\S]*?```", re.IGNORECASE)
+
+
+def _strip_trailing_japanese_no(tok: str) -> str:
+    """Bare URI の末尾に助詞「の」が付いた場合（例: fsa_gl:city#III-1-2の規定）を安全に削る。"""
+    # Keep internal `の` like `kaiji_gl#23の10-1`, strip ONLY trailing bare `の`
+    return tok.rstrip(".,、。の")
 
 
 def extract_uri_candidates(text: str) -> list[str]:
-    """Extract both bracketed (any scheme, any bracket/case) and bare known-scheme URI candidates."""
+    """Extract both bracketed (any scheme, any bracket/case) and bare known-scheme URI candidates.
+    R2-10: Exclude ONLY Mermaid fenced blocks from unknown-scheme bracket matching (so `A[SPC:発行体]` does not false-positive),
+    while ALWAYS scanning general code blocks AND known-scheme URIs everywhere (including inside Mermaid blocks).
+    """
+    raw_src = text or ""
+    without_mermaid = _MERMAID_FENCE_RE.sub(" ", raw_src)
     out: list[str] = []
     seen: set[str] = set()
-    for raw in ANY_BRACKET_URI_RE.findall(text or ""):
-        cleaned = raw.strip().rstrip(".,、。")
+    for raw in ANY_BRACKET_URI_RE.findall(without_mermaid):
+        cleaned = _strip_trailing_japanese_no(raw.strip())
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
             out.append(cleaned)
-    for raw in KNOWN_URI_RE.findall(text or ""):
-        cleaned = raw.strip().rstrip(".,、。")
+    for raw in KNOWN_URI_RE.findall(raw_src):
+        cleaned = _strip_trailing_japanese_no(raw.strip())
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
             out.append(cleaned)
@@ -88,7 +101,7 @@ def parse_unified_uri(uri: str, allowed_schemes: frozenset[str] | set[str] | Non
         return {"scheme": "fsa_pc", "supported": True, "qa_id": m.group(1)}
 
     if scheme == "fsa_gl":
-        m = re.fullmatch(r"([a-z0-9_]+)#([A-Za-z0-9_.\-~]+)", rest)
+        m = re.fullmatch(r"([a-z0-9_]+)#([A-Za-z0-9_.\-~の]+)", rest)
         if not m:
             return {"scheme": "invalid", "supported": False, "raw": u}
         return {

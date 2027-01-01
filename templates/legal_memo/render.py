@@ -43,7 +43,7 @@ MUTED = RGBColor(0x57, 0x60, 0x6A)
 WHITE = RGBColor(0xFF, 0xFF, 0xFF)
 
 _INLINE_BRACKET_URI_RE = re.compile(
-    r"(?:\[|【)\s*((?:law|fsa_gl|fsa_qa|fsa_pc|hanrei):[^\]】\s,`」>]+)\s*(?:\]|】)",
+    r"(?:\[|【)\s*((?:law|fsa_gl|fsa_qa|fsa_pc|reg_news|hanrei):[^\]】\s,`」>]+)\s*(?:\]|】)",
     re.IGNORECASE,
 )
 _KNOWN_URI_BODY = KNOWN_URI_RE.pattern.removeprefix("(?i)")
@@ -55,7 +55,7 @@ _LEADING_NUM_RE = re.compile(
     r"^(?:[0-9０-９]+[\.\．、\)）]\s*|\([0-9a-zA-ZivxlcdmIVXLCDM]+\)\s*|（[0-9a-zA-ZivxlcdmIVXLCDM]+）\s*)"
 )
 _INTERNAL_ID_SUFFIX_RE = re.compile(
-    r"\s*[\(（](?:(?:P\d+#Q\d+)|(?:H\d+(?:#\d+)?)|(?:(?:law|fsa_gl|fsa_qa|fsa_pc|hanrei):[^\)）]+))[\)）]\s*$",
+    r"\s*[\(（](?:(?:P\d+#Q\d+)|(?:H\d+(?:#\d+)?)|(?:(?:law|fsa_gl|fsa_qa|fsa_pc|reg_news|hanrei):[^\)）]+))[\)）]\s*$",
     re.IGNORECASE,
 )
 
@@ -139,9 +139,7 @@ def _style_run(
     rfonts.set(qn("w:cs"), font_name)
 
 
-def _set_cell_margins(
-    cell: Any, top: int = 80, bottom: int = 80, left: int = 120, right: int = 120
-) -> None:
+def _set_cell_margins(cell: Any, top: int = 80, bottom: int = 80, left: int = 120, right: int = 120) -> None:
     tc_pr = cell._tc.get_or_add_tcPr()
     tc_mar = OxmlElement("w:tcMar")
     for side, val in (
@@ -159,16 +157,10 @@ def _set_cell_margins(
 
 def _set_cell_shading(cell: Any, fill_hex: str) -> None:
     tc_pr = cell._tc.get_or_add_tcPr()
-    tc_pr.append(
-        parse_xml(
-            f'<w:shd {nsdecls("w")} w:val="clear" w:color="auto" w:fill="{fill_hex}"/>'
-        )
-    )
+    tc_pr.append(parse_xml(f'<w:shd {nsdecls("w")} w:val="clear" w:color="auto" w:fill="{fill_hex}"/>'))
 
 
-def _set_paragraph_bottom_border(
-    paragraph: Any, color_hex: str = "C5D1DF", size_eighths: int = 6
-) -> None:
+def _set_paragraph_bottom_border(paragraph: Any, color_hex: str = "C5D1DF", size_eighths: int = 6) -> None:
     ppr = paragraph._p.get_or_add_pPr()
     pbdr = parse_xml(
         f"<w:pBdr {nsdecls('w')}>"
@@ -336,6 +328,13 @@ def _format_footnote_text(
                 tail = f"（{as_of}{pg}）" if (as_of or pg) else ""
                 meta["title"] = title
                 parts.append(f"金融庁パブコメ回答「{title}」{tail}")
+            elif src_type == "reg_news":
+                site_name = str(doc.get("site_name") or "").strip()
+                title = _strip_internal_ids(str(doc.get("title") or "")) or "公表資料"
+                as_of = f"（公表日：{doc['as_of']}）" if doc.get("as_of") else ""
+                label = f"{site_name}「{title}」" if site_name else f"「{title}」"
+                meta["title"] = label
+                parts.append(f"{label}{as_of}")
             elif src_type == "hanrei":
                 title = _strip_internal_ids(str(doc.get("title") or "")) or "裁判例"
                 as_of = f"言渡日：{doc['as_of']}" if doc.get("as_of") else ""
@@ -484,9 +483,7 @@ def render_docx(
     meta_tbl = doc.add_table(rows=3, cols=2)
     meta_tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
     meta_tbl.autofit = False
-    _set_table_borders(
-        meta_tbl, outer_color="1B365D", inner_color="D8DEE4", horizontal_only=True
-    )
+    _set_table_borders(meta_tbl, outer_color="1B365D", inner_color="D8DEE4", horizontal_only=True)
     meta_rows = [
         ("To", memo.to),
         ("From", memo.from_),
@@ -606,14 +603,8 @@ def render_docx(
                         pc = cell.paragraphs[0]
                         pc.paragraph_format.space_before = Pt(0)
                         pc.paragraph_format.space_after = Pt(0)
-                        h_txt = (
-                            sanitize_xml_text(sec.table.headers[c_i])
-                            if c_i < len(sec.table.headers)
-                            else ""
-                        )
-                        _style_run(
-                            pc.add_run(h_txt), size_pt=9.5, bold=True, color=WHITE
-                        )
+                        h_txt = sanitize_xml_text(sec.table.headers[c_i]) if c_i < len(sec.table.headers) else ""
+                        _style_run(pc.add_run(h_txt), size_pt=9.5, bold=True, color=WHITE)
                     md_lines.append("| " + " | ".join(sec.table.headers[:ncols]) + " |")
                     md_lines.append("| " + " | ".join(["---"] * ncols) + " |")
                     r_ptr = 1
@@ -627,19 +618,10 @@ def render_docx(
                         pc.paragraph_format.space_before = Pt(0)
                         pc.paragraph_format.space_after = Pt(0)
                         pc.paragraph_format.line_spacing = 1.25
-                        val_txt = (
-                            sanitize_xml_text(str(r_vals[c_i]))
-                            if c_i < len(r_vals)
-                            else ""
-                        )
+                        val_txt = sanitize_xml_text(str(r_vals[c_i])) if c_i < len(r_vals) else ""
                         _style_run(pc.add_run(val_txt), size_pt=9.5, color=INK)
                     md_lines.append(
-                        "| "
-                        + " | ".join(
-                            str(r_vals[c_i]) if c_i < len(r_vals) else ""
-                            for c_i in range(ncols)
-                        )
-                        + " |"
+                        "| " + " | ".join(str(r_vals[c_i]) if c_i < len(r_vals) else "" for c_i in range(ncols)) + " |"
                     )
                 p_sp = doc.add_paragraph()
                 p_sp.paragraph_format.space_before = Pt(0)
@@ -648,9 +630,7 @@ def render_docx(
 
     def _render_sections(sections: list[MemoSection], depth: int = 0) -> None:
         st_idx = min(depth, len(level_styles) - 1)
-        f_sz, h_left, h_hang, b_left, sp_before, h_color, has_border = level_styles[
-            st_idx
-        ]
+        f_sz, h_left, h_hang, b_left, sp_before, h_color, has_border = level_styles[st_idx]
 
         for idx, sec in enumerate(sections, 1):
             marker = _level_marker(depth, idx)
@@ -664,9 +644,7 @@ def render_docx(
             pf.space_before = Pt(sp_before)
             pf.space_after = Pt(4 if depth == 0 else 3)
             pf.keep_with_next = True
-            _style_run(
-                p_h.add_run(f"{marker} "), size_pt=f_sz, bold=True, color=h_color
-            )
+            _style_run(p_h.add_run(f"{marker} "), size_pt=f_sz, bold=True, color=h_color)
             _style_run(
                 p_h.add_run(sanitize_xml_text(clean_head)),
                 size_pt=f_sz,
@@ -729,9 +707,7 @@ def render_docx(
             p_m.paragraph_format.left_indent = Pt(18)
             p_m.paragraph_format.first_line_indent = Pt(-12)
             p_m.paragraph_format.space_after = Pt(3)
-            _style_run(
-                p_m.add_run(f"・{sanitize_xml_text(item)}"), size_pt=9.5, color=MUTED
-            )
+            _style_run(p_m.add_run(f"・{sanitize_xml_text(item)}"), size_pt=9.5, color=MUTED)
             md_lines.append(f"- {item}")
         md_lines.append("")
 
@@ -740,11 +716,7 @@ def render_docx(
         md_lines.append("### 脚注（引用文献・条文引用）")
         md_lines.append("")
         for fn in footnotes_log:
-            url_md = (
-                f" [{fn['source_url']}]({fn['source_url']})"
-                if fn.get("source_url")
-                else ""
-            )
+            url_md = f" [{fn['source_url']}]({fn['source_url']})" if fn.get("source_url") else ""
             md_lines.append(f"{fn['index']}. {fn['citation_text']}{url_md}")
 
     fn_mgr.save_with_footnotes(doc, output_docx)

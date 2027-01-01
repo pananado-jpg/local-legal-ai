@@ -100,7 +100,16 @@ _CSP_HEADER = (
 
 class QuickSearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=4000)
-    sources: list[str] = Field(default_factory=lambda: ["law", "fsa_gl", "fsa_qa", "fsa_pc", "hanrei"])
+    sources: list[str] = Field(
+        default_factory=lambda: [
+            "law",
+            "fsa_gl",
+            "fsa_qa",
+            "fsa_pc",
+            "reg_news",
+            "hanrei",
+        ]
+    )
     category: str | None = None
     outcome_tag: str | None = None
     date_from: str | None = None
@@ -520,6 +529,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     "fsa_gl": dict(empty_bucket),
                     "fsa_qa": dict(empty_bucket),
                     "fsa_pc": dict(empty_bucket),
+                    "reg_news": dict(empty_bucket),
                     "hanrei": dict(empty_bucket),
                 },
             }
@@ -728,13 +738,46 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     "note": f"DB読込エラー ({type(exc).__name__})",
                 }
 
+        async def _reg_news() -> dict[str, Any]:
+            if "reg_news" not in sources:
+                return {
+                    "available": False,
+                    "total": 0,
+                    "items": [],
+                    "note": "source_excluded",
+                }
+            use_kw = search_words if search_words else None
+            if not use_kw and law_refs:
+                use_kw = [law_refs[0]["title"]]
+            try:
+                return await asyncio.to_thread(
+                    svc.search_reg_news,
+                    actor="ui_direct",
+                    matter_id=matter_id,
+                    session_id=session_id,
+                    keywords=use_kw,
+                    date_from=date_from,
+                    limit=limit,
+                    offset=offset,
+                    sort=sort,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "available": False,
+                    "total": 0,
+                    "items": [],
+                    "error": f"reg_news_error: {type(exc).__name__}",
+                    "note": f"DB読込エラー ({type(exc).__name__})",
+                }
+
         (
             fsa_res,
             fsa_gl_res,
             fsa_qa_res,
+            reg_news_res,
             hanrei_res,
             (law_items, egov_errors),
-        ) = await asyncio.gather(_fsa(), _fsa_gl(), _fsa_qa(), _hanrei(), _laws())
+        ) = await asyncio.gather(_fsa(), _fsa_gl(), _fsa_qa(), _reg_news(), _hanrei(), _laws())
         return {
             "query": raw_q,
             "synonyms_expanded": syn_res["hits"],
@@ -745,6 +788,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 "fsa_gl": fsa_gl_res,
                 "fsa_qa": fsa_qa_res,
                 "fsa_pc": fsa_res,
+                "reg_news": reg_news_res,
                 "hanrei": hanrei_res,
             },
         }
@@ -760,10 +804,17 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     "note": f"{label} 読込エラー ({type(exc).__name__})",
                 }
 
-        fsa_cov, fsa_gl_cov, fsa_qa_cov, hanrei_cov = await asyncio.gather(
+        (
+            fsa_cov,
+            fsa_gl_cov,
+            fsa_qa_cov,
+            reg_news_cov,
+            hanrei_cov,
+        ) = await asyncio.gather(
             _safe_cov(svc.fsa_pc.coverage, "fsa_pc"),
             _safe_cov(svc.fsa_gl.coverage, "fsa_gl"),
             _safe_cov(svc.fsa_qa.coverage, "fsa_qa"),
+            _safe_cov(svc.reg_news.coverage, "reg_news"),
             _safe_cov(svc.hanrei.coverage, "hanrei"),
         )
         llm_probe = (
@@ -789,6 +840,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 "fsa_pc": fsa_cov,
                 "fsa_gl": fsa_gl_cov,
                 "fsa_qa": fsa_qa_cov,
+                "reg_news": reg_news_cov,
                 "hanrei": hanrei_cov,
                 "egov": {
                     "available": len(svc.egov._by_id) > 0,
@@ -1732,7 +1784,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 active_sort = req.sort if req.sort in ("relevance", "newest", "oldest") else "relevance"
                 q_res = await _run_quick_search(
                     query=req.message,
-                    sources=["law", "fsa_gl", "fsa_qa", "fsa_pc", "hanrei"],
+                    sources=["law", "fsa_gl", "fsa_qa", "fsa_pc", "reg_news", "hanrei"],
                     limit=15,
                     offset=0,
                     sort=active_sort,
@@ -1764,10 +1816,12 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 fsa_gl_res = q_res["results"]["fsa_gl"]
                 fsa_qa_res = q_res["results"]["fsa_qa"]
                 fsa_res = q_res["results"]["fsa_pc"]
+                reg_news_res = q_res["results"]["reg_news"]
                 hanrei_res = q_res["results"]["hanrei"]
                 fsa_gl_avail = bool(fsa_gl_res.get("available"))
                 fsa_qa_avail = bool(fsa_qa_res.get("available"))
                 fsa_avail = bool(fsa_res.get("available"))
+                reg_news_avail = bool(reg_news_res.get("available"))
                 hanrei_avail = bool(hanrei_res.get("available"))
 
                 await _emit(
@@ -1781,6 +1835,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                             + f" / 監督指針 {fsa_gl_res.get('total', 0) if fsa_gl_avail else '未接続'}"
                             + f" / 公式Q&A {fsa_qa_res.get('total', 0) if fsa_qa_avail else '未接続'}"
                             + f" / パブコメ {fsa_res.get('total', 0) if fsa_avail else '未接続'}"
+                            + f" / 当局新着 {reg_news_res.get('total', 0) if reg_news_avail else '未接続'}"
                             + f" / 判例 {hanrei_res.get('total', 0) if hanrei_avail else '未接続'}"
                         ),
                     },
@@ -1875,12 +1930,29 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         f"\n#### 4. 金融庁パブコメ回答\n- 該当なし（範囲: {fsa_res.get('coverage_note', '不明')}）"
                     )
 
+                reg_news_shown = (reg_news_res.get("items") or [])[:15]
+                if reg_news_avail and reg_news_shown:
+                    lines.append(
+                        f"\n#### 5. 当局・SRO 新着公表資料（全 {reg_news_res['total']} 件ヒット / 1〜{len(reg_news_shown)} 件表示）"
+                    )
+                    for idx, it in enumerate(reg_news_shown, 1):
+                        citations.append(
+                            {
+                                "uri": it["uri"],
+                                "title": f"{it.get('site_name', '')} {it['title']}".strip(),
+                                "source_type": "reg_news",
+                            }
+                        )
+                        lines.append(
+                            f"- **{idx}. [{it.get('site_name', '')} / {it.get('date', '')}] {it['title']}** `[{it['uri']}]`\n  > {it['snippet'][:180]}…"
+                        )
+
                 hanrei_items_shown = (hanrei_res.get("items") or [])[:15]
                 if not hanrei_avail:
-                    lines.append(f"\n#### 5. 判例DB\n- データベース未接続（{hanrei_res.get('note', '未配置')}）")
+                    lines.append(f"\n#### 6. 判例DB\n- データベース未接続（{hanrei_res.get('note', '未配置')}）")
                 elif hanrei_items_shown:
                     lines.append(
-                        f"\n#### 5. 関連判例（全 {hanrei_res['total']} 件ヒット / 1〜{len(hanrei_items_shown)} 件表示）"
+                        f"\n#### 6. 関連判例（全 {hanrei_res['total']} 件ヒット / 1〜{len(hanrei_items_shown)} 件表示）"
                     )
                     for idx, it in enumerate(hanrei_items_shown, 1):
                         citations.append(
@@ -1913,7 +1985,15 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     elif not avail:
                         unavailable_notes.append(f"{label_jp}: 未接続（{bucket.get('note') or '未配置'}）")
 
-                any_local_avail = any((fsa_gl_avail, fsa_qa_avail, fsa_avail, hanrei_avail))
+                any_local_avail = any(
+                    (
+                        fsa_gl_avail,
+                        fsa_qa_avail,
+                        fsa_avail,
+                        reg_news_avail,
+                        hanrei_avail,
+                    )
+                )
                 if query_too_short:
                     direct_gate_status = "query_too_short"
                 elif source_errors or (not any_local_avail and not citations):
@@ -1962,6 +2042,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         "fsa_gl": fsa_gl_shown,
                         "fsa_qa": fsa_qa_shown,
                         "fsa_pc": fsa_items_shown,
+                        "reg_news": reg_news_shown,
                         "hanrei": hanrei_items_shown,
                         "fsa_gl_available": fsa_gl_avail,
                         "fsa_gl_note": fsa_gl_res.get("note", ""),
@@ -1969,6 +2050,8 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         "fsa_qa_note": fsa_qa_res.get("note", ""),
                         "fsa_available": fsa_avail,
                         "fsa_note": fsa_res.get("note", ""),
+                        "reg_news_available": reg_news_avail,
+                        "reg_news_note": reg_news_res.get("note", ""),
                         "hanrei_available": hanrei_avail,
                         "hanrei_note": hanrei_res.get("note", ""),
                     },
@@ -1988,6 +2071,10 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         "fsa_note": fsa_res.get("note", ""),
                         "fsa_total": fsa_res.get("total", 0),
                         "fsa_shown": len(fsa_items_shown),
+                        "reg_news_available": reg_news_avail,
+                        "reg_news_note": reg_news_res.get("note", ""),
+                        "reg_news_total": reg_news_res.get("total", 0),
+                        "reg_news_shown": len(reg_news_shown),
                         "hanrei_available": hanrei_avail,
                         "hanrei_note": hanrei_res.get("note", ""),
                         "hanrei_total": hanrei_res.get("total", 0),
@@ -1996,6 +2083,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         "fsa_gl_coverage": fsa_gl_res.get("coverage_note", ""),
                         "fsa_qa_coverage": fsa_qa_res.get("coverage_note", ""),
                         "fsa_coverage": fsa_res.get("coverage_note", ""),
+                        "reg_news_coverage": reg_news_res.get("coverage_note", ""),
                         "hanrei_coverage": hanrei_res.get("coverage_note", ""),
                     },
                 }

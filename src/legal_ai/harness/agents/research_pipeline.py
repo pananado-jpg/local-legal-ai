@@ -2015,6 +2015,31 @@ def build_autonomous_research_workflow(
             limit=min(max(limit, 1), 15),
         )
 
+    def pub_reg_news_search(
+        keywords: list[str] | None = None,
+        site_id: str | None = None,
+        site_group: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        sort: str = "relevance",
+        limit: int = 8,
+        tool_context: ToolContext | None = None,
+    ) -> dict[str, Any]:
+        """金融規制・当局・自主規制機関26サイトの新着・公表資料アーカイブDB（金融庁・SESC・財務局・財務省・JPX規則/パブコメ・JSCC・ほふり・日証協・全銀協・資産運用業協会・二種協・先物協・STO協・貸金協・個情委・公取委・閣議・国会・会社法制部会・日銀等）を検索する。
+        site_group: 'regulator'(当局) / 'sro'(自主規制・業界団体) / 'market'(取引所・清算・振替) / 'diet_gov'(国会・閣議・法制審・日銀)。
+        """
+        return service.search_reg_news(
+            actor="ai_researcher",
+            session_id=_session_id_from_tool_context(tool_context),
+            keywords=keywords,
+            site_id=site_id,
+            site_group=site_group,
+            date_from=date_from,
+            date_to=date_to,
+            sort=sort,
+            limit=min(max(limit, 1), 15),
+        )
+
     def pub_hanrei_search(
         keywords: list[str] | None = None,
         court: str | None = None,
@@ -2093,16 +2118,17 @@ def build_autonomous_research_workflow(
         )
 
     def pub_get_text(uri: str, context_window: int = 1) -> dict[str, Any]:
-        """統一URI（law:... / fsa_gl:... / fsa_qa:... / fsa_pc:... / hanrei:...）の完全な原文を取得する。重要な資料は必ず精読すること。"""
+        """統一URI（law:... / fsa_gl:... / fsa_qa:... / fsa_pc:... / reg_news:... / hanrei:...）の完全な原文を取得する。重要な資料は必ず精読すること。"""
         return service.get_text(uri, context_window=context_window)
 
     def pub_coverage_status() -> dict[str, Any]:
-        """判例DB・金融庁パブコメDB・監督指針DB・公式Q&A DBの収録状況（件数・期間・利用可否）を返す。"""
+        """判例DB・金融庁パブコメDB・監督指針DB・公式Q&A DB・当局新着DBの収録状況（件数・期間・利用可否）を返す。"""
         return {
             "hanrei": service.hanrei.coverage(),
             "fsa_pc": service.fsa_pc.coverage(),
             "fsa_gl": service.fsa_gl.coverage(),
             "fsa_qa": service.fsa_qa.coverage(),
+            "reg_news": service.reg_news.coverage(),
         }
 
     researcher = LlmAgent(
@@ -2125,6 +2151,7 @@ def build_autonomous_research_workflow(
                 "- 金融機関の態勢整備・業規制・開示・AML・バーゼル・TOB・大量保有等の論点では、法令だけでなく **監督指針（`pub_fsa_gl_search`）と公式Q&A（`pub_fsa_qa_search`）** も積極的に並列検索せよ。\n"
                 "- 検索ツールの戻り値に含まれる **`related_laws`（頻出参照条文ヒント）** を確認し、法令条文の原典確認が有益と判断すれば自律的に `pub_law_get_article` で現行条文と未施行改正を確認せよ。\n"
                 "- 法改正の内容・施行日・新旧比較を問われた場合は、`pub_law_history` で改正履歴・公布済み未施行改正を確認し、`pub_law_diff` で主要条文の改正前後の逐条差分（`before.ref` / `after.ref`）を取得して正確に比較せよ。\n"
+                "- 最新の法改正動向・閣議決定・国会提出法案・当局の報道発表・自主規制機関（JPX/日証協/全銀協/二種協等）の新着公表物が関わる場合は、`pub_reg_news_search` も並列検索し、重要公表物は `pub_get_text` で本文を確認せよ。\n"
                 "- 重要な資料は上位3〜5件に絞って `pub_get_text` で原文全文を精読し、重要判例は必要に応じて `pub_hanrei_citations` で後続の最高裁判例を確認せよ。同じソースを何度も検索し直さず、最大2ラウンドで速やかに執筆へ移ること。\n"
                 "- 十分な一次資料が揃ったら**関連性・権威（最高裁・現行条文・監督指針・公式Q&A・最新パブコメ）・新しさ**で厳選（3〜8件）して執筆へ移る。\n\n"
                 "### ③ レポート執筆（厳格な一次資料根拠・自然な法務文書）\n"
@@ -2140,6 +2167,7 @@ def build_autonomous_research_workflow(
             pub_fsa_gl_search,
             pub_fsa_qa_search,
             pub_fsa_search,
+            pub_reg_news_search,
             pub_hanrei_search,
             pub_hanrei_citations,
             pub_law_resolve,

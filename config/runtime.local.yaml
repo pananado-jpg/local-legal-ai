@@ -15,6 +15,7 @@ paths:
   fsa_pc_db: "/data/public/fsa_pc/fsa_pc.sqlite"
   fsa_gl_db: "/data/public/fsa_gl/fsa_gl.sqlite"
   fsa_qa_db: "/data/public/fsa_gl/fsa_qa.sqlite"
+  reg_news_db: "/data/public/reg_news/reg_news.sqlite"
   law_master_json: "/data/public/laws/法令名簿_eGov.json"
   synonyms_yaml: "/data/public/fsa_pc/synonyms.yaml"
   egov_cache_db: "/data/public/laws/egov_cache.sqlite"

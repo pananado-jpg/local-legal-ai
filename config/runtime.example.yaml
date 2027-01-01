@@ -15,6 +15,7 @@ paths:
   fsa_pc_db: "./sample_data/fsa_pc.sqlite"
   fsa_gl_db: "./sample_data/fsa_gl.sqlite"
   fsa_qa_db: "./sample_data/fsa_qa.sqlite"
+  reg_news_db: "./sample_data/reg_news.sqlite"
   law_master_json: "./sample_data/laws_sample.json"
   synonyms_yaml: "./examples/synonyms.yaml"
   egov_cache_db: "./sample_data/egov_cache.sqlite"

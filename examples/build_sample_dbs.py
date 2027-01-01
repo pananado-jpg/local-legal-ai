@@ -252,6 +252,47 @@ def build_sample_data(out_dir: pathlib.Path) -> pathlib.Path:
         con.execute("INSERT INTO build_meta VALUES ('built_at', ?), ('doc_count', '1'), ('qa_count', '1')", (now_iso,))
         con.execute("INSERT INTO qa_fts(qa_fts) VALUES ('rebuild')")
 
+    # 7. Sample reg_news.sqlite (matches reg_news_DB 26-site regulatory news schema)
+    news_db = out_dir / "reg_news.sqlite"
+    if news_db.exists():
+        news_db.unlink()
+    with sqlite3.connect(news_db) as con:
+        con.executescript(
+            """
+            CREATE TABLE build_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE site_info (
+              site_id TEXT PRIMARY KEY, site_name TEXT NOT NULL, site_group TEXT NOT NULL,
+              base_url TEXT NOT NULL, item_count INTEGER NOT NULL DEFAULT 0,
+              oldest_date TEXT, newest_date TEXT, last_crawled_at TEXT, last_status TEXT
+            );
+            CREATE TABLE news_item (
+              rid INTEGER PRIMARY KEY AUTOINCREMENT, item_uid TEXT NOT NULL UNIQUE,
+              site_id TEXT NOT NULL, published_date TEXT NOT NULL, category TEXT NOT NULL DEFAULT '',
+              title TEXT NOT NULL, url TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '',
+              body_text TEXT NOT NULL DEFAULT '', body_source TEXT NOT NULL DEFAULT 'html',
+              title_norm TEXT NOT NULL, body_norm TEXT NOT NULL, fetched_at TEXT NOT NULL
+            );
+            CREATE VIRTUAL TABLE news_fts USING fts5(title_norm, body_norm, category, content='news_item', content_rowid='rid', tokenize='trigram');
+            """
+        )
+        con.execute(
+            "INSERT INTO site_info VALUES ('fsa','金融庁','regulator','https://www.fsa.go.jp/',1,'2026-05-01','2026-05-01',?,'ok')",
+            (now_iso,),
+        )
+        con.execute(
+            "INSERT INTO news_item(item_uid, site_id, published_date, category, title, url, summary, body_text, body_source, title_norm, body_norm, fetched_at) VALUES "
+            "('fsa#N1a2b3c4d','fsa','2026-05-01','報道発表','【サンプル】令和6年金融商品取引法等改正（公開買付・大量保有報告制度）の施行について',"
+            "'https://www.fsa.go.jp/news/sample_tob.html','公開買付規制の30%ルール導入に関する公表資料。',"
+            "'令和6年改正金融商品取引法に基づく公開買付規制の見直し（3分の1から30%への引下げ及び市場内取引の対象化）が施行されました。','html',"
+            "'【サンプル】令和6年金融商品取引法等改正（公開買付・大量保有報告制度）の施行について',"
+            "'令和6年改正金融商品取引法に基づく公開買付規制の見直し（3分の1から30%への引下げ及び市場内取引の対象化）が施行されました。',?)",
+            (now_iso,),
+        )
+        con.execute(
+            "INSERT INTO build_meta VALUES ('schema_version','reg_news_v1'),('total_items','1'),('active_sites','1'),('oldest_date','2026-05-01'),('newest_date','2026-05-01')",
+        )
+        con.execute("INSERT INTO news_fts(news_fts) VALUES ('rebuild')")
+
     print(f"Sample DBs built in {out_dir}")
     return out_dir
 

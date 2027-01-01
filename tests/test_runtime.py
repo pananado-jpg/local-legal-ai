@@ -48,6 +48,7 @@ def sample_cfg(tmp_path: pathlib.Path) -> RuntimeConfig:
     cfg.paths.fsa_pc_db = str(sample_dir / "fsa_pc.sqlite")
     cfg.paths.fsa_gl_db = str(sample_dir / "fsa_gl.sqlite")
     cfg.paths.fsa_qa_db = str(sample_dir / "fsa_qa.sqlite")
+    cfg.paths.reg_news_db = str(sample_dir / "reg_news.sqlite")
     cfg.paths.law_master_json = str(sample_dir / "laws_sample.json")
     cfg.paths.egov_cache_db = str(sample_dir / "egov_cache.sqlite")
     cfg.paths.audit_db = str(sample_dir / "audit_logs.sqlite")
@@ -478,6 +479,22 @@ def test_egov_law_history_and_diff_offline(sample_cfg: RuntimeConfig, tmp_path: 
     enriched = _record_tool_evidence(tool, {"law_id": law_id, "article": "12-2"}, tc, diff_mod)
     assert enriched and enriched["before"]["ref"] == "[S1]" and enriched["after"]["ref"] == "[S2]"
     assert tc.state["research:search_executed"] is True
+
+
+def test_reg_news_adapter_and_uri_offline(service: PublicLegalService) -> None:
+    """Offline test for reg_news_DB adapter, unified URI, and PublicLegalService resolution."""
+    p = parse_unified_uri("reg_news:fsa#N1a2b3c4d")
+    assert p["supported"] is True and p["scheme"] == "reg_news" and p["site_id"] == "fsa"
+    assert service.reg_news.available is True
+    cov = service.reg_news.coverage()
+    assert cov["total"] >= 1 and cov["sites"] >= 1
+
+    res = service.search_reg_news(keywords=["公開買付"], limit=5)
+    assert res["total"] >= 1
+    uri = res["items"][0]["uri"]
+    doc = service.get_text(uri)
+    assert doc["found"] is True and doc["source_type"] == "reg_news"
+    assert "30%" in doc["full_text"]
 
 
 @pytest.mark.live

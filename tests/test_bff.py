@@ -32,6 +32,7 @@ def client(tmp_path: pathlib.Path) -> TestClient:
     cfg.paths.fsa_pc_db = str(sample_dir / "fsa_pc.sqlite")
     cfg.paths.fsa_gl_db = str(sample_dir / "fsa_gl.sqlite")
     cfg.paths.fsa_qa_db = str(sample_dir / "fsa_qa.sqlite")
+    cfg.paths.reg_news_db = str(sample_dir / "reg_news.sqlite")
     cfg.paths.law_master_json = str(sample_dir / "laws_sample.json")
     cfg.paths.egov_cache_db = str(sample_dir / "egov_cache.sqlite")
     cfg.paths.session_db = str(sample_dir / "adk_sessions.sqlite")

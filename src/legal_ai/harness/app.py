@@ -25,6 +25,7 @@ TOOL_DISPLAY_NAMES: dict[str, str] = {
     "pub_expand_synonyms": "シソーラス展開",
     "pub_fsa_gl_search": "監督指針・GL検索",
     "pub_fsa_qa_search": "金融庁公式Q&A検索",
+    "pub_reg_news_search": "当局・SRO新着DB検索",
     "pub_fsa_search": "金融庁パブコメ検索",
     "pub_hanrei_search": "判例DB検索",
     "pub_hanrei_citations": "判例引用グラフ照会",

@@ -185,18 +185,39 @@ def create_mcp_server(service: PublicLegalService | None = None) -> FastMCP:
         )
 
     @mcp.tool()
+    def pub_reg_news_search(
+        keywords: list[str] | None = None,
+        site_id: str | None = None,
+        site_group: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """金融規制・当局・自主規制機関26サイト新着アーカイブDB（reg_news_DB：金融庁・SESC・財務局・JPX・日証協・全銀協・閣議・国会等）を検索する。"""
+        return svc.search_reg_news(
+            actor="mcp",
+            keywords=keywords,
+            site_id=site_id,
+            site_group=site_group,
+            date_from=date_from,
+            date_to=date_to,
+            limit=limit,
+        )
+
+    @mcp.tool()
     def pub_get_text(uri: str, context_window: int = 1) -> dict[str, Any]:
-        """統一URI（hanrei:... / fsa_pc:... / fsa_gl:... / fsa_qa:... / law:...）から原文全文を取得する。"""
+        """統一URI（hanrei:... / fsa_pc:... / fsa_gl:... / fsa_qa:... / reg_news:... / law:...）から原文全文を取得する。"""
         return svc.get_text(uri, context_window=context_window)
 
     @mcp.tool()
     def pub_coverage_status() -> dict[str, Any]:
-        """判例DB・パブコメDB・監督指針DB・公式Q&A DBの収録件数・期間・利用可否を返す。"""
+        """判例DB・パブコメDB・監督指針DB・公式Q&A DB・当局新着DBの収録件数・期間・利用可否を返す。"""
         return {
             "hanrei": svc.hanrei.coverage(),
             "fsa_pc": svc.fsa_pc.coverage(),
             "fsa_gl": svc.fsa_gl.coverage(),
             "fsa_qa": svc.fsa_qa.coverage(),
+            "reg_news": svc.reg_news.coverage(),
         }
 
     @mcp.tool()

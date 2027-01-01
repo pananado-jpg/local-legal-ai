@@ -20,6 +20,7 @@ from .fsa_pc_adapter import FsaPcAdapter
 from .fsa_qa_adapter import FsaQaAdapter
 from .hanrei_adapter import HanreiAdapter
 from .query_utils import normalize_keywords, sanitize_text_input
+from .reg_news_adapter import RegNewsAdapter
 from .registry import SourceRegistry
 from .synonyms import SynonymExpander
 from .uri import KNOWN_SCHEMES, format_law_uri, parse_unified_uri
@@ -58,6 +59,7 @@ class PublicLegalService:
         self.fsa_pc = FsaPcAdapter(cfg.resolve_path(cfg.paths.fsa_pc_db), synonyms=self.synonyms)
         self.fsa_gl = FsaGlAdapter(cfg.resolve_path(cfg.paths.fsa_gl_db), synonyms=self.synonyms)
         self.fsa_qa = FsaQaAdapter(cfg.resolve_path(cfg.paths.fsa_qa_db), synonyms=self.synonyms)
+        self.reg_news = RegNewsAdapter(cfg.resolve_path(cfg.paths.reg_news_db), synonyms=self.synonyms)
         self.audit_db_path = cfg.resolve_path(cfg.paths.audit_db)
         self.audit_db_path.parent.mkdir(parents=True, exist_ok=True)
         self._audit_lock = threading.Lock()
@@ -69,6 +71,7 @@ class PublicLegalService:
         self.registry.register("fsa_pc", self._resolve_fsa_pc)
         self.registry.register("fsa_gl", self._resolve_fsa_gl)
         self.registry.register("fsa_qa", self._resolve_fsa_qa)
+        self.registry.register("reg_news", self._resolve_reg_news)
         self.registry.register("law", self._resolve_law)
 
     @contextlib.contextmanager
@@ -233,6 +236,29 @@ class PublicLegalService:
         )
         return res
 
+    def search_reg_news(
+        self,
+        *,
+        actor: str = "service",
+        matter_id: str | None = None,
+        session_id: str | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """金融規制・当局・自主規制機関26サイト新着アーカイブDB検索（監査ログ自動記録付き）。"""
+        res = self.reg_news.search(**kwargs)
+        q_desc = " ".join(normalize_keywords(kwargs.get("keywords"))) or sanitize_text_input(
+            kwargs.get("site_id") or kwargs.get("site_group") or "*"
+        )
+        self.log_search(
+            actor,
+            "pub:reg_news",
+            q_desc,
+            int(res.get("total", 0)),
+            matter_id=matter_id,
+            session_id=session_id,
+        )
+        return res
+
     def get_law_history(
         self,
         law_id: str,
@@ -302,6 +328,9 @@ class PublicLegalService:
 
     def _resolve_fsa_qa(self, parsed: dict[str, Any], _context_window: int) -> dict[str, Any]:
         return self.fsa_qa.get_text(parsed["qa_uid"])
+
+    def _resolve_reg_news(self, parsed: dict[str, Any], _context_window: int) -> dict[str, Any]:
+        return self.reg_news.get_text(parsed["item_uid"])
 
     def _resolve_law(self, parsed: dict[str, Any], _context_window: int) -> dict[str, Any]:
         # N-2: `-` は条の枝番専用、項は `:pN` のみ。`-N` の項フォールバックは禁止（架空の枝番が別項に誤解決されるのを防ぐ）

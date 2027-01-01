@@ -8,6 +8,7 @@ URI grammar:
   fsa_pc:P0000001#Q001
   fsa_gl:city#III-1-2
   fsa_qa:tob_qa#Q001
+  reg_news:fsa#N1a2b3c4d
   hanrei:H0000001[#24]
 """
 
@@ -16,12 +17,12 @@ from __future__ import annotations
 import re
 from typing import Any
 
-KNOWN_SCHEMES: frozenset[str] = frozenset({"law", "fsa_pc", "fsa_gl", "fsa_qa", "hanrei"})
+KNOWN_SCHEMES: frozenset[str] = frozenset({"law", "fsa_pc", "fsa_gl", "fsa_qa", "reg_news", "hanrei"})
 
 # Bracketed URI pattern: supports [...], 【...】, case-insensitive schemes, and commas/spaces separating multiple URIs
 ANY_BRACKET_URI_RE = re.compile(r"[\[\【]\s*([A-Za-z][A-Za-z0-9_]{1,15}:[^\]\】\s,`」>]+)\s*[\]\】]")
 # Bare known-scheme URI pattern: stops cleanly before punctuation, commas, and Japanese particles (H-3)
-KNOWN_URI_RE = re.compile(r"(?i)(?:law|fsa_pc|fsa_gl|fsa_qa|hanrei):[A-Za-z0-9_@.#:\-~の]+")
+KNOWN_URI_RE = re.compile(r"(?i)(?:law|fsa_pc|fsa_gl|fsa_qa|reg_news|hanrei):[A-Za-z0-9_@.#:\-~の]+")
 _MERMAID_FENCE_RE = re.compile(r"```(?:mermaid|mmd)[^\n]*\n[\s\S]*?```", re.IGNORECASE)
 
 
@@ -122,6 +123,18 @@ def parse_unified_uri(uri: str, allowed_schemes: frozenset[str] | set[str] | Non
             "qa_uid": rest,
             "doc_slug": m.group(1),
             "qa_no": m.group(2),
+        }
+
+    if scheme == "reg_news":
+        m = re.fullmatch(r"([a-z0-9_]+)#([A-Za-z0-9_]+)", rest)
+        if not m:
+            return {"scheme": "invalid", "supported": False, "raw": u}
+        return {
+            "scheme": "reg_news",
+            "supported": True,
+            "item_uid": rest,
+            "site_id": m.group(1),
+            "item_key": m.group(2),
         }
 
     if scheme == "law":

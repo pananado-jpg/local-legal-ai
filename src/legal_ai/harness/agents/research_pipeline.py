@@ -26,6 +26,7 @@ from legal_ai.harness.callbacks.guards import (
 from legal_ai.harness.model_factory import build_model
 from legal_ai.harness.skill_loader import SkillLoader
 from legal_ai.harness.statute_extractor import extract_statute_mentions_via_local_llm
+from legal_ai.harness.web_query_screener import screen_web_query_via_local_llm
 from legal_ai.mcp_gateway.egov_client import normalize_article_key
 from legal_ai.mcp_gateway.public_legal_service import PublicLegalService
 from legal_ai.mcp_gateway.uri import extract_uri_candidates, parse_unified_uri
@@ -2135,18 +2136,80 @@ def build_autonomous_research_workflow(
             session_id=_session_id_from_tool_context(tool_context),
         )
 
+    def web_legal_search(
+        query: str,
+        limit: int = 6,
+        tool_context: ToolContext | None = None,
+    ) -> dict[str, Any]:
+        """Web検索（法律事務所ニュースレター・最新解説記事・官公庁Web等）を実行する。
+        クエリは送信前にローカルLLMで一般法務用語へ自動抽象化される。UIのWeb検索トグルがONのときのみ利用可。
+        """
+        allow_ws = bool(
+            cfg.web_search.enabled and tool_context is not None and tool_context.state.get("session:allow_web_search")
+        )
+        if not allow_ws:
+            return {
+                "available": False,
+                "disabled": True,
+                "total": 0,
+                "items": [],
+                "note": "Web検索は現在OFFです（ローカルDBとe-Govのみで調査を完了してください）。",
+            }
+        screened = screen_web_query_via_local_llm(cfg, query)
+        safe_q = screened["safe_query"]
+        if not safe_q:
+            return {
+                "available": True,
+                "total": 0,
+                "items": [],
+                "screened_query": "",
+                "note": "抽象化後の検索語が空になりました。法令名・制度名等の一般用語で指定してください。",
+            }
+        res = service.search_web(
+            safe_q,
+            limit=min(max(limit, 1), 8),
+            actor="ai_researcher",
+            session_id=_session_id_from_tool_context(tool_context),
+        )
+        res["screened_query"] = safe_q
+        res["screening_method"] = screened["method"]
+        if screened["redacted"]:
+            res["redacted_count"] = len(screened["redacted"])
+        return res
+
+    def web_fetch_page(
+        uri: str,
+        tool_context: ToolContext | None = None,
+    ) -> dict[str, Any]:
+        """web_legal_search で取得した `web:W...` 記事（HTML/PDF）の本文テキストを取得・精読する。"""
+        allow_ws = bool(
+            cfg.web_search.enabled and tool_context is not None and tool_context.state.get("session:allow_web_search")
+        )
+        if not allow_ws:
+            return {
+                "found": False,
+                "disabled": True,
+                "error": "web_search_disabled",
+            }
+        return service.fetch_web_page(
+            uri,
+            actor="ai_researcher",
+            session_id=_session_id_from_tool_context(tool_context),
+        )
+
     def pub_get_text(uri: str, context_window: int = 1) -> dict[str, Any]:
-        """統一URI（law:... / fsa_gl:... / fsa_qa:... / fsa_pc:... / reg_news:... / hanrei:...）の完全な原文を取得する。重要な資料は必ず精読すること。"""
+        """統一URI（law:... / fsa_gl:... / fsa_qa:... / fsa_pc:... / reg_news:... / web:... / hanrei:...）の完全な原文を取得する。重要な資料は必ず精読すること。"""
         return service.get_text(uri, context_window=context_window)
 
     def pub_coverage_status() -> dict[str, Any]:
-        """判例DB・金融庁パブコメDB・監督指針DB・公式Q&A DB・当局新着DBの収録状況（件数・期間・利用可否）を返す。"""
+        """判例DB・金融庁パブコメDB・監督指針DB・公式Q&A DB・当局新着DB・Web検索の収録状況を返す。"""
         return {
             "hanrei": service.hanrei.coverage(),
             "fsa_pc": service.fsa_pc.coverage(),
             "fsa_gl": service.fsa_gl.coverage(),
             "fsa_qa": service.fsa_qa.coverage(),
             "reg_news": service.reg_news.coverage(),
+            "web_search": service.web_search.coverage(),
         }
 
     researcher = LlmAgent(
@@ -2170,6 +2233,7 @@ def build_autonomous_research_workflow(
                 "- 検索ツールの戻り値に含まれる **`related_laws`（頻出参照条文ヒント）** を確認し、法令条文の原典確認が有益と判断すれば自律的に `pub_law_get_article` で現行条文と未施行改正を確認せよ。\n"
                 "- 法改正の内容・施行日・新旧比較を問われた場合は、`pub_law_history` で改正履歴・公布済み未施行改正を確認し、`pub_law_diff` で主要条文の改正前後の逐条差分（`before.ref` / `after.ref`）を取得して正確に比較せよ。\n"
                 "- 最新の法改正動向・閣議決定・国会提出法案・当局の報道発表・自主規制機関（JPX/日証協/全銀協/二種協等）の新着公表物が関わる場合は、`pub_reg_news_search` も並列検索し、重要公表物は `pub_get_text` で本文を確認せよ。\n"
+                "- **Web検索（補助）**: 法律事務所ニュースレターや最新実務解説などローカルDB外の情報が有益な場合は `web_legal_search`（必要に応じ `web_fetch_page`）を併用せよ。クエリにはクライアント固有情報を入れず法令・制度名で検索し、`web:...` 由来の知見は必ず一次資料（法令・当局見解）と区別して「Web参考情報」と明記せよ（OFF応答が返った場合はローカルDBのみで完結させよ）。\n"
                 "- 重要な資料は上位3〜5件に絞って `pub_get_text` で原文全文を精読し、重要判例は必要に応じて `pub_hanrei_citations` で後続の最高裁判例を確認せよ。同じソースを何度も検索し直さず、最大2ラウンドで速やかに執筆へ移ること。\n"
                 "- 十分な一次資料が揃ったら**関連性・権威（最高裁・現行条文・監督指針・公式Q&A・最新パブコメ）・新しさ**で厳選（3〜8件）して執筆へ移る。\n\n"
                 "### ③ レポート執筆（厳格な一次資料根拠・自然な法務文書）\n"
@@ -2192,6 +2256,8 @@ def build_autonomous_research_workflow(
             pub_law_get_article,
             pub_law_history,
             pub_law_diff,
+            web_legal_search,
+            web_fetch_page,
             pub_get_text,
             pub_coverage_status,
         ],

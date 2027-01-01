@@ -19,6 +19,7 @@ paths:
   law_master_json: "./sample_data/laws_sample.json"
   synonyms_yaml: "./examples/synonyms.yaml"
   egov_cache_db: "./sample_data/egov_cache.sqlite"
+  web_cache_db: "./sample_data/web_cache.sqlite"
   session_db: "./sample_data/adk_sessions.sqlite"
   audit_db: "./sample_data/audit_logs.sqlite"
   skills_dir: "./skills"
@@ -30,6 +31,14 @@ egov:
   cache_ttl_days: 7
   timeout_sec: 15.0
   allow_network: false
+
+web_search:
+  enabled: false
+  provider: "searxng"
+  searxng_url: "http://127.0.0.1:8888"
+  timeout_sec: 12.0
+  max_results: 8
+  allow_page_fetch: true
 
 guards:
   max_tool_response_chars: 12000

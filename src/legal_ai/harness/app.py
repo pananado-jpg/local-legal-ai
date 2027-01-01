@@ -10,7 +10,7 @@ from collections.abc import AsyncGenerator
 from typing import Any
 
 from google.adk.agents.run_config import RunConfig, StreamingMode, ToolThreadPoolConfig
-from google.adk.events import Event
+from google.adk.events import Event, EventActions
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
@@ -33,6 +33,8 @@ TOOL_DISPLAY_NAMES: dict[str, str] = {
     "pub_law_get_article": "e-Gov条文取得",
     "pub_law_history": "e-Gov改正履歴取得",
     "pub_law_diff": "e-Gov新旧対照",
+    "web_legal_search": "Web検索（抽象化済）",
+    "web_fetch_page": "Web記事本文取得",
     "pub_get_text": "一次資料・原文精読",
     "pub_coverage_status": "DB収録範囲確認",
 }
@@ -47,6 +49,12 @@ def _summarize_tool_response(name: str, resp: Any) -> str:
     if "total" in resp:
         items_n = len(resp.get("items") or [])
         return f"{label}: {resp.get('total')}件ヒット（上位{items_n}件取得）"
+    if name == "web_legal_search":
+        if resp.get("disabled"):
+            return f"{label}: OFF"
+        sq = str(resp.get("screened_query") or "")[:36]
+        shown = len(resp.get("items") or [])
+        return f"{label}: 「{sq}」→ {shown}件取得"
     if resp.get("source_type") == "law_history" and resp.get("found"):
         return f"{label}: {resp.get('law_title', '')}（全{resp.get('total_revisions', 0)}版・未施行{resp.get('upcoming_count', 0)}件）"
     if resp.get("source_type") == "law_diff" and resp.get("found"):
@@ -123,6 +131,7 @@ class LegalAiApp:
         user_id: str = "inhouse-user",
         session_id: str = "default-session",
         prior_messages: list[dict[str, Any]] | None = None,
+        allow_web_search: bool = False,
     ) -> AsyncGenerator[dict[str, Any], None]:
         session = await self.session_service.get_session(
             app_name="legal-ai-runtime", user_id=user_id, session_id=session_id
@@ -150,6 +159,15 @@ class LegalAiApp:
                             content=types.Content(role="model", parts=[types.Part(text=txt[:2500])]),
                         )
                     await self.session_service.append_event(session, ev)
+
+        # Persist per-turn Web Search toggle into ADK session state
+        await self.session_service.append_event(
+            session,
+            Event(
+                author="system",
+                actions=EventActions(state_delta={"session:allow_web_search": bool(allow_web_search)}),
+            ),
+        )
 
         content = types.Content(role="user", parts=[types.Part(text=user_text)])
         events_trace: list[dict[str, Any]] = []

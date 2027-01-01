@@ -124,6 +124,7 @@ class ChatMessageRequest(BaseModel):
     mode: str = Field(default="direct")  # "direct" | "adk"
     sort: str = Field(default="relevance")  # "relevance" | "newest" | "oldest"
     matter_id: str | None = None
+    web_search: bool = Field(default=False)
 
 
 class SessionRecord(BaseModel):
@@ -810,12 +811,14 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             fsa_qa_cov,
             reg_news_cov,
             hanrei_cov,
+            web_cov,
         ) = await asyncio.gather(
             _safe_cov(svc.fsa_pc.coverage, "fsa_pc"),
             _safe_cov(svc.fsa_gl.coverage, "fsa_gl"),
             _safe_cov(svc.fsa_qa.coverage, "fsa_qa"),
             _safe_cov(svc.reg_news.coverage, "reg_news"),
             _safe_cov(svc.hanrei.coverage, "hanrei"),
+            _safe_cov(svc.web_search.coverage, "web_search"),
         )
         llm_probe = (
             await asyncio.to_thread(probe_local_openai_model, runtime_cfg.llm.api_base, 0.8)
@@ -842,6 +845,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 "fsa_qa": fsa_qa_cov,
                 "reg_news": reg_news_cov,
                 "hanrei": hanrei_cov,
+                "web_search": web_cov,
                 "egov": {
                     "available": len(svc.egov._by_id) > 0,
                     "online": bool(runtime_cfg.egov.allow_network),
@@ -1629,6 +1633,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                             req.message,
                             session_id=session_id,
                             prior_messages=prior_messages,
+                            allow_web_search=bool(req.web_search and runtime_cfg.web_search.enabled),
                         ):
                             if session_id in deleted_sessions:
                                 return

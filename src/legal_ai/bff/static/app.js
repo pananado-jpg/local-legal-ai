@@ -8,7 +8,9 @@ const state = {
   activeMessageCount: 0,
   sessions: [],
   statusData: null,
-  knownSchemes: ["law", "fsa_gl", "fsa_qa", "fsa_pc", "reg_news", "hanrei"],
+  knownSchemes: ["law", "fsa_gl", "fsa_qa", "fsa_pc", "reg_news", "web", "hanrei"],
+  webSearch: false,
+  webSearchSupported: false,
   liveRuns: new Map(), // sessionId -> { controller, steps: Map, thoughtText, answerText, startedAt, autoCollapsed, thinkElapsedSec }
   drafts: new Map(), // sessionId | "__new__" -> unsent textarea text
   unreadDone: new Set(), // background sessions that completed while viewing another session
@@ -65,6 +67,7 @@ const DRAFT_NEW_KEY = "__new__";
 const STORAGE_ACTIVE_SID = "local_legal_ai_active_sid";
 const STORAGE_THEME = "local_legal_ai_theme";
 const STORAGE_MODE = "local_legal_ai_mode";
+const STORAGE_WEB_SEARCH = "local_legal_ai_web_search";
 
 function showToast(message, kind = "info") {
   const wrap = $("toast-container");
@@ -187,6 +190,7 @@ function classifyUri(uri) {
   if (scheme === "fsa_gl") return "fsa_gl";
   if (scheme === "fsa_qa") return "fsa_qa";
   if (scheme === "reg_news") return "reg_news";
+  if (scheme === "web") return "web";
   if (scheme === "hanrei") return "hanrei";
   return "law";
 }
@@ -496,7 +500,10 @@ async function fetchStatus() {
   const fsaGl = data.sources.fsa_gl || { available: false };
   const fsaQa = data.sources.fsa_qa || { available: false };
   const regNews = data.sources.reg_news || { available: false };
+  const webSearch = data.sources.web_search || { enabled: false, available: false };
   const hanrei = data.sources.hanrei;
+  state.webSearchSupported = Boolean(webSearch.enabled);
+  updateWebSearchToggleUi();
   const egov = data.sources.egov;
   const llm = data.llm || {};
 
@@ -570,6 +577,17 @@ async function fetchStatus() {
       </div>
       <div class="status-card-sub">
         ${regNews.available ? `${Number(regNews.sites || 0)}機関 / ${Number(regNews.total || 0).toLocaleString()}件（${escapeHtml(regNews.oldest || "?")}〜${escapeHtml(regNews.newest || "?")}）` : escapeHtml(regNews.note || "未配置")}
+      </div>
+    </div>
+  `);
+  cards.push(`
+    <div class="status-card">
+      <div class="status-card-head">
+        <span>Web検索（抽象化フィルタ付）</span>
+        <span class="${webSearch.available ? "status-ok" : "status-off"}">${webSearch.available ? "ONLINE" : webSearch.enabled ? "STANDBY" : "OFF"}</span>
+      </div>
+      <div class="status-card-sub">
+        ${escapeHtml(webSearch.note || (webSearch.enabled ? "SearXNG 待機中" : "設定OFF"))}
       </div>
     </div>
   `);
@@ -651,6 +669,31 @@ function setMode(newMode, opts = {}) {
         ? "AIに法務調査・相談を入力（Ctrl+Enterで送信）"
         : "キーワード・法令名でDBを0.1秒検索（Ctrl+Enterで送信）";
   }
+  updateWebSearchToggleUi();
+}
+
+function updateWebSearchToggleUi() {
+  const btn = $("btn-web-search");
+  if (!btn) return;
+  const show = Boolean(state.webSearchSupported && state.mode === "adk");
+  btn.classList.toggle("hidden", !show);
+  btn.classList.toggle("active", Boolean(state.webSearch));
+  btn.setAttribute("aria-pressed", state.webSearch ? "true" : "false");
+  const sp = btn.querySelector("span");
+  if (sp) sp.textContent = state.webSearch ? "Web検索: ON" : "Web検索: OFF";
+}
+
+function setWebSearch(enabled, opts = {}) {
+  const { persist = true } = opts;
+  state.webSearch = Boolean(enabled);
+  if (persist) {
+    try {
+      localStorage.setItem(STORAGE_WEB_SEARCH, state.webSearch ? "1" : "0");
+    } catch {
+      // ignore
+    }
+  }
+  updateWebSearchToggleUi();
 }
 
 function buildWelcomeHtml() {
@@ -746,7 +789,7 @@ function ensureUiClockLoop() {
     if (clk) clk.textContent = `${sec}s`;
     if (!run.autoCollapsed) {
       const lbl = liveCard.querySelector(".thinking-label");
-      if (lbl) lbl.textContent = `推論中...（${sec}s・${run.thoughtText.length.toLocaleString()}文字）`;
+      if (lbl) lbl.textContent = `推論中...（${run.thoughtText.length.toLocaleString()}文字）`;
     }
   }, 200);
 }
@@ -809,7 +852,7 @@ function renderActiveRunOverlay(sessionId) {
         det.open = false;
         const sum = det.querySelector(".thinking-summary-left");
         if (sum) {
-          sum.innerHTML = `<span class="with-ico">${ico("think", "ico-xs")}<span>推論完了（${run.thinkElapsedSec || "0.0"}s・${run.thoughtText.length.toLocaleString()}文字）</span></span>`;
+          sum.innerHTML = `<span class="with-ico">${ico("think", "ico-xs")}<span>推論完了（${run.thoughtText.length.toLocaleString()}文字）</span></span>`;
         }
       }
     }
@@ -1896,6 +1939,32 @@ function renderViewer(payload) {
     return;
   }
 
+  if (viewer_kind === "web") {
+    const safeSrc = safeExternalUrl(data.source_url);
+    const linksHtml = safeSrc
+      ? `<div class="viewer-links"><a class="ext-link-btn primary" href="${escapeHtml(safeSrc)}" target="_blank" rel="noopener noreferrer">${ico("link", "ico-xs")}<span>外部ページを開く</span></a></div>`
+      : "";
+    const bodyText = data.body_text || data.snippet || "";
+    const bodyLabel = data.body_text
+      ? `本文抜粋（${data.body_source === "pdf" ? "PDF抽出" : "HTML抽出"}）`
+      : "検索スニペット";
+    body.innerHTML = `
+      <h3 class="viewer-title">${escapeHtml(data.title)}</h3>
+      <div class="viewer-meta-grid">
+        <span class="chip chip-web with-ico">${ico("link", "ico-xs")}<span>${escapeHtml(data.tier_label || "Web参考情報")}</span></span>
+        ${data.domain ? `<span class="badge">${escapeHtml(data.domain)}</span>` : ""}
+        ${data.as_of ? `<span class="badge">日付: ${escapeHtml(data.as_of)}</span>` : ""}
+      </div>
+      ${linksHtml}
+      ${data.screened_query ? `<div class="viewer-loc-note with-ico">${ico("pin", "ico-xs")}<span>送信クエリ（抽象化済）: ${escapeHtml(data.screened_query)}</span></div>` : ""}
+      <div class="viewer-card highlight">
+        <div class="viewer-card-label"><span>${escapeHtml(bodyLabel)}</span><span>Web参考情報</span></div>
+        <div class="viewer-text">${escapeHtml(bodyText)}</div>
+      </div>
+    `;
+    return;
+  }
+
   if (viewer_kind === "reg_news") {
     const links = [];
     const safeSrc = safeExternalUrl(data.source_url);
@@ -2279,7 +2348,7 @@ async function consumeSessionSse(streamSessionId, fetchPromise, run, originalQue
               det.open = false;
               const sum = det.querySelector(".thinking-summary-left");
               if (sum) {
-                sum.innerHTML = `<span class="with-ico">${ico("think", "ico-xs")}<span>推論完了（${run.thinkElapsedSec}s・${run.thoughtText.length.toLocaleString()}文字）</span></span>`;
+                sum.innerHTML = `<span class="with-ico">${ico("think", "ico-xs")}<span>推論完了（${run.thoughtText.length.toLocaleString()}文字）</span></span>`;
               }
             }
             const ab = cardEl.querySelector(".live-answer-body");
@@ -2437,7 +2506,12 @@ async function sendQuery(text) {
   const fetchPromise = apiFetch(`/api/sessions/${encodeURIComponent(streamSessionId)}/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ message: q, mode: reqMode, sort: reqSort }),
+    body: JSON.stringify({
+      message: q,
+      mode: reqMode,
+      sort: reqSort,
+      web_search: Boolean(state.webSearch && state.webSearchSupported && reqMode === "adk"),
+    }),
     signal: controller.signal,
   });
   consumeSessionSse(streamSessionId, fetchPromise, run, q);
@@ -2649,6 +2723,16 @@ function initEvents() {
     btn.addEventListener("click", () => setMode(btn.dataset.mode));
   });
 
+  $("btn-web-search")?.addEventListener("click", () => {
+    setWebSearch(!state.webSearch);
+    showToast(
+      state.webSearch
+        ? "Web検索をONにしました（ローカルLLMで抽象化して検索します）"
+        : "Web検索をOFFにしました（ローカルDB・e-Govのみ）",
+      "info"
+    );
+  });
+
   $("sort-select").addEventListener("change", (e) => {
     state.sort = e.target.value;
   });
@@ -2723,6 +2807,10 @@ function initEvents() {
       setMode(savedMode, { persist: false });
     } else {
       setMode(state.mode, { persist: false });
+    }
+    const savedWeb = localStorage.getItem(STORAGE_WEB_SEARCH);
+    if (savedWeb === "1") {
+      setWebSearch(true, { persist: false });
     }
   } catch {
     // ignore

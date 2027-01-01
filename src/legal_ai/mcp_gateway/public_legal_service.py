@@ -24,6 +24,7 @@ from .reg_news_adapter import RegNewsAdapter
 from .registry import SourceRegistry
 from .synonyms import SynonymExpander
 from .uri import KNOWN_SCHEMES, format_law_uri, parse_unified_uri
+from .web_search_client import WebSearchClient
 
 __all__ = [
     "KNOWN_SCHEMES",
@@ -60,6 +61,15 @@ class PublicLegalService:
         self.fsa_gl = FsaGlAdapter(cfg.resolve_path(cfg.paths.fsa_gl_db), synonyms=self.synonyms)
         self.fsa_qa = FsaQaAdapter(cfg.resolve_path(cfg.paths.fsa_qa_db), synonyms=self.synonyms)
         self.reg_news = RegNewsAdapter(cfg.resolve_path(cfg.paths.reg_news_db), synonyms=self.synonyms)
+        self.web_search = WebSearchClient(
+            cfg.resolve_path(cfg.paths.web_cache_db),
+            enabled=cfg.web_search.enabled,
+            provider=cfg.web_search.provider,
+            searxng_url=cfg.web_search.searxng_url,
+            timeout_sec=cfg.web_search.timeout_sec,
+            max_results=cfg.web_search.max_results,
+            allow_page_fetch=cfg.web_search.allow_page_fetch,
+        )
         self.audit_db_path = cfg.resolve_path(cfg.paths.audit_db)
         self.audit_db_path.parent.mkdir(parents=True, exist_ok=True)
         self._audit_lock = threading.Lock()
@@ -72,6 +82,7 @@ class PublicLegalService:
         self.registry.register("fsa_gl", self._resolve_fsa_gl)
         self.registry.register("fsa_qa", self._resolve_fsa_qa)
         self.registry.register("reg_news", self._resolve_reg_news)
+        self.registry.register("web", self._resolve_web)
         self.registry.register("law", self._resolve_law)
 
     @contextlib.contextmanager
@@ -259,6 +270,47 @@ class PublicLegalService:
         )
         return res
 
+    def search_web(
+        self,
+        safe_query: str,
+        *,
+        limit: int | None = None,
+        actor: str = "service",
+        matter_id: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """抽象化済みクエリによるWeb検索（SearXNG＋監査ログ自動記録付き）。"""
+        res = self.web_search.search(safe_query, limit=limit)
+        self.log_search(
+            actor,
+            f"web:{self.web_search.provider}",
+            sanitize_text_input(safe_query),
+            int(res.get("shown", 0)),
+            matter_id=matter_id,
+            session_id=session_id,
+        )
+        return res
+
+    def fetch_web_page(
+        self,
+        web_id_or_uri: str,
+        *,
+        actor: str = "service",
+        matter_id: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Web検索で取得済みの `web:W...` 記事本文をSSRF防御付きで取得・キャッシュする。"""
+        res = self.web_search.fetch_page(web_id_or_uri)
+        self.log_search(
+            actor,
+            "web:fetch_page",
+            sanitize_text_input(web_id_or_uri),
+            1 if res.get("found") else 0,
+            matter_id=matter_id,
+            session_id=session_id,
+        )
+        return res
+
     def get_law_history(
         self,
         law_id: str,
@@ -331,6 +383,9 @@ class PublicLegalService:
 
     def _resolve_reg_news(self, parsed: dict[str, Any], _context_window: int) -> dict[str, Any]:
         return self.reg_news.get_text(parsed["item_uid"])
+
+    def _resolve_web(self, parsed: dict[str, Any], _context_window: int) -> dict[str, Any]:
+        return self.web_search.get_text(parsed["web_id"])
 
     def _resolve_law(self, parsed: dict[str, Any], _context_window: int) -> dict[str, Any]:
         # N-2: `-` は条の枝番専用、項は `:pN` のみ。`-N` の項フォールバックは禁止（架空の枝番が別項に誤解決されるのを防ぐ）

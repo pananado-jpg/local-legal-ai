@@ -19,6 +19,8 @@
   --qa-fg: #56d4dd;
   --news-bg: rgba(247, 129, 102, 0.16);
   --news-fg: #ffa198;
+  --web-bg: rgba(121, 192, 255, 0.14);
+  --web-fg: #a5d6ff;
   --law-bg: rgba(56, 139, 253, 0.16);
   --law-fg: #79c0ff;
   --hanrei-bg: rgba(63, 185, 80, 0.16);
@@ -50,6 +52,8 @@
   --qa-fg: #0e7490;
   --news-bg: rgba(207, 75, 39, 0.12);
   --news-fg: #cf4b27;
+  --web-bg: rgba(9, 105, 218, 0.10);
+  --web-fg: #1f6feb;
   --law-bg: rgba(9, 105, 218, 0.12);
   --law-fg: #0969da;
   --hanrei-bg: rgba(26, 127, 55, 0.12);
@@ -420,6 +424,7 @@ html, body {
 .uri-chip.fsa_gl { background: var(--gl-bg); color: var(--gl-fg); border-color: rgba(210, 153, 34, 0.38); }
 .uri-chip.fsa_qa { background: var(--qa-bg); color: var(--qa-fg); border-color: rgba(57, 197, 207, 0.38); }
 .uri-chip.reg_news { background: var(--news-bg); color: var(--news-fg); border-color: rgba(247, 129, 102, 0.38); }
+.uri-chip.web { background: var(--web-bg); color: var(--web-fg); border-color: rgba(121, 192, 255, 0.40); }
 .uri-chip.law { background: var(--law-bg); color: var(--law-fg); border-color: rgba(56, 139, 253, 0.35); }
 .uri-chip.hanrei { background: var(--hanrei-bg); color: var(--hanrei-fg); border-color: rgba(63, 185, 80, 0.35); }
 .uri-chip:hover { filter: brightness(1.18); text-decoration: underline; }
@@ -434,7 +439,22 @@ html, body {
 .chip-gl { background: var(--gl-bg); color: var(--gl-fg); }
 .chip-qa { background: var(--qa-bg); color: var(--qa-fg); }
 .chip-news { background: var(--news-bg); color: var(--news-fg); }
+.chip-web { background: var(--web-bg); color: var(--web-fg); }
 .chip-law { background: var(--law-bg); color: var(--law-fg); }
+
+.composer-left-controls { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.web-toggle-btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+  border: 1px solid var(--border); background: var(--bg); color: var(--muted);
+  cursor: pointer; transition: all 0.15s ease;
+}
+.web-toggle-btn:hover { border-color: var(--primary); color: var(--fg); }
+.web-toggle-btn.active {
+  background: var(--web-bg); color: var(--web-fg);
+  border-color: var(--primary);
+}
+.web-toggle-btn.hidden { display: none; }
 .chip-gate { background: var(--hanrei-bg); color: var(--hanrei-fg); }
 
 .step-trace-bar {

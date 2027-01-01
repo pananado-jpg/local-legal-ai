@@ -36,6 +36,8 @@ _SEARCH_RETRIEVAL_TOOLS = frozenset(
         "pub_law_get_article",
         "pub_law_history",
         "pub_law_diff",
+        "web_legal_search",
+        "web_fetch_page",
     }
 )
 
@@ -48,7 +50,9 @@ def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 12, retry_b
     blocked = [t for t in cfg.guards.blocked_private_terms if t]
 
     def _before_tool(tool: BaseTool, args: dict[str, Any], tool_context: ToolContext) -> dict[str, Any] | None:
-        if tool.name.startswith("web_") and blocked:
+        # web_legal_search は内部でローカルLLM抽象化＋機密語除去を行うため事前ブロックせず通過させ、
+        # それ以外の未スクリーニング web_* ツールのみ厳格ブロックする
+        if tool.name.startswith("web_") and tool.name != "web_legal_search" and blocked:
             blob = json.dumps(args, ensure_ascii=False)
             found = [term for term in blocked if term in blob]
             if found:
@@ -179,6 +183,7 @@ def _record_tool_evidence(
         "pub_law_get_article",
         "pub_law_history",
         "pub_law_diff",
+        "web_legal_search",
     ):
         traces: list[dict[str, Any]] = list(tool_context.state.get("research:search_traces") or [])
         q_list = [str(v) for k, v in (args or {}).items() if k in ("keywords", "law_id", "article") and v]

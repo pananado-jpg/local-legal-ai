@@ -8,7 +8,7 @@
   <link rel="icon" type="image/svg+xml" href="/static/icon-brand.svg" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="/static/vendor/katex.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=26" />
+  <link rel="stylesheet" href="/static/styles.css?v=27" />
   <script defer src="/static/vendor/marked.min.js"></script>
   <script defer src="/static/vendor/purify.min.js"></script>
   <script defer src="/static/vendor/katex.min.js"></script>
@@ -96,7 +96,13 @@
             placeholder="キーワード・法令名・質問を入力（Ctrl+Enterで送信）"
           ></textarea>
           <div class="composer-actions">
-            <span class="composer-hint" id="mode-hint">高速調査</span>
+            <div class="composer-left-controls">
+              <span class="composer-hint" id="mode-hint">高速調査</span>
+              <button type="button" id="btn-web-search" class="web-toggle-btn hidden" aria-pressed="false" title="ローカルLLMでクエリ抽象化してから外部Web検索（法律事務所ニュースレター等）を併用">
+                <svg class="ico ico-xs" aria-hidden="true"><use href="/static/icons.svg#ico-link"></use></svg>
+                <span>Web検索: OFF</span>
+              </button>
+            </div>
             <div class="composer-right-controls">
               <label class="sort-label" for="sort-select">並び順:</label>
               <select id="sort-select" class="sort-select" title="高速調査の並び順">
@@ -237,6 +243,6 @@
 
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script defer src="/static/app.js?v=33"></script>
+  <script defer src="/static/app.js?v=34"></script>
 </body>
 </html>

@@ -10,7 +10,7 @@ class CitationRef(BaseModel):
 
     uri: str | None = Field(
         default=None,
-        description="統一URI（law:... / fsa_gl:... / fsa_qa:... / fsa_pc:... / reg_news:... / hanrei:...）",
+        description="統一URI（law:... / fsa_gl:... / fsa_qa:... / fsa_pc:... / reg_news:... / web:... / hanrei:...）",
     )
     label: str | None = Field(
         default=None,

@@ -51,6 +51,7 @@ def sample_cfg(tmp_path: pathlib.Path) -> RuntimeConfig:
     cfg.paths.reg_news_db = str(sample_dir / "reg_news.sqlite")
     cfg.paths.law_master_json = str(sample_dir / "laws_sample.json")
     cfg.paths.egov_cache_db = str(sample_dir / "egov_cache.sqlite")
+    cfg.paths.web_cache_db = str(sample_dir / "web_cache.sqlite")
     cfg.paths.audit_db = str(sample_dir / "audit_logs.sqlite")
     cfg.paths.synonyms_yaml = str(REPO_ROOT / "examples" / "synonyms.yaml")
     cfg.paths.skills_dir = str(REPO_ROOT / "skills")
@@ -688,6 +689,50 @@ async def test_adversarial_round5_regressions_offline(
     )
     assert "3.5%ルールの適用範囲" in out["preview_markdown"] and "(TOB) 規制の概要" in out["preview_markdown"]
     assert "(1) " not in out["preview_markdown"] and "law:356AC0000000059#12-2" not in out["preview_markdown"]
+
+
+def test_step3_web_screener_and_ssrf_offline(sample_cfg: RuntimeConfig, tmp_path: pathlib.Path) -> None:
+    """Offline tests for local web query screener, SSRF guard, and web:W... cache resolution."""
+    import sqlite3
+
+    from legal_ai.harness.web_query_screener import screen_web_query_via_local_llm
+    from legal_ai.mcp_gateway.web_search_client import (
+        WebSearchClient,
+        _is_public_ip,
+        classify_web_tier,
+        make_web_id,
+    )
+
+    off_cfg = sample_cfg.model_copy(deep=True)
+    off_cfg.llm.provider = "gemini"
+    scr = screen_web_query_via_local_llm(
+        off_cfg, "サンプル秘密顧客株式会社の極秘案件コードXに関する公開買付30%ルール改正"
+    )
+    assert "サンプル秘密顧客株式会社" not in scr["safe_query"]
+    assert "極秘案件コードX" not in scr["safe_query"]
+    assert "公開買付30%ルール改正" in scr["safe_query"]
+
+    for bad_ip in ("127.0.0.1", "10.0.0.1", "192.168.1.5", "169.254.169.254", "100.64.0.5", "::1"):
+        assert _is_public_ip(bad_ip) is False
+    assert _is_public_ip("93.184.216.34") is True
+    assert classify_web_tier("https://www.nishimura.com/ja/news.pdf")[0] == "law_firm_or_pro"
+
+    url = "https://www.nishimura.com/sites/default/files/ma_2509.pdf"
+    wid = make_web_id(url)
+    assert parse_unified_uri(f"web:{wid}")["supported"] is True
+    wdb = tmp_path / "web_cache.sqlite"
+    WebSearchClient(wdb, enabled=True)
+    with sqlite3.connect(wdb) as con:
+        con.execute(
+            "INSERT INTO web_item VALUES (?, ?, 'www.nishimura.com', '公開買付改正解説', '30%ルール', '本文', 'pdf', 'law_firm_or_pro', '法律事務所・実務解説', '公開買付 30%', '2026-05-01', '2026-05-02')",
+            (wid, url),
+        )
+        con.commit()
+    cfg_w = sample_cfg.model_copy(deep=True)
+    cfg_w.paths.web_cache_db = str(wdb)
+    cfg_w.web_search.enabled = True
+    doc = PublicLegalService(cfg_w).get_text(f"web:{wid}")
+    assert doc["found"] is True and doc["source_type"] == "web" and "本文" in doc["full_text"]
 
 
 @pytest.mark.live

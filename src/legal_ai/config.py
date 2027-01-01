@@ -29,6 +29,7 @@ class PathsConfig(BaseModel):
     law_master_json: str = "/data/public/laws/法令名簿_eGov.json"
     synonyms_yaml: str = "/data/public/fsa_pc/synonyms.yaml"
     egov_cache_db: str = "/data/public/laws/egov_cache.sqlite"
+    web_cache_db: str = "/data/private/web_cache.sqlite"
     session_db: str = "/data/private/adk_sessions.sqlite"
     audit_db: str = "/data/private/audit_logs.sqlite"
     skills_dir: str = "./skills"
@@ -41,6 +42,15 @@ class EgovConfig(BaseModel):
     cache_ttl_days: int = 7
     timeout_sec: float = 15.0
     allow_network: bool = True
+
+
+class WebSearchConfig(BaseModel):
+    enabled: bool = False
+    provider: str = "searxng"
+    searxng_url: str = "http://127.0.0.1:8888"
+    timeout_sec: float = 12.0
+    max_results: int = 8
+    allow_page_fetch: bool = True
 
 
 class GuardsConfig(BaseModel):
@@ -60,6 +70,7 @@ class RuntimeConfig(BaseModel):
     llm: LlmConfig = Field(default_factory=LlmConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
     egov: EgovConfig = Field(default_factory=EgovConfig)
+    web_search: WebSearchConfig = Field(default_factory=WebSearchConfig)
     guards: GuardsConfig = Field(default_factory=GuardsConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
 

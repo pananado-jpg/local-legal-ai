@@ -43,7 +43,7 @@ MUTED = RGBColor(0x57, 0x60, 0x6A)
 WHITE = RGBColor(0xFF, 0xFF, 0xFF)
 
 _INLINE_BRACKET_URI_RE = re.compile(
-    r"(?:\[|【)\s*((?:law|fsa_gl|fsa_qa|fsa_pc|reg_news|hanrei):[^\]】\s,`」>]+)\s*(?:\]|】)",
+    r"(?:\[|【)\s*((?:law|fsa_gl|fsa_qa|fsa_pc|reg_news|web|hanrei):[^\]】\s,`」>]+)\s*(?:\]|】)",
     re.IGNORECASE,
 )
 _KNOWN_URI_BODY = KNOWN_URI_RE.pattern.removeprefix("(?i)")
@@ -59,7 +59,7 @@ _LEADING_NUM_RE = re.compile(
     r")"
 )
 _INTERNAL_ID_SUFFIX_RE = re.compile(
-    r"\s*[\(（](?:(?:P\d+#Q\d+)|(?:H\d+(?:#\d+)?)|(?:(?:law|fsa_gl|fsa_qa|fsa_pc|reg_news|hanrei):[^\)）]+))[\)）]\s*$",
+    r"\s*[\(（](?:(?:P\d+#Q\d+)|(?:H\d+(?:#\d+)?)|(?:(?:law|fsa_gl|fsa_qa|fsa_pc|reg_news|web|hanrei):[^\)）]+))[\)）]\s*$",
     re.IGNORECASE,
 )
 
@@ -339,6 +339,14 @@ def _format_footnote_text(
                 label = f"{site_name}「{title}」" if site_name else f"「{title}」"
                 meta["title"] = label
                 parts.append(f"{label}{as_of}")
+            elif src_type == "web":
+                tier_lbl = str(doc.get("tier_label") or "Web参考情報")
+                domain = str(doc.get("domain") or "").strip()
+                title = _strip_internal_ids(str(doc.get("title") or "")) or "Web記事"
+                dom_str = f"（{domain}）" if domain else ""
+                label = f"【{tier_lbl}】「{title}」{dom_str}"
+                meta["title"] = label
+                parts.append(label)
             elif src_type == "hanrei":
                 title = _strip_internal_ids(str(doc.get("title") or "")) or "裁判例"
                 as_of = f"言渡日：{doc['as_of']}" if doc.get("as_of") else ""

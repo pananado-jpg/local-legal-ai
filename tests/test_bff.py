@@ -35,6 +35,7 @@ def client(tmp_path: pathlib.Path) -> TestClient:
     cfg.paths.reg_news_db = str(sample_dir / "reg_news.sqlite")
     cfg.paths.law_master_json = str(sample_dir / "laws_sample.json")
     cfg.paths.egov_cache_db = str(sample_dir / "egov_cache.sqlite")
+    cfg.paths.web_cache_db = str(sample_dir / "web_cache.sqlite")
     cfg.paths.session_db = str(sample_dir / "adk_sessions.sqlite")
     cfg.paths.audit_db = str(sample_dir / "audit_logs.sqlite")
     cfg.paths.synonyms_yaml = str(REPO_ROOT / "examples" / "synonyms.yaml")

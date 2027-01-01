@@ -1794,10 +1794,15 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                             and adk_gate_st != "clarification"
                             and session_id not in deleted_sessions
                         ):
-                            if (
-                                adk_gate_st == "escalated_to_human"
-                                and not adk_citations
-                                and len(str(rec.messages[-1].get("text") or "")) < 400
+                            # M7: 検証済み一次資料（非Web）が0件のまま未確定/未接続/該当なし/Webのみになった場合は文字数に関わらず自動起案をスキップ
+                            has_primary_cites = any(
+                                not str(c.get("uri") or "").startswith("web:") for c in adk_citations
+                            )
+                            if not has_primary_cites and adk_gate_st in (
+                                "escalated_to_human",
+                                "verification_unavailable",
+                                "no_hits",
+                                "web_only",
                             ):
                                 await _emit(
                                     "step_update",

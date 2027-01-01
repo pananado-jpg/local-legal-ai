@@ -74,7 +74,8 @@ _BROWSER_HEADERS = {
 
 
 def make_web_id(url: str) -> str:
-    h = hashlib.sha1((url or "").strip().encode("utf-8")).hexdigest()[:8]
+    """M9: 64-bit SHA-256 deterministic web ID (`W<16hex>`)."""
+    h = hashlib.sha256((url or "").strip().encode("utf-8")).hexdigest()[:16]
     return f"W{h}"
 
 
@@ -95,12 +96,15 @@ def classify_web_tier(url: str, title: str = "") -> tuple[str, str]:
 
 
 def _is_public_ip(ip_str: str) -> bool:
-    """Strictly verify IP is globally routable (blocks loopback, RFC1918, link-local, CGNAT/Tailscale 100.64/10, ULA)."""
+    """Strictly verify IP is globally routable (blocks loopback, RFC1918, link-local, site-local IPv6, CGNAT/Tailscale 100.64/10, ULA)."""
     try:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return False
     if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+        return False
+    # M4: Block deprecated IPv6 site-local fec0::/10 as well
+    if isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local:
         return False
     # Explicitly block CGNAT / Tailscale 100.64.0.0/10 on IPv4
     if isinstance(ip, ipaddress.IPv4Address) and ip in ipaddress.IPv4Network("100.64.0.0/10"):
@@ -108,25 +112,31 @@ def _is_public_ip(ip_str: str) -> bool:
     return ip.is_global
 
 
-def _validate_public_https_url(url: str) -> tuple[bool, str]:
+def _validate_public_https_url(url: str) -> tuple[bool, str, str]:
+    """Validate URL is https:// with all resolved DNS A/AAAA records strictly public.
+    Returns (ok, safe_url_or_error, pinned_ip).
+    """
     safe = safe_external_url(url)
     if not safe:
-        return False, "only_https_urls_allowed"
+        return False, "only_https_urls_allowed", ""
     parsed = urllib.parse.urlparse(safe)
     host = (parsed.hostname or "").strip().lower()
     if not host or host in ("localhost", "ip6-localhost") or host.endswith(".local"):
-        return False, "private_host_blocked"
+        return False, "private_host_blocked", ""
     try:
         infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
     except OSError:
-        return False, "dns_resolution_failed"
+        return False, "dns_resolution_failed", ""
     if not infos:
-        return False, "dns_empty"
+        return False, "dns_empty", ""
+    pinned_ip = ""
     for info in infos:
         ip_str = str(info[4][0])
         if not _is_public_ip(ip_str):
-            return False, f"non_public_ip_blocked:{ip_str}"
-    return True, safe
+            return False, f"non_public_ip_blocked:{ip_str}", ""
+        if not pinned_ip:
+            pinned_ip = ip_str
+    return True, safe, pinned_ip
 
 
 class _SimpleHtmlTextExtractor(HTMLParser):
@@ -135,21 +145,22 @@ class _SimpleHtmlTextExtractor(HTMLParser):
     _SKIP_TAGS = frozenset({"script", "style", "noscript", "nav", "header", "footer", "aside", "svg"})
     _BLOCK_TAGS = frozenset({"p", "div", "li", "h1", "h2", "h3", "h4", "tr", "br", "article", "section"})
 
-    def __init__(self) -> None:
+    def __init__(self, *, skip_tags: frozenset[str] | None = None) -> None:
         super().__init__()
+        self._skip_tags = skip_tags if skip_tags is not None else self._SKIP_TAGS
         self._skip_depth = 0
         self._parts: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
-        if t in self._SKIP_TAGS:
+        if t in self._skip_tags:
             self._skip_depth += 1
         elif t in self._BLOCK_TAGS and self._skip_depth == 0:
             self._parts.append("\n")
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
-        if t in self._SKIP_TAGS and self._skip_depth > 0:
+        if t in self._skip_tags and self._skip_depth > 0:
             self._skip_depth -= 1
         elif t in self._BLOCK_TAGS and self._skip_depth == 0:
             self._parts.append("\n")
@@ -167,24 +178,43 @@ class _SimpleHtmlTextExtractor(HTMLParser):
         return "\n".join(lines)
 
 
+_META_CHARSET_RE = re.compile(rb"<meta[^>]+charset=['\"]?\s*([A-Za-z0-9_\-]+)", re.IGNORECASE)
+_MINIMAL_SKIP_TAGS = frozenset({"script", "style", "noscript", "svg"})
+
+
 def _extract_html_text(raw_bytes: bytes, content_type: str = "") -> str:
-    enc = "utf-8"
+    enc = ""
     m = re.search(r"charset=([A-Za-z0-9_\-]+)", content_type or "", re.IGNORECASE)
     if m:
         enc = m.group(1)
+    if not enc:
+        # M6: Detect <meta charset="Shift_JIS"> / <meta http-equiv="Content-Type" ... charset=...> in head
+        mm = _META_CHARSET_RE.search(raw_bytes[:4096])
+        if mm:
+            enc = mm.group(1).decode("ascii", errors="ignore")
+    if not enc:
+        enc = "utf-8"
+    if enc.lower() in ("shift_jis", "shift-jis", "sjis", "x-sjis"):
+        enc = "cp932"
     try:
         text = raw_bytes.decode(enc, errors="replace")
     except LookupError:
         text = raw_bytes.decode("utf-8", errors="replace")
     parser = _SimpleHtmlTextExtractor()
     parser.feed(text)
-    return parser.get_text()
+    extracted = parser.get_text()
+    if not extracted:
+        # M6: Fallback when an unclosed <nav>/<header> swallows the page body
+        fb_parser = _SimpleHtmlTextExtractor(skip_tags=_MINIMAL_SKIP_TAGS)
+        fb_parser.feed(text)
+        extracted = fb_parser.get_text()
+    return extracted
 
 
 def _extract_pdf_bytes(raw_bytes: bytes, max_pages: int = 8, max_chars: int = 6000) -> str:
     if not raw_bytes.startswith(b"%PDF"):
         return ""
-    # Try PyMuPDF first, then pypdf
+    # Try PyMuPDF first, then pypdf (M3: catch all parser errors including PdfReadError)
     try:
         import fitz  # type: ignore[import-not-found]
 
@@ -198,12 +228,12 @@ def _extract_pdf_bytes(raw_bytes: bytes, max_pages: int = 8, max_chars: int = 60
                 break
         doc.close()
         return "\n".join(out)[:max_chars]
-    except (ImportError, OSError, RuntimeError, ValueError):
+    except Exception:  # noqa: BLE001, S110
         pass
     try:
         import io
 
-        from pypdf import PdfReader  # type: ignore[import-not-found]
+        from pypdf import PdfReader
 
         reader = PdfReader(io.BytesIO(raw_bytes))
         out = []
@@ -214,7 +244,7 @@ def _extract_pdf_bytes(raw_bytes: bytes, max_pages: int = 8, max_chars: int = 60
             if sum(len(x) for x in out) >= max_chars:
                 break
         return "\n".join(out)[:max_chars]
-    except (ImportError, OSError, RuntimeError, ValueError):
+    except Exception:  # noqa: BLE001
         return ""
 
 
@@ -270,16 +300,20 @@ class WebSearchClient:
                     tier_label TEXT NOT NULL DEFAULT 'Web参考情報',
                     screened_query TEXT NOT NULL DEFAULT '',
                     published_date TEXT,
-                    fetched_at TEXT NOT NULL
+                    fetched_at TEXT NOT NULL,
+                    body_fetched_at TEXT
                 );
                 """
             )
+            cols = {str(r[1]) for r in con.execute("PRAGMA table_info(web_item)").fetchall()}
+            if "body_fetched_at" not in cols:
+                con.execute("ALTER TABLE web_item ADD COLUMN body_fetched_at TEXT")
 
     def probe_online(self, timeout: float = 1.0) -> bool:
         if not self.enabled:
             return False
         try:
-            with httpx.Client(timeout=timeout) as client:
+            with httpx.Client(timeout=timeout, trust_env=False) as client:
                 r = client.get(f"{self.searxng_url}/healthz")
                 return r.status_code == 200
         except httpx.HTTPError:
@@ -340,7 +374,7 @@ class WebSearchClient:
             "language": "ja-JP",
         }
         try:
-            with httpx.Client(timeout=self.timeout_sec) as client:
+            with httpx.Client(timeout=self.timeout_sec, trust_env=False) as client:
                 resp = client.get(url, params=params)
                 resp.raise_for_status()
                 payload = resp.json()
@@ -359,34 +393,36 @@ class WebSearchClient:
         items: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
 
-        with self._connect() as con:
-            for r in raw_results:
-                if len(items) >= cap:
-                    break
-                raw_url = safe_external_url(str(r.get("url") or ""))
-                if not raw_url:
-                    continue
-                wid = make_web_id(raw_url)
-                if wid in seen_ids:
-                    continue
-                seen_ids.add(wid)
-                title = re.sub(r"\s+", " ", str(r.get("title") or raw_url)).strip()[:200]
-                snippet = re.sub(r"\s+", " ", str(r.get("content") or "")).strip()[:400]
-                domain = (urllib.parse.urlparse(raw_url).hostname or "").lower()
-                tier, tier_label = classify_web_tier(raw_url, title)
-                pub_date = str(r.get("publishedDate") or "")[:10] or None
+        try:
+            with self._connect() as con:
+                for r in raw_results:
+                    if len(items) >= cap:
+                        break
+                    raw_url = safe_external_url(str(r.get("url") or ""))
+                    if not raw_url:
+                        continue
+                    wid = make_web_id(raw_url)
+                    if wid in seen_ids:
+                        continue
+                    seen_ids.add(wid)
+                    title = re.sub(r"\s+", " ", str(r.get("title") or raw_url)).strip()[:200]
+                    snippet = re.sub(r"\s+", " ", str(r.get("content") or "")).strip()[:400]
+                    domain = (urllib.parse.urlparse(raw_url).hostname or "").lower()
+                    tier, tier_label = classify_web_tier(raw_url, title)
+                    pub_date = str(r.get("publishedDate") or "")[:10] or None
 
-                existing = con.execute(
-                    "SELECT body_text, body_source FROM web_item WHERE web_id = ?",
-                    (wid,),
-                ).fetchone()
-                if existing is None:
+                    # H2/M5/M6/M9: Atomic UPSERT; never overwrite mismatched URL, never overwrite non-empty snippet, never store cross-matter query
                     con.execute(
                         """
                         INSERT INTO web_item(
                             web_id, url, domain, title, snippet, body_text, body_source,
                             source_tier, tier_label, screened_query, published_date, fetched_at
-                        ) VALUES (?, ?, ?, ?, ?, '', 'snippet_only', ?, ?, ?, ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, '', 'snippet_only', ?, ?, '', ?, ?)
+                        ON CONFLICT(web_id) DO UPDATE SET
+                            title = CASE WHEN web_item.title = '' THEN excluded.title ELSE web_item.title END,
+                            snippet = CASE WHEN web_item.snippet = '' THEN excluded.snippet ELSE web_item.snippet END,
+                            fetched_at = excluded.fetched_at
+                        WHERE web_item.url = excluded.url
                         """,
                         (
                             wid,
@@ -396,35 +432,40 @@ class WebSearchClient:
                             snippet,
                             tier,
                             tier_label,
-                            q,
                             pub_date,
                             now_iso,
                         ),
                     )
-                else:
-                    con.execute(
-                        """
-                        UPDATE web_item SET title = ?, snippet = ?, source_tier = ?,
-                            tier_label = ?, screened_query = ?, fetched_at = ?
-                        WHERE web_id = ?
-                        """,
-                        (title, snippet, tier, tier_label, q, now_iso, wid),
-                    )
+                    stored = con.execute(
+                        "SELECT url, domain, source_tier, tier_label FROM web_item WHERE web_id = ?",
+                        (wid,),
+                    ).fetchone()
+                    if stored and str(stored["url"]) != raw_url:
+                        continue
 
-                items.append(
-                    {
-                        "uri": f"web:{wid}",
-                        "web_id": wid,
-                        "source_type": "web",
-                        "source_tier": tier,
-                        "tier_label": tier_label,
-                        "domain": domain,
-                        "title": title,
-                        "url": raw_url,
-                        "date": pub_date,
-                        "snippet": snippet,
-                    }
-                )
+                    items.append(
+                        {
+                            "uri": f"web:{wid}",
+                            "web_id": wid,
+                            "source_type": "web",
+                            "source_tier": str(stored["source_tier"]) if stored else tier,
+                            "tier_label": str(stored["tier_label"]) if stored else tier_label,
+                            "domain": str(stored["domain"]) if stored else domain,
+                            "title": title,
+                            "url": str(stored["url"]) if stored else raw_url,
+                            "date": pub_date,
+                            "snippet": snippet,
+                        }
+                    )
+        except sqlite3.Error as exc:
+            return {
+                "available": False,
+                "total": 0,
+                "items": [],
+                "screened_query": q,
+                "error": f"web_cache_db_error:{type(exc).__name__}",
+                "error_kind": "db_unavailable",
+            }
 
         return {
             "available": True,
@@ -446,44 +487,91 @@ class WebSearchClient:
         wid = (web_id_or_uri or "").strip()
         if wid.lower().startswith("web:"):
             wid = wid.split(":", 1)[1]
-        if not re.fullmatch(r"W[0-9a-f]{8}", wid):
+        if not re.fullmatch(r"W[0-9a-f]{8}(?:[0-9a-f]{8})?", wid):
             return {
                 "found": False,
                 "error": f"invalid_web_id:{web_id_or_uri}",
                 "error_kind": "not_found",
             }
 
-        with self._connect() as con:
-            row = con.execute("SELECT * FROM web_item WHERE web_id = ?", (wid,)).fetchone()
+        try:
+            with self._connect() as con:
+                row = con.execute("SELECT * FROM web_item WHERE web_id = ?", (wid,)).fetchone()
+        except sqlite3.Error as exc:
+            return {
+                "found": False,
+                "error": f"web_cache_db_error:{type(exc).__name__}",
+                "error_kind": "db_unavailable",
+            }
         if not row:
             return {
                 "found": False,
                 "error": f"web_id_{wid}_not_in_search_cache",
                 "error_kind": "not_found",
             }
+        # M6: Respect 7-day TTL on cached body_text using body_fetched_at
         if row["body_text"]:
-            return self.get_text(wid)
+            bf_at = str(row["body_fetched_at"] or row["fetched_at"] or "")
+            fresh = False
+            if bf_at:
+                try:
+                    dt_bf = dt.datetime.fromisoformat(bf_at)
+                    if dt_bf.tzinfo is None:
+                        dt_bf = dt_bf.replace(tzinfo=dt.UTC)
+                    fresh = (dt.datetime.now(dt.UTC) - dt_bf).total_seconds() < 7 * 86400
+                except ValueError:
+                    fresh = False
+            if fresh:
+                return self.get_text(wid)
 
         target_url = str(row["url"])
-        # Re-validate public IP on every redirect hop (max 3 hops) to defeat DNS/redirect SSRF
+        # M4/H5: Validate public IP on every redirect hop, connect directly to pinned IP with SNI/Host (trust_env=False),
+        # and reclassify final domain & tier from the final destination URL.
         cur_url = target_url
+        final_url = target_url
         raw_bytes = b""
         content_type = ""
+        truncated_by_size = False
+        max_bytes = 4 * 1024 * 1024
         try:
             with httpx.Client(
                 timeout=self.timeout_sec,
                 headers=_BROWSER_HEADERS,
                 follow_redirects=False,
+                trust_env=False,
             ) as client:
                 for _ in range(4):
-                    ok, safe_or_err = _validate_public_https_url(cur_url)
+                    ok, safe_or_err, pinned_ip = _validate_public_https_url(cur_url)
                     if not ok:
                         return {
                             "found": False,
                             "error": f"ssrf_blocked:{safe_or_err}",
                             "error_kind": "not_found",
                         }
-                    with client.stream("GET", safe_or_err) as resp:
+                    final_url = safe_or_err
+                    pu = urllib.parse.urlparse(safe_or_err)
+                    orig_host = pu.hostname or ""
+                    port = pu.port or 443
+                    ip_netloc = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+                    if port != 443:
+                        ip_netloc = f"{ip_netloc}:{port}"
+                    pinned_url = urllib.parse.urlunparse(
+                        (
+                            "https",
+                            ip_netloc,
+                            pu.path or "/",
+                            pu.params,
+                            pu.query,
+                            "",
+                        )
+                    )
+                    host_hdr = orig_host if port == 443 else f"{orig_host}:{port}"
+                    with client.stream(
+                        "GET",
+                        pinned_url,
+                        headers={"Host": host_hdr},
+                        extensions={"sni_hostname": orig_host.encode("idna")},
+                    ) as resp:
                         if resp.status_code in (301, 302, 303, 307, 308):
                             loc = resp.headers.get("location") or ""
                             cur_url = urllib.parse.urljoin(safe_or_err, loc)
@@ -493,37 +581,92 @@ class WebSearchClient:
                         chunks: list[bytes] = []
                         total = 0
                         for chunk in resp.iter_bytes(chunk_size=65536):
-                            chunks.append(chunk)
                             total += len(chunk)
-                            if total > 4 * 1024 * 1024:  # 4MB cap
+                            if total > max_bytes:
+                                truncated_by_size = True
                                 break
+                            chunks.append(chunk)
                         raw_bytes = b"".join(chunks)
                         break
         except (httpx.HTTPError, OSError) as exc:
-            # Fall back cleanly to cached search snippet
             res = self.get_text(wid)
             res["fetch_warning"] = f"page_fetch_failed:{type(exc).__name__}"
             return res
 
-        low_url = cur_url.lower().split("?", 1)[0]
+        # H5: Reclassify final destination URL/domain/tier so cross-domain redirects can never impersonate official domains
+        final_domain = (urllib.parse.urlparse(final_url).hostname or "").lower()
+        final_tier, final_tier_label = classify_web_tier(final_url, str(row["title"]))
+        orig_domain = str(row["domain"] or "").lower()
+
+        low_url = final_url.lower().split("?", 1)[0]
         is_pdf = (
             ("application/pdf" in content_type.lower()) or low_url.endswith(".pdf") or raw_bytes.startswith(b"%PDF")
         )
+        fetch_warning: str | None = None
         if is_pdf:
-            extracted = _extract_pdf_bytes(raw_bytes, max_chars=max_chars)
-            body_src = "pdf" if extracted else "snippet_only"
+            if truncated_by_size:
+                extracted = ""
+                body_src = "snippet_only"
+                fetch_warning = "pdf_too_large"
+            else:
+                extracted = _extract_pdf_bytes(raw_bytes, max_chars=max_chars)
+                body_src = "pdf" if extracted else "snippet_only"
+                if not extracted:
+                    fetch_warning = "pdf_extract_failed"
         else:
             extracted = _extract_html_text(raw_bytes, content_type)[:max_chars]
             body_src = "html" if extracted else "snippet_only"
+            if not extracted:
+                fetch_warning = "html_extract_empty"
 
-        if extracted:
-            now_iso = dt.datetime.now(dt.UTC).isoformat()
+        now_iso = dt.datetime.now(dt.UTC).isoformat()
+        try:
             with self._connect() as con:
-                con.execute(
-                    "UPDATE web_item SET body_text = ?, body_source = ?, fetched_at = ? WHERE web_id = ?",
-                    (extracted, body_src, now_iso, wid),
-                )
-        return self.get_text(wid)
+                if extracted:
+                    con.execute(
+                        """
+                        UPDATE web_item
+                        SET url = ?, domain = ?, source_tier = ?, tier_label = ?,
+                            body_text = ?, body_source = ?, body_fetched_at = ?, fetched_at = ?
+                        WHERE web_id = ?
+                        """,
+                        (
+                            final_url,
+                            final_domain,
+                            final_tier,
+                            final_tier_label,
+                            extracted,
+                            body_src,
+                            now_iso,
+                            now_iso,
+                            wid,
+                        ),
+                    )
+                elif final_domain != orig_domain:
+                    con.execute(
+                        """
+                        UPDATE web_item
+                        SET url = ?, domain = ?, source_tier = ?, tier_label = ?, fetched_at = ?
+                        WHERE web_id = ?
+                        """,
+                        (
+                            final_url,
+                            final_domain,
+                            final_tier,
+                            final_tier_label,
+                            now_iso,
+                            wid,
+                        ),
+                    )
+        except sqlite3.Error as exc:
+            res = self.get_text(wid)
+            res["fetch_warning"] = f"web_cache_write_failed:{type(exc).__name__}"
+            return res
+
+        res = self.get_text(wid)
+        if fetch_warning:
+            res["fetch_warning"] = fetch_warning
+        return res
 
     def get_text(self, web_id: str) -> dict[str, Any]:
         """Resolve a cached `web:W<hash>` item deterministically from local SQLite."""
@@ -561,7 +704,6 @@ class WebSearchClient:
             "snippet": snip,
             "body_text": body,
             "body_source": r["body_source"],
-            "screened_query": r["screened_query"],
             "source_url": safe_external_url(r["url"]),
             "full_text": "\n\n".join(parts),
         }

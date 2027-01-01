@@ -139,7 +139,7 @@ def parse_unified_uri(uri: str, allowed_schemes: frozenset[str] | set[str] | Non
         }
 
     if scheme == "web":
-        m = re.fullmatch(r"(W[0-9a-f]{8})", rest)
+        m = re.fullmatch(r"(W[0-9a-f]{8}(?:[0-9a-f]{8})?)", rest)
         if not m:
             return {"scheme": "invalid", "supported": False, "raw": u}
         return {

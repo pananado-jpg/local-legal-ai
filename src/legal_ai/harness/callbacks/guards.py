@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import threading
+import uuid
+from collections import OrderedDict
 from typing import Any
 
 from google.adk.agents.callback_context import CallbackContext
@@ -20,31 +23,144 @@ _RETRY_USER_PROMPT = (
     "不足条文や根拠資料がある場合は追加のツール呼び出しで取得し、前回の調査内容を活かした完全な最終法務調査レポート全文を最初から最後まで清書して出力してください。"
 )
 
+# H1: Process-wide thread-safe monotonic handle registry per session_id to prevent parallel tool-call [S#] collisions
+_HANDLE_LOCK = threading.Lock()
+_SESSION_HANDLES: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_MAX_TRACKED_SESSIONS = 256
+
+
+def _get_session_id(tool_context: ToolContext) -> str:
+    inv = getattr(tool_context, "_invocation_context", None)
+    sess = getattr(inv, "session", None)
+    sid = str(getattr(sess, "id", "") or "")
+    if sid:
+        return sid
+    # Use a unique scope token inside state (never id(state), which CPython reuses after GC)
+    scope_id = str(tool_context.state.get("_handle_scope_id") or "")
+    if not scope_id:
+        scope_id = f"tmp-{uuid.uuid4().hex}"
+        tool_context.state["_handle_scope_id"] = scope_id
+    return scope_id
+
+
+def reset_turn_handle_map(session_id: str) -> None:
+    """Clear per-turn handle bindings on TurnReset while preserving monotonic next_num across turns (H1/H2)."""
+    if not session_id:
+        return
+    with _HANDLE_LOCK:
+        entry = _SESSION_HANDLES.get(session_id)
+        if entry is not None:
+            entry["handle_to_uri"] = {}
+            entry["uri_to_handle"] = {}
+
+
+def get_session_handle_map(session_id: str) -> dict[str, str]:
+    """Return a snapshot copy of the thread-safe handle->URI map for the current turn (H1)."""
+    if not session_id:
+        return {}
+    with _HANDLE_LOCK:
+        entry = _SESSION_HANDLES.get(session_id)
+        return dict(entry["handle_to_uri"]) if entry else {}
+
+
+def _allocate_session_handles(
+    session_id: str,
+    uris: list[str],
+    existing_h2u: dict[str, str] | None = None,
+    min_next_num: int = 1,
+) -> tuple[dict[str, str], dict[str, str], int]:
+    """Atomically assign non-colliding monotonic `[S#]` handles across parallel tool threads (H1)."""
+    with _HANDLE_LOCK:
+        entry = _SESSION_HANDLES.get(session_id)
+        if entry is None:
+            entry = {
+                "next_num": max(1, int(min_next_num or 1)),
+                "handle_to_uri": {},
+                "uri_to_handle": {},
+            }
+            _SESSION_HANDLES[session_id] = entry
+            while len(_SESSION_HANDLES) > _MAX_TRACKED_SESSIONS:
+                _SESSION_HANDLES.popitem(last=False)
+        else:
+            _SESSION_HANDLES.move_to_end(session_id)
+            if min_next_num and min_next_num > entry["next_num"]:
+                entry["next_num"] = int(min_next_num)
+
+        h2u: dict[str, str] = entry["handle_to_uri"]
+        u2h: dict[str, str] = entry["uri_to_handle"]
+        # Seed from any pre-existing state map without overwriting existing bindings
+        if existing_h2u:
+            for h, u in existing_h2u.items():
+                if h and u and h not in h2u and u not in u2h:
+                    h2u[h] = u
+                    u2h[u] = h
+                    if h.startswith("S") and h[1:].isdigit():
+                        entry["next_num"] = max(entry["next_num"], int(h[1:]) + 1)
+
+        for u in uris:
+            if not (isinstance(u, str) and ":" in u):
+                continue
+            if u in u2h or len(h2u) >= 200:
+                continue
+            while f"S{entry['next_num']}" in h2u:
+                entry["next_num"] += 1
+            h = f"S{entry['next_num']}"
+            entry["next_num"] += 1
+            h2u[h] = u
+            u2h[u] = h
+
+        return dict(h2u), dict(u2h), int(entry["next_num"])
+
+
+def _has_retry_prompt(contents: list[types.Content]) -> bool:
+    for c in contents:
+        if c.role == "user" and c.parts:
+            for p in c.parts:
+                if getattr(p, "text", None) == _RETRY_USER_PROMPT:
+                    return True
+    return False
+
+
+def _is_model_text_only(content: types.Content) -> bool:
+    if content.role != "model" or not content.parts:
+        return False
+    has_fc = any(getattr(p, "function_call", None) is not None for p in content.parts)
+    has_txt = any(bool(getattr(p, "text", None)) and not getattr(p, "thought", False) for p in content.parts)
+    return has_txt and not has_fc
+
 
 def make_before_model_guard(cfg: RuntimeConfig):
     """本番ローカルモードで外部LLM通信が設定ミスで発生しないよう呼び出し直前に物理検査する。
     あわせて、引用チェック差し戻し（retry_needed）時に ADK 他エージェント発言の抗インジェクション柵を回避しつつ
-    Mistral/vLLM 互換の user 末尾ターンを明示付与する。
+    Mistral/vLLM 互換の user ターンを差し戻しドラフト直後の固定位置へ挿入する (M2)。
     """
 
     def _before_model(callback_context: CallbackContext, llm_request: LlmRequest) -> LlmResponse | None:
         assert_local_only_if_required(cfg)
         if callback_context.state.get("gate:status") == "retry_needed":
             contents = llm_request.contents
-            if not contents or contents[-1].role != "user":
-                contents.append(
-                    types.Content(
-                        role="user",
-                        parts=[types.Part(text=_RETRY_USER_PROMPT)],
-                    )
+            if not _has_retry_prompt(contents):
+                retry_msg = types.Content(
+                    role="user",
+                    parts=[types.Part(text=_RETRY_USER_PROMPT)],
                 )
+                # M2: Insert right after the rejected Round-1 model text turn so Round-2 tool calls never create consecutive model turns
+                insert_idx: int | None = None
+                for idx in range(len(contents) - 1, -1, -1):
+                    if _is_model_text_only(contents[idx]):
+                        insert_idx = idx + 1
+                        break
+                if insert_idx is not None:
+                    contents.insert(insert_idx, retry_msg)
+                elif not contents or contents[-1].role != "user":
+                    contents.append(retry_msg)
         return None
 
     return _before_model
 
 
 _EXEMPT_META_TOOLS = frozenset({"pub_expand_synonyms", "pub_law_resolve", "pub_coverage_status"})
-_SEARCH_RETRIEVAL_TOOLS = frozenset(
+_PRIMARY_RETRIEVAL_TOOLS = frozenset(
     {
         "pub_fsa_search",
         "pub_fsa_gl_search",
@@ -54,20 +170,33 @@ _SEARCH_RETRIEVAL_TOOLS = frozenset(
         "pub_law_get_article",
         "pub_law_history",
         "pub_law_diff",
-        "web_legal_search",
-        "web_fetch_page",
     }
 )
+_SEARCH_RETRIEVAL_TOOLS = _PRIMARY_RETRIEVAL_TOOLS | frozenset({"web_legal_search", "web_fetch_page"})
 
 
 def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 12, retry_bonus_calls: int = 5):
     """外部系ツールへの機密固有名詞漏洩ブロック＋ローカルLLM無限ツール呼び出し防止ガード。
     - 軽量メタツール（俗語展開・法令ID解決・収録範囲確認）は上限カウント対象外。
+    - Web検索OFF時の web_* 呼び出しは上限・証跡を消費させずに即時 disabled を返す (H4)。
+    - 上限到達でブロックした呼び出しはカウントを加算しない (M1)。
     - 差し戻し（gate:attempt >= 1）時はリトライ用追加枠を自動付与しデッドロックを防ぐ。
     """
     blocked = [t for t in cfg.guards.blocked_private_terms if t]
 
     def _before_tool(tool: BaseTool, args: dict[str, Any], tool_context: ToolContext) -> dict[str, Any] | None:
+        # H4: When Web search is OFF, short-circuit web_* tools without consuming tool budget or polluting gate state
+        if tool.name in ("web_legal_search", "web_fetch_page"):
+            allow_ws = bool(cfg.web_search.enabled and tool_context.state.get("session:allow_web_search"))
+            if not allow_ws:
+                return {
+                    "available": False,
+                    "disabled": True,
+                    "found": False,
+                    "total": 0,
+                    "items": [],
+                    "note": "Web検索は現在OFFです（ローカルDBとe-Govのみで調査を完了してください）。",
+                }
         # web_legal_search は内部でローカルLLM抽象化＋機密語除去を行うため事前ブロックせず通過させ、
         # それ以外の未スクリーニング web_* ツールのみ厳格ブロックする
         if tool.name.startswith("web_") and tool.name != "web_legal_search" and blocked:
@@ -83,13 +212,14 @@ def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 12, retry_b
             return None
         attempt = int(tool_context.state.get("gate:attempt") or 0)
         effective_limit = max_tool_calls + (attempt * retry_bonus_calls)
-        cnt = int(tool_context.state.get("research:tool_calls") or 0) + 1
-        tool_context.state["research:tool_calls"] = cnt
-        if cnt > effective_limit:
+        # M1: Check limit BEFORE incrementing so blocked calls never consume Round-2 retry bonus calls
+        cur_cnt = int(tool_context.state.get("research:tool_calls") or 0)
+        if cur_cnt >= effective_limit:
             return {
                 "blocked": True,
                 "error": f"ツール呼び出し上限({effective_limit}回)に達しました。これまでに取得した一次資料のみで完全な回答レポートを執筆してください。",
             }
+        tool_context.state["research:tool_calls"] = cur_cnt + 1
         return None
 
     return _before_tool
@@ -104,34 +234,51 @@ def _record_tool_evidence(
     """関所1がツール経由で実在URI・ヒット有無・短い参照ハンドル([S1],[S2]...)を判定できるよう session.state へ決定論的に記録する。"""
     if not isinstance(resp, dict):
         return None
+    # H4: Disabled/off-toggle responses must never affect search_executed, unavailable_sources, or search_traces
+    if resp.get("disabled") is True:
+        return None
+
     seen: list[str] = list(tool_context.state.get("research:seen_uris") or [])
     seen_set = set(seen)
-    handle_to_uri: dict[str, str] = dict(tool_context.state.get("research:handle_to_uri") or {})
-    uri_to_handle: dict[str, str] = dict(tool_context.state.get("research:uri_to_handle") or {})
-    added_any = False
-    assigned_any = False
+    cand_uris: list[str] = []
 
-    def _add(u: Any) -> str | None:
-        nonlocal added_any, assigned_any
-        if not (isinstance(u, str) and ":" in u):
-            return None
+    def _collect(u: Any) -> None:
+        if isinstance(u, str) and ":" in u and u not in cand_uris:
+            cand_uris.append(u)
+
+    if resp.get("found") and resp.get("uri"):
+        _collect(resp["uri"])
+    if resp.get("found"):
+        for side_key in ("before", "after"):
+            side = resp.get(side_key)
+            if isinstance(side, dict) and side.get("uri"):
+                _collect(side["uri"])
+    items = resp.get("items")
+    if isinstance(items, list):
+        for it in items:
+            if isinstance(it, dict):
+                if it.get("uri"):
+                    _collect(it["uri"])
+                if it.get("doc_uri"):
+                    _collect(it["doc_uri"])
+
+    added_any = False
+    for u in cand_uris:
         if u not in seen_set:
             seen_set.add(u)
             seen.append(u)
             added_any = True
-        h = uri_to_handle.get(u)
-        if not h and len(handle_to_uri) < 200:
-            next_num = int(tool_context.state.get("session:next_handle_num") or 1)
-            h = f"S{next_num}"
-            tool_context.state["session:next_handle_num"] = next_num + 1
-            handle_to_uri[h] = u
-            uri_to_handle[u] = h
-            assigned_any = True
-        return h
+
+    sid = _get_session_id(tool_context)
+    existing_h2u = dict(tool_context.state.get("research:handle_to_uri") or {})
+    min_next = int(tool_context.state.get("session:next_handle_num") or 1)
+    handle_to_uri, uri_to_handle, next_num = _allocate_session_handles(
+        sid, cand_uris, existing_h2u=existing_h2u, min_next_num=min_next
+    )
 
     enriched: dict[str, Any] | None = None
     if resp.get("found") and resp.get("uri"):
-        h = _add(resp["uri"])
+        h = uri_to_handle.get(str(resp["uri"]))
         if h:
             enriched = dict(resp)
             enriched["ref"] = f"[{h}]"
@@ -139,14 +286,13 @@ def _record_tool_evidence(
         for side_key in ("before", "after"):
             side = resp.get(side_key)
             if isinstance(side, dict) and side.get("uri"):
-                h = _add(side["uri"])
+                h = uri_to_handle.get(str(side["uri"]))
                 if h:
                     if enriched is None:
                         enriched = dict(resp)
                     side_copy = dict(side)
                     side_copy["ref"] = f"[{h}]"
                     enriched[side_key] = side_copy
-    items = resp.get("items")
     if isinstance(items, list):
         new_items: list[Any] = []
         items_changed = False
@@ -154,12 +300,10 @@ def _record_tool_evidence(
             if isinstance(it, dict):
                 it_copy = dict(it)
                 if it.get("uri"):
-                    h = _add(it["uri"])
+                    h = uri_to_handle.get(str(it["uri"]))
                     if h:
                         it_copy["ref"] = f"[{h}]"
                         items_changed = True
-                if it.get("doc_uri"):
-                    _add(it["doc_uri"])
                 new_items.append(it_copy)
             else:
                 new_items.append(it)
@@ -171,11 +315,12 @@ def _record_tool_evidence(
     if added_any:
         tool_context.state["research:seen_uris"] = seen[:500]
         tool_context.state["research:any_hits"] = True
-    if assigned_any:
+    if cand_uris:
         tool_context.state["research:handle_to_uri"] = handle_to_uri
         tool_context.state["research:uri_to_handle"] = uri_to_handle
+        tool_context.state["session:next_handle_num"] = next_num
 
-    # H-1: 実際の一次資料検索・取得ツールが利用可能ソースに対して実行された場合のみ search_executed=True
+    # H-1 / H4: Only successful primary-source searches count toward search_executed; web tools alone never satisfy primary search_executed
     if tool.name in _SEARCH_RETRIEVAL_TOOLS and not resp.get("blocked"):
         err_kind = str(resp.get("error_kind") or "")
         if resp.get("available") is False or err_kind in (
@@ -183,12 +328,13 @@ def _record_tool_evidence(
             "network",
             "db_unavailable",
         ):
-            unavail: list[str] = list(tool_context.state.get("research:unavailable_sources") or [])
-            tag = f"{tool.name}:{err_kind or 'unavailable'}"
-            if tag not in unavail:
-                unavail.append(tag)
-                tool_context.state["research:unavailable_sources"] = unavail
-        else:
+            if tool.name in _PRIMARY_RETRIEVAL_TOOLS:
+                unavail: list[str] = list(tool_context.state.get("research:unavailable_sources") or [])
+                tag = f"{tool.name}:{err_kind or 'unavailable'}"
+                if tag not in unavail:
+                    unavail.append(tag)
+                    tool_context.state["research:unavailable_sources"] = unavail
+        elif tool.name in _PRIMARY_RETRIEVAL_TOOLS:
             tool_context.state["research:search_executed"] = True
 
     # 検索証跡を自動蓄積（ResearchPacket.search_trace へ反映するため）

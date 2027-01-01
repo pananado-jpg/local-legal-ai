@@ -160,11 +160,11 @@ class LegalAiApp:
                         )
                     await self.session_service.append_event(session, ev)
 
-        # Persist per-turn Web Search toggle into ADK session state
+        # Persist per-turn Web Search toggle into ADK session state (author='user' with content=None avoids ADK unknown-agent warning)
         await self.session_service.append_event(
             session,
             Event(
-                author="system",
+                author="user",
                 actions=EventActions(state_delta={"session:allow_web_search": bool(allow_web_search)}),
             ),
         )

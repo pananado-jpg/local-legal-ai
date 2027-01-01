@@ -11,6 +11,7 @@ const state = {
   knownSchemes: ["law", "fsa_gl", "fsa_qa", "fsa_pc", "reg_news", "web", "hanrei"],
   webSearch: false,
   webSearchSupported: false,
+  sessionWebSearch: {},
   liveRuns: new Map(), // sessionId -> { controller, steps: Map, thoughtText, answerText, startedAt, autoCollapsed, thinkElapsedSec }
   drafts: new Map(), // sessionId | "__new__" -> unsent textarea text
   unreadDone: new Set(), // background sessions that completed while viewing another session
@@ -684,15 +685,17 @@ function updateWebSearchToggleUi() {
 }
 
 function setWebSearch(enabled, opts = {}) {
-  const { persist = true } = opts;
+  const { sid = state.activeSessionId } = opts;
   state.webSearch = Boolean(enabled);
-  if (persist) {
-    try {
-      localStorage.setItem(STORAGE_WEB_SEARCH, state.webSearch ? "1" : "0");
-    } catch {
-      // ignore
-    }
+  if (sid) {
+    state.sessionWebSearch[sid] = state.webSearch;
   }
+  updateWebSearchToggleUi();
+}
+
+function syncWebSearchForSession(sid) {
+  // M8: Default every new session to OFF and isolate Web toggle per session (never leak ON across matters)
+  state.webSearch = Boolean(sid && state.sessionWebSearch[sid]);
   updateWebSearchToggleUi();
 }
 
@@ -910,6 +913,9 @@ function updateGatePill(gateStatus) {
   } else if (gateStatus === "query_too_short") {
     pill.className = "gate-pill";
     pill.innerHTML = `${ico("info", "ico-xs")} 未検索`;
+  } else if (gateStatus === "web_only") {
+    pill.className = "gate-pill warn";
+    pill.innerHTML = `${ico("warn", "ico-xs")} Web参考情報のみ`;
   } else if (gateStatus === "no_hits") {
     pill.className = "gate-pill";
     pill.innerHTML = `${ico("check", "ico-xs")} 該当なし`;
@@ -933,6 +939,7 @@ function startDraftSession() {
   state.activeUpdatedAt = null;
   state.activeMessageCount = 0;
   persistActiveSessionPointer(null);
+  syncWebSearchForSession(null);
   $("active-session-title").textContent = "新規調査";
   updateGatePill(null);
   renderMessages([]);
@@ -1078,6 +1085,7 @@ async function loadSession(sessionId, opts = {}) {
   state.activeMessageCount = (rec.messages || []).length;
   state.unreadDone.delete(rec.session_id);
   persistActiveSessionPointer(rec.session_id);
+  syncWebSearchForSession(rec.session_id);
 
   $("active-session-title").textContent = rec.title;
   const lastMsg = (rec.messages || [])[(rec.messages || []).length - 1];
@@ -1956,7 +1964,6 @@ function renderViewer(payload) {
         ${data.as_of ? `<span class="badge">日付: ${escapeHtml(data.as_of)}</span>` : ""}
       </div>
       ${linksHtml}
-      ${data.screened_query ? `<div class="viewer-loc-note with-ico">${ico("pin", "ico-xs")}<span>送信クエリ（抽象化済）: ${escapeHtml(data.screened_query)}</span></div>` : ""}
       <div class="viewer-card highlight">
         <div class="viewer-card-label"><span>${escapeHtml(bodyLabel)}</span><span>Web参考情報</span></div>
         <div class="viewer-text">${escapeHtml(bodyText)}</div>
@@ -2503,6 +2510,10 @@ async function sendQuery(text) {
   }
   refreshSessions();
 
+  const reqWebSearch = Boolean(state.webSearch && state.webSearchSupported && reqMode === "adk");
+  if (streamSessionId) {
+    state.sessionWebSearch[streamSessionId] = reqWebSearch;
+  }
   const fetchPromise = apiFetch(`/api/sessions/${encodeURIComponent(streamSessionId)}/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -2510,7 +2521,7 @@ async function sendQuery(text) {
       message: q,
       mode: reqMode,
       sort: reqSort,
-      web_search: Boolean(state.webSearch && state.webSearchSupported && reqMode === "adk"),
+      web_search: reqWebSearch,
     }),
     signal: controller.signal,
   });
@@ -2807,10 +2818,6 @@ function initEvents() {
       setMode(savedMode, { persist: false });
     } else {
       setMode(state.mode, { persist: false });
-    }
-    const savedWeb = localStorage.getItem(STORAGE_WEB_SEARCH);
-    if (savedWeb === "1") {
-      setWebSearch(true, { persist: false });
     }
   } catch {
     // ignore

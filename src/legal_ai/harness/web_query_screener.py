@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import unicodedata
 import urllib.error
 import urllib.request
 from typing import Any
@@ -33,10 +34,17 @@ _SCREENER_SYSTEM_PROMPT = (
 )
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_PHONE_OR_ACCT_RE = re.compile(r"(?:\b\d{2,4}[-ー－]\d{2,4}[-ー－]\d{3,4}\b|\b\d{9,}\b)")
-_CORP_RE = re.compile(
-    r"(?:株式会社|有限会社|合同会社|合資会社)[一-龥ァ-ヶぁ-んA-Za-z0-9・]{1,20}|"
-    r"[一-龥ァ-ヶぁ-んA-Za-z0-9・]{1,20}(?:株式会社|有限会社|合同会社|ホールディングス株式会社)"
+# C1: Use (?<!\d)...(?!\d) instead of \b so Japanese text adjacent to digits (電話03-1234-5678へ / 口座1234567に) is caught
+_PHONE_OR_ACCT_RE = re.compile(r"(?:(?<!\d)\d{2,4}[-ー－]\d{2,4}[-ー－]\d{3,4}(?!\d)|(?<!\d)\d{7,}(?!\d))")
+# C1: Strip specific corporate names without eating legal terms like 「会社法 株式会社の機関設計」
+_CORP_SUFFIX_RE = re.compile(
+    r"[^\s、。・「」『』（）()\[\],，:：/／はがをにでとやもへ]{1,20}"
+    r"(?:ホールディングス株式会社|株式会社|有限会社|合同会社|合資会社)"
+)
+_CORP_PREFIX_RE = re.compile(
+    r"(?:株式会社|有限会社|合同会社|合資会社)"
+    r"(?!(?:の|に|を|が|と|へ|で|は|制度|設立|機関|法))"
+    r"[^\s、。・「」『』（）()\[\],，:：/／はがをにでとやもへ]{1,20}"
 )
 
 
@@ -83,15 +91,15 @@ def _extract_json_dict(raw: str) -> dict[str, Any] | None:
 
 
 def _deterministic_sanitize(query: str, blocked_terms: list[str]) -> tuple[str, list[str]]:
-    """Last-line deterministic sanitizer: strips registered private terms, emails, long account numbers, and explicit company names."""
+    """Defense-in-depth deterministic sanitizer: NFKC-normalizes and strips registered private terms, emails, phone/account numbers, and explicit company names."""
     redacted: list[str] = []
-    q = (query or "").strip()
+    q = unicodedata.normalize("NFKC", (query or "").strip())
     for term in blocked_terms:
-        t = (term or "").strip()
+        t = unicodedata.normalize("NFKC", (term or "").strip())
         if t and t in q:
             q = q.replace(t, " ")
             redacted.append(t)
-    for rx in (_EMAIL_RE, _PHONE_OR_ACCT_RE, _CORP_RE):
+    for rx in (_EMAIL_RE, _PHONE_OR_ACCT_RE, _CORP_SUFFIX_RE, _CORP_PREFIX_RE):
         for m in rx.findall(q):
             if m and m not in redacted:
                 redacted.append(m)
@@ -105,25 +113,30 @@ def screen_web_query_via_local_llm(
     raw_query: str,
     *,
     timeout_sec: float = 12.0,
+    allow_deterministic_fallback: bool = False,
 ) -> dict[str, Any]:
-    """Screen & abstract a raw query using the local LLM (with deterministic fallback & post-check).
+    """Screen & abstract a raw query using the local LLM (FAIL-CLOSED by default, C1).
 
     Returns:
       {
+        "ok": bool,
         "original_query": str,
         "safe_query": str,
         "redacted": list[str],
-        "method": "local_llm" | "deterministic_fallback",
+        "method": "local_llm" | "deterministic_fallback" | "blocked_fail_closed",
+        "error": str | None,
       }
     """
     orig = (raw_query or "").strip()
     blocked = [t for t in cfg.guards.blocked_private_terms if t]
     if not orig:
         return {
+            "ok": False,
             "original_query": "",
             "safe_query": "",
             "redacted": [],
-            "method": "deterministic_fallback",
+            "method": "blocked_fail_closed",
+            "error": "empty_query",
         }
 
     llm_safe: str | None = None
@@ -180,22 +193,63 @@ def screen_web_query_via_local_llm(
                 json.JSONDecodeError,
                 OSError,
             ) as exc:
-                logger.debug("Local web query screener fallback: %s", exc)
+                logger.debug("Local web query screener error: %s", exc)
 
     if llm_safe is not None:
+        norm_safe = unicodedata.normalize("NFKC", llm_safe)
+        # C1: Fail closed if any term the LLM itself marked as redacted still leaks into safe_query
+        leaked_terms = [
+            rt
+            for rt in llm_redacted
+            if len(unicodedata.normalize("NFKC", rt)) >= 2
+            and unicodedata.normalize("NFKC", rt).lower() in norm_safe.lower()
+        ]
+        if leaked_terms:
+            return {
+                "ok": False,
+                "original_query": orig,
+                "safe_query": "",
+                "redacted": list(dict.fromkeys(llm_redacted)),
+                "method": "blocked_fail_closed",
+                "error": "screener_redaction_leak",
+            }
         final_q, det_redacted = _deterministic_sanitize(llm_safe, blocked)
         all_redacted = list(dict.fromkeys(llm_redacted + det_redacted))
+        if not final_q:
+            return {
+                "ok": False,
+                "original_query": orig,
+                "safe_query": "",
+                "redacted": all_redacted,
+                "method": "blocked_fail_closed",
+                "error": "empty_after_sanitize",
+            }
         return {
+            "ok": True,
             "original_query": orig,
             "safe_query": final_q,
             "redacted": all_redacted,
             "method": "local_llm",
+            "error": None,
+        }
+
+    # C1: Fail-closed by default when local LLM screener is unavailable
+    if not allow_deterministic_fallback:
+        return {
+            "ok": False,
+            "original_query": orig,
+            "safe_query": "",
+            "redacted": [],
+            "method": "blocked_fail_closed",
+            "error": "local_screener_unavailable",
         }
 
     final_q, det_redacted = _deterministic_sanitize(orig, blocked)
     return {
+        "ok": bool(final_q),
         "original_query": orig,
         "safe_query": final_q,
         "redacted": det_redacted,
         "method": "deterministic_fallback",
+        "error": None if final_q else "empty_after_sanitize",
     }

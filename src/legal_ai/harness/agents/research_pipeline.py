@@ -19,9 +19,11 @@ from pydantic import PrivateAttr, ValidationError
 
 from legal_ai.config import RuntimeConfig
 from legal_ai.harness.callbacks.guards import (
+    get_session_handle_map,
     make_after_tool_guard,
     make_before_model_guard,
     make_before_tool_guard,
+    reset_turn_handle_map,
 )
 from legal_ai.harness.model_factory import build_model
 from legal_ai.harness.skill_loader import SkillLoader
@@ -897,7 +899,11 @@ class AnswerCitationGateAgent(BaseAgent):
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         attempt = int(ctx.session.state.get("gate:attempt") or 0) + 1
         raw_answer_text = str(ctx.session.state.get("artifact:final_answer_draft") or "").strip()
-        handle_to_uri: dict[str, str] = dict(ctx.session.state.get("research:handle_to_uri") or {})
+        # H1: Merge thread-safe per-session handle registry with state handle map so parallel tool calls never collide
+        sess_id = str(getattr(ctx.session, "id", "") or "")
+        handle_to_uri: dict[str, str] = dict(get_session_handle_map(sess_id))
+        for k, v in dict(ctx.session.state.get("research:handle_to_uri") or {}).items():
+            handle_to_uri.setdefault(k, v)
         answer_text, _, unknown_handles = _expand_citation_handles(raw_answer_text, handle_to_uri)
         used_tools = bool(ctx.session.state.get("research:used_tools"))
         search_executed = bool(ctx.session.state.get("research:search_executed"))
@@ -1006,10 +1012,11 @@ class AnswerCitationGateAgent(BaseAgent):
                 continue
             doc = await asyncio.to_thread(self._service.get_text, uri, 1)
             if doc.get("found"):
+                st = doc.get("source_type", uri.split(":", 1)[0])
                 verified_auths.append(
                     {
                         "uri": doc.get("uri", uri),
-                        "source_type": doc.get("source_type", uri.split(":", 1)[0]),
+                        "source_type": st,
                         "title": doc.get("title", uri),
                         "court_name": doc.get("court_name"),
                         "as_of": doc.get("as_of"),
@@ -1017,8 +1024,10 @@ class AnswerCitationGateAgent(BaseAgent):
                         "page_ref": doc.get("page_ref"),
                         "excerpt": (doc.get("full_text") or "")[:140],
                         "full_text": doc.get("full_text") or "",
-                        "statute_refs": doc.get("statute_refs") or [],
-                        "relevance": "実DBで実在確認・原文添付済",
+                        "statute_refs": [] if st == "web" else (doc.get("statute_refs") or []),
+                        "relevance": (
+                            "Web参考情報（外部サイト・一次資料外）" if st == "web" else "実DBで実在確認・原文添付済"
+                        ),
                     }
                 )
             elif doc.get("error_kind") in ("network", "offline", "db_unavailable"):
@@ -1030,6 +1039,10 @@ class AnswerCitationGateAgent(BaseAgent):
                     f"URI不実在（捏造疑い）: `{uri}` はDBに存在しません。ツールで取得した実在URIのみ引用してください。"
                 )
 
+        # C2: Separate authoritative primary sources from external untrusted web references
+        primary_auths = [a for a in verified_auths if str(a.get("source_type") or "") != "web"]
+        web_auths = [a for a in verified_auths if str(a.get("source_type") or "") == "web"]
+
         # ツールで一次資料がヒットしているのに引用URIが0件なら即ブロック (C-4)
         if (hydrated_auths or any_hits or seen_uris) and not verified_auths and not network_errors:
             sample_uris = (list(allowed_map.keys()) or seen_uris)[:4]
@@ -1039,7 +1052,7 @@ class AnswerCitationGateAgent(BaseAgent):
             )
 
         # H-1 & R2-7: メタツールのみで検索未実行、または一部ソース未接続のまま0件確定する抜け道を遮断
-        if used_tools and not search_executed and not verified_auths and not hydrated_auths and not network_errors:
+        if used_tools and not search_executed and not primary_auths and not hydrated_auths and not network_errors:
             if unavailable_sources:
                 network_errors.append(
                     "接続可能な一次資料DBが利用できないため検索を完了できませんでした: "
@@ -1050,23 +1063,28 @@ class AnswerCitationGateAgent(BaseAgent):
                     "一次資料の検索ツール（法令・監督指針・公式Q&A・パブコメ・判例）が実行されていません。必ず実際に検索してから回答してください。"
                 )
 
-        if not verified_auths and unavailable_sources and not network_errors:
+        if not primary_auths and unavailable_sources and not network_errors:
             network_errors.append(
                 "一部ソースが未接続または利用不可のため該当なしと断定できません: " + ", ".join(unavailable_sources)
             )
 
-        # R2-5: 検証済みURIが0件のまま法的断定や条文・判例言及をして no_hits へ逃げる経路を完全遮断
-        if not verified_auths and (makes_legal_claim or makes_definitive_claim):
-            errors.append(
-                "検証済みURIが0件のまま法的結論・法令条文・判例・金融庁見解に言及しています。根拠URIを取得して併記するか、該当なし・未確認である旨のみ回答してください。"
-            )
+        # R2-5 & C2: 検証済み一次資料が0件のまま法的断定や条文・判例言及をして passed/no_hits へ逃げる経路を完全遮断（Web参考情報のみでも不可）
+        if not primary_auths and (makes_legal_claim or makes_definitive_claim):
+            if web_auths:
+                errors.append(
+                    "検証済みの一次資料（法令・監督指針・公式Q&A・パブコメ・判例）が0件のまま、Web参考情報のみで法的結論や条文・判例に言及しています。必ず一次資料ツールで原典を確認して併記してください。"
+                )
+            else:
+                errors.append(
+                    "検証済みURIが0件のまま法的結論・法令条文・判例・金融庁見解に言及しています。根拠URIを取得して併記するか、該当なし・未確認である旨のみ回答してください。"
+                )
 
-        # R2-1..R2-4 & R2-8: 通信エラーがあっても条文・判例捏造検査は絶対にスキップしない
+        # R2-1..R2-4 & R2-8 & C2: 条文・判例の裏付け検証は非Web一次資料(primary_auths)のみで行う（Web記事による架空条文のロンダリングを完全防止）
         if verified_auths or network_errors:
-            verified_law_articles = _extract_verified_law_articles(self._service, verified_auths, supported_schemes)
+            verified_law_articles = _extract_verified_law_articles(self._service, primary_auths, supported_schemes)
             verified_law_ids = {lid for lid, _ in verified_law_articles}
             verified_text_blob = _normalize_for_legal_scan(
-                "\n".join(str(a.get("full_text") or "") for a in verified_auths)
+                "\n".join(str(a.get("full_text") or "") for a in primary_auths)
             )
             # 通信エラーで未検証だった law: URI は同一 (law_id, article) に限り捏造エラーとの重複を避ける
             network_law_pairs: set[tuple[str, str]] = set()
@@ -1217,7 +1235,7 @@ class AnswerCitationGateAgent(BaseAgent):
                 if case_ref in seen_case_refs:
                     continue
                 seen_case_refs.add(case_ref)
-                if not _is_case_verified(case_ref, verified_auths, verified_text_blob):
+                if not _is_case_verified(case_ref, primary_auths, verified_text_blob):
                     errors.append(
                         f"判例根拠未確認: 「{case_ref}」に言及していますが、該当判例の統一URI (`[hanrei:...]`) の実在・言渡日が検証されていません。`pub_hanrei_search` で確認してください。"
                     )
@@ -1253,20 +1271,29 @@ class AnswerCitationGateAgent(BaseAgent):
             return
 
         if not errors:
-            # ツール実行したが全DBで0件ヒットだった場合（正常な該当なし応答）
-            gate_st = "passed" if verified_auths else "no_hits"
+            # C2: Distinguish primary-backed `passed`, `web_only`, and `no_hits`
+            if primary_auths:
+                gate_st = "passed"
+                msg = f"全引用URI {len(verified_auths)}件（うち一次資料 {len(primary_auths)}件）の実在確認を完了しました。"
+            elif web_auths:
+                gate_st = "web_only"
+                msg = f"Web参考情報 {len(web_auths)}件のみ確認（一次資料DB根拠なし・要原典確認）。"
+            else:
+                gate_st = "no_hits"
+                msg = "該当資料なし（未確認引用なし）を確認しました。"
             pkt = _build_packet_dict(
                 query_summary=query_summary,
                 gate_status=gate_st,
                 traces=traces,
                 authorities=verified_auths or hydrated_auths,
-                missing_or_uncertain=[] if verified_auths else ["ローカルDB・e-Gov検索で該当資料なし"],
+                missing_or_uncertain=[]
+                if primary_auths
+                else (
+                    ["一次資料DBの裏付けなし（Web参考情報のみ）"]
+                    if web_auths
+                    else ["ローカルDB・e-Gov検索で該当資料なし"]
+                ),
                 hydrated=True,
-            )
-            msg = (
-                f"全引用URI {len(verified_auths)}件の実在確認を完了しました。"
-                if verified_auths
-                else "該当資料なし（未確認引用なし）を確認しました。"
             )
             yield Event(
                 author=self.name,
@@ -1928,10 +1955,15 @@ class TurnResetAgent(BaseAgent):
         super().__init__(name=name, description="ターン状態リセット")
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
+        reset_turn_handle_map(str(getattr(ctx.session, "id", "") or ""))
+        old_scope = str(ctx.session.state.get("_handle_scope_id") or "")
+        if old_scope:
+            reset_turn_handle_map(old_scope)
         yield Event(
             author=self.name,
             actions=EventActions(
                 state_delta={
+                    "_handle_scope_id": "",
                     "research:tool_calls": 0,
                     "research:used_tools": False,
                     "research:search_executed": False,
@@ -2179,13 +2211,16 @@ def build_autonomous_research_workflow(
             }
         screened = screen_web_query_via_local_llm(cfg, query)
         safe_q = screened["safe_query"]
-        if not safe_q:
+        if not screened.get("ok") or not safe_q:
             return {
                 "available": True,
+                "blocked": True,
                 "total": 0,
                 "items": [],
                 "screened_query": "",
-                "note": "抽象化後の検索語が空になりました。法令名・制度名等の一般用語で指定してください。",
+                "screening_method": screened.get("method"),
+                "error": screened.get("error") or "query_screening_blocked",
+                "note": "ローカルLLMによるクエリ匿名化が完了しなかったため外部Web検索を安全側で中止しました（ローカルDBとe-Govのみで調査を完了してください）。",
             }
         res = service.search_web(
             safe_q,

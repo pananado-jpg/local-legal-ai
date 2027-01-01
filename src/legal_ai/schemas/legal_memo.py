@@ -71,7 +71,7 @@ class LegalMemoDocument(BaseModel):
     date: str = Field(default="", description="作成日（例: 2027年1月1日）")
     sections: list[MemoSection] = Field(
         min_length=1,
-        description="本文セクション群（推奨構成: 1. 結論 / 2. 前提事実 / 3. 法的検討 / 4. 実務上の留意点・推奨対応）",
+        description="本文セクション群（章立て・見出し名は固定せず、案件・調査内容に応じて最も読みやすい自然な構成を自律設計すること。冒頭に結論・要旨を置くのが基本）",
     )
     missing_fields: list[str] = Field(
         default_factory=list,

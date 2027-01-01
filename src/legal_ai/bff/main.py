@@ -1,438 +1,103 @@
-"""FastAPI BFF serving the Antigravity-style 3-pane WebApp/PWA, ADK SSE stream, and real legal DB viewer APIs."""
+"""FastAPI BFF & 3-Pane Responsive Legal Workbench UI (SSE streaming + Real DB Viewer + Unified API).
+
+Modular layout:
+  - `legal_ai.bff.models`: Pydantic schemas & request/origin validators
+  - `legal_ai.bff.session_store`: SQLite session/draft persistence & orphan cleanup
+  - `legal_ai.bff.direct_search`: 0.1s non-LLM cross-DB search
+  - `legal_ai.bff.writing_routes`: Word (.docx) drafting & download routes
+"""
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import contextlib
-import datetime as dt
 import hmac
 import json
 import logging
 import pathlib
-import re
-import sqlite3
 import sys
-import threading
 import uuid
-from collections.abc import AsyncGenerator, Iterator
+from collections.abc import AsyncGenerator
 from typing import Any
-from urllib.parse import quote, urlsplit
 
+import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
+from legal_ai.bff.direct_search import run_quick_search
+from legal_ai.bff.models import (
+    _CSP_HEADER,
+    _MUTATING_METHODS,
+    DRAFT_ID_RE,
+    SESSION_ID_RE,
+    ChatMessageRequest,
+    QuickSearchRequest,
+    SessionDraftRequest,
+    SessionRecord,
+    StandaloneDraftRequest,
+    _detect_writing_intent,
+    _extract_host_only,
+    _extract_law_candidates_from_query,
+    _humanize_gate_error,
+    _is_same_origin,
+    _now_iso,
+    _validate_draft_id,
+    _validate_session_id,
+)
+from legal_ai.bff.session_store import SessionStore
+from legal_ai.bff.writing_routes import register_writing_routes
 from legal_ai.config import RuntimeConfig, load_config
 from legal_ai.harness.agents.writing_pipeline import LegalWriterApp
 from legal_ai.harness.model_factory import probe_local_openai_model
 from legal_ai.mcp_gateway.public_legal_service import PublicLegalService
-from legal_ai.schemas.writing import DocMetaHints, DraftingBundle, MaterialItem
-
-logger = logging.getLogger(__name__)
+from legal_ai.schemas.writing import DocMetaHints, DraftingBundle
 
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
-SESSION_ID_RE = re.compile(r"^S-[0-9a-f]{8,32}$")
-DRAFT_ID_RE = re.compile(r"^D-[0-9a-f]{8,32}$")
-_WRITING_INTENT_RE = re.compile(
-    r"(?:法務メモ|リーガルメモ|legal\s*memo(?:randum)?|メモ|docx|word(?:文書|ファイル)?|意見書)"
-    r"(?:を|に|へ|で)?(?:書い|書け|作成|起案|出力|まとめ|して|作っ|落とし込|化)",
-    re.IGNORECASE,
-)
-_WRITING_SELF_NOTE_RE = re.compile(r"メモ(?:して|を取って)(?:おき|おく|ある|います)")
-_WRITING_ONLY_REF_RE = re.compile(r"(?:今の|上記|これ|さっき|この内容|調査結果|これまでの|前の|そのまま)")
-_RESEARCH_TOPIC_HINT_RE = re.compile(
-    r"(?:調べ|検索|確認|調査|条文|判例|パブコメ|監督指針|Q&A|改正|規制|要件|該当|とは)"
-)
+logger = logging.getLogger("legal_ai.bff")
 
-
-def _humanize_gate_error(err: str) -> str:
-    """内部向け再執筆指示（ツール名・ターン用語等）をユーザー向けの分かりやすい日本語へ整形する。"""
-    s = (err or "").strip()
-    m_stat = re.search(r"条文根拠未確認:\s*「([^」]+)」", s)
-    if m_stat:
-        return f"「{m_stat.group(1)}」は本文中で言及されていますが、条文原文の自動取得・照合が未完了です。"
-    m_unfetched = re.search(r"未取得URI引用:\s*`([^`]+)`", s)
-    if m_unfetched:
-        return f"引用箇所（{m_unfetched.group(1)}）は原文の自動照合ができていません（ID誤記または未取得の可能性があります）。"
-    m_missing = re.search(r"URI不実在:\s*`([^`]+)`", s)
-    if m_missing:
-        return f"引用箇所（{m_missing.group(1)}）は一次資料DB上で実在を確認できませんでした。"
-    m_unprov = re.search(r"未提供URI引用:\s*`([^`]+)`", s)
-    if m_unprov:
-        return f"引用箇所（{m_unprov.group(1)}）は本調査で取得済みの一次資料一覧に含まれていません。"
-    # Strip any leaked internal tool / turn instructions as a fallback
-    s = re.sub(r"`pub_[a-z0-9_]+`[^\n。]*。?", "", s)
-    s = re.sub(r"本ターンのツール検索[^\n。]*。?", "原文の自動照合が未完了です。", s)
-    s = re.sub(r"記憶から補完せず[^\n。]*。?", "", s)
-    return s.strip() or "一部の引用について原文の自動照合が未完了です。"
-
-
-def _detect_writing_intent(message: str, has_prior_research: bool) -> str | None:
-    """チャット指示から自動起案の意図（'write_only' / 'research_then_write' / None）を判定する。"""
-    s = (message or "").strip()
-    if not s or _WRITING_SELF_NOTE_RE.search(s):
-        return None
-    if not _WRITING_INTENT_RE.search(s):
-        return None
-    if has_prior_research:
-        if _WRITING_ONLY_REF_RE.search(s) and not re.search(r"調べ|検索", s):
-            return "write_only"
-        if len(s) <= 28 and not _RESEARCH_TOPIC_HINT_RE.search(s):
-            return "write_only"
-    return "research_then_write"
-
-
-_MUTATING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
-_CSP_HEADER = (
-    "default-src 'self'; "
-    "script-src 'self'; "
-    "style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data:; "
-    "font-src 'self' data:; "
-    "connect-src 'self'; "
-    "frame-ancestors 'none'; "
-    "base-uri 'self'; "
-    "form-action 'self'"
-)
-
-
-class QuickSearchRequest(BaseModel):
-    query: str = Field(..., min_length=1, max_length=4000)
-    sources: list[str] = Field(
-        default_factory=lambda: [
-            "law",
-            "fsa_gl",
-            "fsa_qa",
-            "fsa_pc",
-            "reg_news",
-            "hanrei",
-        ]
-    )
-    category: str | None = None
-    outcome_tag: str | None = None
-    date_from: str | None = None
-    limit: int = Field(default=20, ge=1, le=100)
-    offset: int = Field(default=0, ge=0)
-    sort: str = Field(default="relevance")  # relevance | newest | oldest
-    session_id: str | None = None
-
-
-class ChatMessageRequest(BaseModel):
-    message: str = Field(..., min_length=1, max_length=4000)
-    mode: str = Field(default="direct")  # "direct" | "adk"
-    sort: str = Field(default="relevance")  # "relevance" | "newest" | "oldest"
-    matter_id: str | None = None
-    web_search: bool = Field(default=False)
-
-
-class SessionRecord(BaseModel):
-    session_id: str
-    title: str
-    matter_id: str | None = None
-    created_at: str
-    updated_at: str
-    messages: list[dict[str, Any]] = Field(default_factory=list)
-
-
-class SessionDraftRequest(BaseModel):
-    instruction: str = Field(default="", max_length=4000)
-    template_id: str | None = Field(default=None, max_length=64)
-    title: str | None = Field(default=None, max_length=160)
-    to: str | None = Field(default=None, max_length=120)
-    from_: str | None = Field(default=None, alias="from", max_length=120)
-    date: str | None = Field(default=None, max_length=40)
-    extra_notes: str = Field(default="", max_length=8000)
-    use_llm: bool = Field(default=True)
-
-    model_config = {"populate_by_name": True}
-
-
-class StandaloneDraftRequest(BaseModel):
-    bundle: DraftingBundle
-    use_llm: bool = Field(default=True)
-
-
-def _validate_session_id(session_id: str) -> str:
-    if not SESSION_ID_RE.fullmatch(session_id or ""):
-        raise HTTPException(status_code=400, detail="invalid_session_id")
-    return session_id
-
-
-def _validate_draft_id(draft_id: str) -> str:
-    if not DRAFT_ID_RE.fullmatch(draft_id or ""):
-        raise HTTPException(status_code=400, detail="invalid_draft_id")
-    return draft_id
-
-
-def _extract_host_only(host_header: str) -> str:
-    h = (host_header or "").strip().lower()
-    if not h:
-        return ""
-    if h.startswith("["):
-        end = h.find("]")
-        return h[: end + 1] if end != -1 else h
-    return h.partition(":")[0]
-
-
-def _is_same_origin(origin: str, host: str) -> bool:
-    try:
-        parsed = urlsplit(origin)
-        origin_netloc = (parsed.netloc or "").lower()
-    except ValueError:
-        return False
-    host_clean = (host or "").strip().lower()
-    if not origin_netloc or not host_clean:
-        return False
-    if origin_netloc == host_clean:
-        return True
-    o_host, _, o_port = origin_netloc.partition(":")
-    h_host, _, h_port = host_clean.partition(":")
-    loopbacks = {"localhost", "127.0.0.1", "[::1]"}
-    return o_host in loopbacks and h_host in loopbacks and o_port == h_port
-
-
-def _extract_law_candidates_from_query(query: str, service: PublicLegalService) -> list[dict[str, Any]]:
-    """相談文の中から法令名・条番号候補（例: 金商法38条, 銀行法12条の2, 民法709条）を自動検出する。"""
-    found: list[dict[str, Any]] = []
-    seen: set[tuple[str, str | None]] = set()
-    pat = re.compile(
-        r"([\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff]{1,20}?(?:法|府令|規則|令|憲法))(?:第?([0-9〇○一二三四五六七八九十百千]+(?:の[0-9〇○一二三四五六七八九十百千]+)*)条?(?:の([0-9〇○一二三四五六七八九十百千]+))?)?"
-    )
-    for m in pat.finditer(query):
-        token = m.group(0)
-        res = service.egov.resolve(token)
-        if res.get("found"):
-            key = (res["law_id"], res.get("article"))
-            if key not in seen:
-                seen.add(key)
-                found.append(res)
-    for tok in re.split(r"[\s　、。,.?？!！/]+", query):
-        if not tok:
-            continue
-        res = service.egov.resolve(tok)
-        if res.get("found"):
-            key = (res["law_id"], res.get("article"))
-            if key not in seen:
-                seen.add(key)
-                found.append(res)
-    return found[:4]
+__all__ = [
+    "DRAFT_ID_RE",
+    "SESSION_ID_RE",
+    "STATIC_DIR",
+    "ChatMessageRequest",
+    "QuickSearchRequest",
+    "SessionDraftRequest",
+    "SessionRecord",
+    "StandaloneDraftRequest",
+    "_detect_writing_intent",
+    "_extract_host_only",
+    "_extract_law_candidates_from_query",
+    "_humanize_gate_error",
+    "_is_same_origin",
+    "_validate_draft_id",
+    "_validate_session_id",
+    "create_app",
+    "main",
+]
 
 
 def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | None = None) -> FastAPI:
     runtime_cfg = cfg or load_config()
     svc = service or PublicLegalService(runtime_cfg)
-    sessions: dict[str, SessionRecord] = {}
-    deleted_sessions: set[str] = set()
+    store = SessionStore(
+        session_db_path=runtime_cfg.resolve_path(runtime_cfg.paths.session_db),
+        drafts_dir=runtime_cfg.resolve_path(runtime_cfg.paths.drafts_dir),
+        svc=svc,
+    )
+    sessions = store.sessions
+    deleted_sessions = store.deleted_sessions
+    session_io_lock = store.lock
     active_jobs: dict[str, set[asyncio.Task[Any]]] = {}
     session_jobs: dict[str, dict[str, Any]] = {}
-    session_io_lock = threading.Lock()
     adk_app_holder: dict[str, Any] = {"instance": None, "model_key": None}
     writer_app_holder: dict[str, Any] = {"instance": None, "model_key": None}
     adk_init_lock = asyncio.Lock()
-    drafts_dir = runtime_cfg.resolve_path(runtime_cfg.paths.drafts_dir)
-    drafts_dir.mkdir(parents=True, exist_ok=True)
-    draft_records: dict[str, dict[str, Any]] = {}
 
     allowed_hosts = {h.strip().lower() for h in runtime_cfg.server.allowed_hosts if h.strip()}
     api_token = runtime_cfg.server.api_token
-
-    session_db_path = runtime_cfg.resolve_path(runtime_cfg.paths.session_db)
-    session_db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    @contextlib.contextmanager
-    def _connect_session_db() -> Iterator[sqlite3.Connection]:
-        con = sqlite3.connect(session_db_path, timeout=5.0)
-        con.execute("PRAGMA journal_mode=WAL;")
-        con.execute("PRAGMA secure_delete=ON;")
-        con.execute("PRAGMA busy_timeout=5000;")
-        try:
-            yield con
-            con.commit()
-        finally:
-            con.close()
-
-    def _init_session_db() -> None:
-        with session_io_lock, _connect_session_db() as con:
-            con.execute(
-                """
-                CREATE TABLE IF NOT EXISTS ui_sessions (
-                    session_id TEXT PRIMARY KEY,
-                    title TEXT NOT NULL,
-                    matter_id TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    messages_json TEXT NOT NULL
-                )
-                """
-            )
-            con.execute(
-                """
-                CREATE TABLE IF NOT EXISTS ui_drafts (
-                    draft_id TEXT PRIMARY KEY,
-                    session_id TEXT,
-                    template_id TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    docx_filename TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    result_json TEXT NOT NULL
-                )
-                """
-            )
-            for drow in con.execute(
-                "SELECT draft_id, session_id, template_id, title, docx_filename, created_at, result_json FROM ui_drafts"
-            ).fetchall():
-                if not DRAFT_ID_RE.fullmatch(drow[0] or ""):
-                    continue
-                try:
-                    parsed_d = json.loads(drow[6]) if drow[6] else {}
-                except (json.JSONDecodeError, TypeError):
-                    parsed_d = {}
-                draft_records[drow[0]] = {
-                    "draft_id": drow[0],
-                    "session_id": drow[1],
-                    "template_id": drow[2],
-                    "title": drow[3],
-                    "docx_filename": drow[4],
-                    "created_at": drow[5],
-                    "result": parsed_d,
-                }
-            # Sweep unreferenced .docx / .tmp files left behind by prior crashes
-            for fp in drafts_dir.iterdir():
-                if not fp.is_file():
-                    continue
-                if fp.name.endswith(".tmp") or (fp.suffix == ".docx" and fp.stem not in draft_records):
-                    with contextlib.suppress(OSError):
-                        fp.unlink()
-            for row in con.execute(
-                "SELECT session_id, title, matter_id, created_at, updated_at, messages_json FROM ui_sessions"
-            ).fetchall():
-                if not SESSION_ID_RE.fullmatch(row[0] or ""):
-                    continue
-                try:
-                    msgs = json.loads(row[5]) if row[5] else []
-                except (json.JSONDecodeError, TypeError):
-                    msgs = []
-                if msgs:
-                    sessions[row[0]] = SessionRecord(
-                        session_id=row[0],
-                        title=row[1],
-                        matter_id=row[2],
-                        created_at=row[3],
-                        updated_at=row[4],
-                        messages=msgs,
-                    )
-
-    def _persist_session(rec: SessionRecord) -> None:
-        # N-6: Serialize persist & delete under one lock and re-check deleted_sessions inside the lock
-        with session_io_lock:
-            if rec.session_id in deleted_sessions or not rec.messages:
-                return
-            with _connect_session_db() as con:
-                con.execute(
-                    """
-                    INSERT INTO ui_sessions (session_id, title, matter_id, created_at, updated_at, messages_json)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(session_id) DO UPDATE SET
-                        title = excluded.title,
-                        matter_id = excluded.matter_id,
-                        updated_at = excluded.updated_at,
-                        messages_json = excluded.messages_json
-                    """,
-                    (
-                        rec.session_id,
-                        rec.title,
-                        rec.matter_id,
-                        rec.created_at,
-                        rec.updated_at,
-                        json.dumps(rec.messages, ensure_ascii=False),
-                    ),
-                )
-
-    def _persist_draft(
-        draft_id: str,
-        session_id: str | None,
-        result_dict: dict[str, Any],
-    ) -> bool:
-        with session_io_lock:
-            if session_id and session_id in deleted_sessions:
-                fp = (drafts_dir / f"{draft_id}.docx").resolve()
-                if fp.parent == drafts_dir.resolve() and fp.exists():
-                    with contextlib.suppress(OSError):
-                        fp.unlink()
-                return False
-            rec_d = {
-                "draft_id": draft_id,
-                "session_id": session_id,
-                "template_id": str(result_dict.get("template_id") or "legal_memo"),
-                "title": str(result_dict.get("title") or "Legal Memorandum"),
-                "docx_filename": str(result_dict.get("docx_filename") or f"{draft_id}.docx"),
-                "created_at": str(result_dict.get("created_at") or _now_iso()),
-                "result": result_dict,
-            }
-            draft_records[draft_id] = rec_d
-            with _connect_session_db() as con:
-                con.execute(
-                    """
-                    INSERT OR REPLACE INTO ui_drafts
-                    (draft_id, session_id, template_id, title, docx_filename, created_at, result_json)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        rec_d["draft_id"],
-                        rec_d["session_id"],
-                        rec_d["template_id"],
-                        rec_d["title"],
-                        rec_d["docx_filename"],
-                        rec_d["created_at"],
-                        json.dumps(result_dict, ensure_ascii=False),
-                    ),
-                )
-            return True
-
-    def _delete_persisted_draft(draft_id: str) -> bool:
-        """Delete a single draft (.docx + SQLite row). Keeps DB row if file unlink fails so retry is possible."""
-        with session_io_lock:
-            if draft_id not in draft_records:
-                return False
-            fp = (drafts_dir / f"{draft_id}.docx").resolve()
-            if fp.parent == drafts_dir.resolve() and fp.exists():
-                fp.unlink()
-            draft_records.pop(draft_id, None)
-            with _connect_session_db() as con:
-                con.execute("DELETE FROM ui_drafts WHERE draft_id = ?", (draft_id,))
-                con.commit()
-                con.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            return True
-
-    def _delete_persisted_session(session_id: str) -> None:
-        with session_io_lock:
-            deleted_sessions.add(session_id)
-            sessions.pop(session_id, None)
-            orphan_draft_ids = [did for did, d in list(draft_records.items()) if d.get("session_id") == session_id]
-            unlinked_draft_ids: list[str] = []
-            for did in orphan_draft_ids:
-                fp = (drafts_dir / f"{did}.docx").resolve()
-                unlinked = True
-                if fp.parent == drafts_dir.resolve() and fp.exists():
-                    try:
-                        fp.unlink()
-                    except OSError as exc:
-                        logger.warning("Failed to unlink draft file %s: %s", fp, exc)
-                        unlinked = False
-                if unlinked:
-                    draft_records.pop(did, None)
-                    unlinked_draft_ids.append(did)
-            with _connect_session_db() as con:
-                con.execute("DELETE FROM ui_sessions WHERE session_id = ?", (session_id,))
-                for did in unlinked_draft_ids:
-                    con.execute("DELETE FROM ui_drafts WHERE draft_id = ?", (did,))
-                con.commit()
-                con.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            svc.purge_session_audit(session_id)
-
-    _init_session_db()
 
     app = FastAPI(
         title="local-legal-ai 3-Pane Workbench",
@@ -477,322 +142,6 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         return response
-
-    def _now_iso() -> str:
-        return dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).isoformat(timespec="seconds")
-
-    async def _run_quick_search(
-        *,
-        query: str,
-        sources: list[str],
-        category: str | None = None,
-        outcome_tag: str | None = None,
-        date_from: str | None = None,
-        limit: int = 20,
-        offset: int = 0,
-        sort: str = "relevance",
-        matter_id: str | None = None,
-        session_id: str | None = None,
-    ) -> dict[str, Any]:
-        """LLMを使わず 0.1秒で実DB（fsa_pc + hanrei + e-Gov API v2）＋シソーラス展開を横断検索する。"""
-        raw_q = query.strip()
-        syn_res = svc.synonyms.expand_text(raw_q)
-        law_refs = _extract_law_candidates_from_query(raw_q, svc)
-
-        # HIGH-5: 1文字クエリ（「株」等）や記号・ワイルドカードのみのクエリで全件走査 (WHERE 1) になる事故を防止
-        raw_tokens = [t for t in re.split(r"[\s　、。,.?？!！/・%_＊*「」『』()（）\[\]【】\"'`]+", raw_q) if t]
-        long_tokens = [t for t in raw_tokens if len(t) >= 2]
-        tokens = long_tokens if long_tokens else raw_tokens
-        if len(tokens) == 1 and len(tokens[0]) > 14 and syn_res["hits"]:
-            search_words = [h["matched_in_query"] for h in syn_res["hits"]][:3]
-        else:
-            search_words = tokens[:4]
-
-        primary_law_id = law_refs[0]["law_id"] if law_refs else None
-        primary_article = law_refs[0].get("article") if law_refs else None
-
-        # 有効な検索語も法令解決も0件の場合は全件走査せず安全に空結果を返す
-        if not search_words and not primary_law_id:
-            empty_bucket = {
-                "available": True,
-                "total": 0,
-                "items": [],
-                "note": "query_too_short",
-            }
-            return {
-                "query": raw_q,
-                "query_too_short": True,
-                "synonyms_expanded": syn_res["hits"],
-                "laws_resolved": law_refs,
-                "egov_errors": [],
-                "results": {
-                    "law": [],
-                    "fsa_gl": dict(empty_bucket),
-                    "fsa_qa": dict(empty_bucket),
-                    "fsa_pc": dict(empty_bucket),
-                    "reg_news": dict(empty_bucket),
-                    "hanrei": dict(empty_bucket),
-                },
-            }
-
-        async def _fsa() -> dict[str, Any]:
-            if "fsa_pc" not in sources:
-                return {
-                    "available": False,
-                    "total": 0,
-                    "items": [],
-                    "note": "source_excluded",
-                }
-            use_kw = search_words if not (law_refs and len(tokens) <= 1) else None
-            try:
-                r = await asyncio.to_thread(
-                    svc.search_fsa_pc,
-                    actor="ui_direct",
-                    matter_id=matter_id,
-                    session_id=session_id,
-                    keywords=use_kw,
-                    law_id=primary_law_id if not use_kw else None,
-                    article=primary_article if not use_kw else None,
-                    category=category,
-                    outcome_tag=outcome_tag,
-                    date_from=date_from,
-                    limit=limit,
-                    offset=offset,
-                    sort=sort,
-                )
-                if r.get("available") and r.get("total", 0) == 0 and primary_law_id:
-                    r = await asyncio.to_thread(
-                        svc.search_fsa_pc,
-                        actor="ui_direct",
-                        matter_id=matter_id,
-                        session_id=session_id,
-                        law_id=primary_law_id,
-                        article=primary_article,
-                        category=category,
-                        outcome_tag=outcome_tag,
-                        date_from=date_from,
-                        limit=limit,
-                        offset=offset,
-                        sort=sort,
-                    )
-                return r
-            except Exception as exc:  # noqa: BLE001
-                return {
-                    "available": False,
-                    "total": 0,
-                    "items": [],
-                    "error": f"fsa_pc_error: {type(exc).__name__}",
-                    "note": f"DB読込エラー ({type(exc).__name__})",
-                }
-
-        async def _hanrei() -> dict[str, Any]:
-            if "hanrei" not in sources:
-                return {
-                    "available": False,
-                    "total": 0,
-                    "items": [],
-                    "note": "source_excluded",
-                }
-            use_kw = search_words if not (law_refs and len(tokens) <= 1) else None
-            try:
-                return await asyncio.to_thread(
-                    svc.search_hanrei,
-                    actor="ui_direct",
-                    matter_id=matter_id,
-                    session_id=session_id,
-                    keywords=use_kw,
-                    law_id=primary_law_id if not use_kw else None,
-                    article=primary_article if not use_kw else None,
-                    date_from=date_from,
-                    limit=limit,
-                    offset=offset,
-                    sort=sort,
-                )
-            except Exception as exc:  # noqa: BLE001
-                return {
-                    "available": False,
-                    "total": 0,
-                    "items": [],
-                    "error": f"hanrei_error: {type(exc).__name__}",
-                    "note": f"DB読込エラー ({type(exc).__name__})",
-                }
-
-        async def _laws() -> tuple[list[dict[str, Any]], list[str]]:
-            if "law" not in sources or not law_refs:
-                return [], []
-            out: list[dict[str, Any]] = []
-            egov_errs: list[str] = []
-            for lr in law_refs[:3]:
-                try:
-                    res = await asyncio.to_thread(
-                        svc.egov.get_article,
-                        law_id=lr["law_id"],
-                        article=lr.get("article"),
-                        paragraph=lr.get("paragraph"),
-                        include_unenforced=True,
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    egov_errs.append(f"e-Gov取得エラー: {lr.get('title') or lr['law_id']} ({type(exc).__name__})")
-                    continue
-                if res.get("found"):
-                    out.append(
-                        {
-                            "uri": res["uri"],
-                            "source_type": "law",
-                            "title": f"{res.get('law_title')} {res.get('title') or ''}".strip(),
-                            "as_of": res.get("as_of"),
-                            "upcoming_count": len(res.get("upcoming_amendments") or []),
-                            "snippet": (res.get("full_text") or f"収録条数: {res.get('article_count')}条")[:200],
-                        }
-                    )
-                elif res.get("error_kind") in ("network", "offline"):
-                    egov_errs.append(
-                        f"e-Gov取得失敗: {lr.get('title') or lr['law_id']} ({res.get('error', 'network')})"
-                    )
-            return out, egov_errs
-
-        async def _fsa_gl() -> dict[str, Any]:
-            if "fsa_gl" not in sources:
-                return {
-                    "available": False,
-                    "total": 0,
-                    "items": [],
-                    "note": "source_excluded",
-                }
-            use_kw = search_words if not (law_refs and len(tokens) <= 1) else None
-            try:
-                r = await asyncio.to_thread(
-                    svc.search_fsa_gl,
-                    actor="ui_direct",
-                    matter_id=matter_id,
-                    session_id=session_id,
-                    keywords=use_kw,
-                    law_id=primary_law_id if not use_kw else None,
-                    article=primary_article if not use_kw else None,
-                    limit=limit,
-                    offset=offset,
-                    sort=sort,
-                )
-                if r.get("available") and r.get("total", 0) == 0 and primary_law_id:
-                    r = await asyncio.to_thread(
-                        svc.search_fsa_gl,
-                        actor="ui_direct",
-                        matter_id=matter_id,
-                        session_id=session_id,
-                        law_id=primary_law_id,
-                        article=primary_article,
-                        limit=limit,
-                        offset=offset,
-                        sort=sort,
-                    )
-                return r
-            except Exception as exc:  # noqa: BLE001
-                return {
-                    "available": False,
-                    "total": 0,
-                    "items": [],
-                    "error": f"fsa_gl_error: {type(exc).__name__}",
-                    "note": f"DB読込エラー ({type(exc).__name__})",
-                }
-
-        async def _fsa_qa() -> dict[str, Any]:
-            if "fsa_qa" not in sources:
-                return {
-                    "available": False,
-                    "total": 0,
-                    "items": [],
-                    "note": "source_excluded",
-                }
-            use_kw = search_words if not (law_refs and len(tokens) <= 1) else None
-            try:
-                r = await asyncio.to_thread(
-                    svc.search_fsa_qa,
-                    actor="ui_direct",
-                    matter_id=matter_id,
-                    session_id=session_id,
-                    keywords=use_kw,
-                    law_id=primary_law_id if not use_kw else None,
-                    article=primary_article if not use_kw else None,
-                    limit=limit,
-                    offset=offset,
-                    sort=sort,
-                )
-                if r.get("available") and r.get("total", 0) == 0 and primary_law_id:
-                    r = await asyncio.to_thread(
-                        svc.search_fsa_qa,
-                        actor="ui_direct",
-                        matter_id=matter_id,
-                        session_id=session_id,
-                        law_id=primary_law_id,
-                        article=primary_article,
-                        limit=limit,
-                        offset=offset,
-                        sort=sort,
-                    )
-                return r
-            except Exception as exc:  # noqa: BLE001
-                return {
-                    "available": False,
-                    "total": 0,
-                    "items": [],
-                    "error": f"fsa_qa_error: {type(exc).__name__}",
-                    "note": f"DB読込エラー ({type(exc).__name__})",
-                }
-
-        async def _reg_news() -> dict[str, Any]:
-            if "reg_news" not in sources:
-                return {
-                    "available": False,
-                    "total": 0,
-                    "items": [],
-                    "note": "source_excluded",
-                }
-            use_kw = search_words if search_words else None
-            if not use_kw and law_refs:
-                use_kw = [law_refs[0]["title"]]
-            try:
-                return await asyncio.to_thread(
-                    svc.search_reg_news,
-                    actor="ui_direct",
-                    matter_id=matter_id,
-                    session_id=session_id,
-                    keywords=use_kw,
-                    date_from=date_from,
-                    limit=limit,
-                    offset=offset,
-                    sort=sort,
-                )
-            except Exception as exc:  # noqa: BLE001
-                return {
-                    "available": False,
-                    "total": 0,
-                    "items": [],
-                    "error": f"reg_news_error: {type(exc).__name__}",
-                    "note": f"DB読込エラー ({type(exc).__name__})",
-                }
-
-        (
-            fsa_res,
-            fsa_gl_res,
-            fsa_qa_res,
-            reg_news_res,
-            hanrei_res,
-            (law_items, egov_errors),
-        ) = await asyncio.gather(_fsa(), _fsa_gl(), _fsa_qa(), _reg_news(), _hanrei(), _laws())
-        return {
-            "query": raw_q,
-            "synonyms_expanded": syn_res["hits"],
-            "laws_resolved": law_refs,
-            "egov_errors": egov_errors,
-            "results": {
-                "law": law_items,
-                "fsa_gl": fsa_gl_res,
-                "fsa_qa": fsa_qa_res,
-                "fsa_pc": fsa_res,
-                "reg_news": reg_news_res,
-                "hanrei": hanrei_res,
-            },
-        }
 
     @app.get("/api/status")
     async def api_status() -> dict[str, Any]:
@@ -1004,7 +353,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             job["running"] = False
             for q in list(job.get("subscribers") or ()):
                 q.put_nowait(None)
-        await asyncio.to_thread(_delete_persisted_session, session_id)
+        await asyncio.to_thread(store.delete_session, session_id)
         adk_app = adk_app_holder.get("instance")
         if adk_app is not None:
             await adk_app.delete_session(session_id)
@@ -1013,7 +362,8 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
     @app.post("/api/search/quick")
     async def quick_search(req: QuickSearchRequest) -> dict[str, Any]:
         sid = _validate_session_id(req.session_id) if req.session_id else None
-        return await _run_quick_search(
+        return await run_quick_search(
+            svc,
             query=req.query,
             sources=req.sources,
             category=req.category,
@@ -1043,366 +393,13 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 writer_app_holder["model_key"] = active_key
             return writer_app_holder["instance"], effective_llm
 
-    @app.get("/api/writing/templates")
-    async def list_writing_templates() -> dict[str, Any]:
-        writer_app, _ = await _get_writer_app(use_llm=False)
-        return {"templates": writer_app.registry.list_templates()}
-
-    @app.post("/api/sessions/{session_id}/draft")
-    async def create_session_draft(session_id: str, req: SessionDraftRequest) -> dict[str, Any]:
-        """既存セッションの調査結果・一次資料を DraftingBundle へ詰め、書くエージェントで Word (.docx) を生成する。"""
-        _validate_session_id(session_id)
-        if session_id not in sessions or session_id in deleted_sessions:
-            raise HTTPException(status_code=404, detail="session_not_found")
-        rec = sessions[session_id]
-        if not rec.messages:
-            raise HTTPException(status_code=400, detail="session_has_no_messages")
-
-        extra_mats: list[MaterialItem] = []
-        if req.extra_notes.strip():
-            extra_mats.append(
-                MaterialItem(
-                    source="user",
-                    title="追加前提・補足メモ",
-                    text=req.extra_notes.strip(),
-                )
-            )
-        meta_hints = DocMetaHints(
-            title=req.title or rec.title,
-            to=req.to,
-            **({"from": req.from_} if req.from_ else {}),
-            date=req.date,
-        )
-        bundle = DraftingBundle.from_session_messages(
-            list(rec.messages),
-            instruction=req.instruction,
-            template_hint=req.template_id,
-            doc_meta=meta_hints,
-            extra_materials=extra_mats,
-            session_id=session_id,
-            matter_id=rec.matter_id,
-        )
-        writer_app, eff_llm = await _get_writer_app(use_llm=req.use_llm)
-        try:
-            writer_app.registry.get(req.template_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=400, detail=str(exc.args[0])) from exc
-
-        async def _execute_draft() -> tuple[Any, bool]:
-            used_llm_local = eff_llm
-            try:
-                res_obj = await writer_app.draft(bundle, use_llm=eff_llm)
-                if eff_llm and not res_obj.docx_path:
-                    fb_res = await writer_app.draft(bundle, use_llm=False)
-                    fb_res.gate_status = "escalated_to_human"
-                    fb_res.gate_errors = list(res_obj.gate_errors) + [
-                        e for e in fb_res.gate_errors if e not in res_obj.gate_errors
-                    ]
-                    fb_res.critic_rounds = res_obj.critic_rounds
-                    fb_res.critic_notes = list(res_obj.critic_notes) + [
-                        "AI構造化JSONの生成が規定ラウンド内で収束しなかったため、決定論テンプレートへフォールバックしてWord生成しました。"
-                    ]
-                    return fb_res, False
-                return res_obj, used_llm_local
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                if eff_llm:
-                    logger.exception("Writing LLM pipeline failed; falling back to deterministic renderer")
-                    fb_res = await writer_app.draft(bundle, use_llm=False)
-                    fb_res.gate_status = "escalated_to_human"
-                    fb_res.gate_errors.append(
-                        f"AI構造化起案でエラーが発生し決定論フォールバックへ切替えました ({type(exc).__name__}: {str(exc)[:180]})"
-                    )
-                    return fb_res, False
-                raise
-
-        draft_task = asyncio.create_task(_execute_draft())
-        active_jobs.setdefault(session_id, set()).add(draft_task)
-        try:
-            draft_res, used_llm = await draft_task
-        except asyncio.CancelledError as exc:
-            raise HTTPException(status_code=409, detail="session_deleted") from exc
-        finally:
-            active_jobs.get(session_id, set()).discard(draft_task)
-
-        res_dict = draft_res.model_dump()
-        has_file = bool(res_dict.pop("docx_path", None))
-        res_dict["download_url"] = f"/api/drafts/{draft_res.draft_id}/download" if has_file else None
-        res_dict["used_llm"] = used_llm
-        persisted = await asyncio.to_thread(_persist_draft, draft_res.draft_id, session_id, res_dict)
-        if not persisted:
-            raise HTTPException(status_code=409, detail="session_deleted")
-        return res_dict
-
-    @app.post("/api/writing/draft")
-    async def create_standalone_draft(req: StandaloneDraftRequest) -> dict[str, Any]:
-        """テンプレート非依存の DraftingBundle を直接受け取り、書くエージェントで Word (.docx) を生成する。"""
-        if req.bundle.session_id:
-            _validate_session_id(req.bundle.session_id)
-            if req.bundle.session_id not in sessions or req.bundle.session_id in deleted_sessions:
-                raise HTTPException(status_code=404, detail="session_not_found")
-        writer_app, eff_llm = await _get_writer_app(use_llm=req.use_llm)
-        try:
-            writer_app.registry.get(req.bundle.template_hint)
-        except KeyError as exc:
-            raise HTTPException(status_code=400, detail=str(exc.args[0])) from exc
-
-        used_llm = eff_llm
-        try:
-            draft_res = await writer_app.draft(req.bundle, use_llm=eff_llm)
-            if eff_llm and not draft_res.docx_path:
-                fb_res = await writer_app.draft(req.bundle, use_llm=False)
-                fb_res.gate_status = "escalated_to_human"
-                fb_res.gate_errors = list(draft_res.gate_errors) + [
-                    e for e in fb_res.gate_errors if e not in draft_res.gate_errors
-                ]
-                fb_res.critic_rounds = draft_res.critic_rounds
-                fb_res.critic_notes = list(draft_res.critic_notes) + [
-                    "AI構造化JSONの生成が規定ラウンド内で収束しなかったため、決定論テンプレートへフォールバックしてWord生成しました。"
-                ]
-                draft_res = fb_res
-                used_llm = False
-        except Exception as exc:
-            if eff_llm:
-                logger.exception("Standalone writing LLM pipeline failed; falling back to deterministic renderer")
-                fb_res = await writer_app.draft(req.bundle, use_llm=False)
-                fb_res.gate_status = "escalated_to_human"
-                fb_res.gate_errors.append(
-                    f"AI構造化起案でエラーが発生し決定論フォールバックへ切替えました ({type(exc).__name__}: {str(exc)[:180]})"
-                )
-                draft_res = fb_res
-                used_llm = False
-            else:
-                raise
-        res_dict = draft_res.model_dump()
-        has_file = bool(res_dict.pop("docx_path", None))
-        res_dict["download_url"] = f"/api/drafts/{draft_res.draft_id}/download" if has_file else None
-        res_dict["used_llm"] = used_llm
-        persisted = await asyncio.to_thread(_persist_draft, draft_res.draft_id, req.bundle.session_id, res_dict)
-        if not persisted:
-            raise HTTPException(status_code=409, detail="session_deleted")
-        return res_dict
-
-    @app.delete("/api/drafts/{draft_id}")
-    async def delete_draft(draft_id: str) -> dict[str, Any]:
-        """生成済みドラフト（単独起案・セッション紐付け問わず）をファイル＋SQLiteから完全削除する。"""
-        _validate_draft_id(draft_id)
-        try:
-            deleted = await asyncio.to_thread(_delete_persisted_draft, draft_id)
-        except OSError as exc:
-            raise HTTPException(
-                status_code=500,
-                detail=f"draft_file_delete_failed: {type(exc).__name__}",
-            ) from exc
-        if not deleted:
-            raise HTTPException(status_code=404, detail="draft_not_found")
-        return {"deleted": True, "draft_id": draft_id}
-
-    @app.post("/api/sessions/{session_id}/draft/stream")
-    async def stream_session_draft(session_id: str, req: SessionDraftRequest):
-        """非ブロッキング SSE でバックグラウンド起案を実行し、進捗配信＋セッション履歴へWordカードを永続化する。"""
-        _validate_session_id(session_id)
-        if session_id not in sessions or session_id in deleted_sessions:
-            raise HTTPException(status_code=404, detail="session_not_found")
-        if session_jobs.get(session_id, {}).get("running"):
-            raise HTTPException(status_code=409, detail="session_already_running")
-        rec = sessions[session_id]
-        if not rec.messages:
-            raise HTTPException(status_code=400, detail="session_has_no_messages")
-
-        # M4: 最初の await より前に session_jobs を同期予約し、同セッションへの同時二重起案レースを防止する
-        queue: asyncio.Queue[dict[str, str] | None] = asyncio.Queue()
-        job_state: dict[str, Any] = {
-            "running": True,
-            "cancelled": False,
-            "steps": {},
-            "thought_text": "",
-            "answer_text": "",
-            "subscribers": {queue},
-        }
-        session_jobs[session_id] = job_state
-
-        try:
-            writer_app, eff_llm = await _get_writer_app(use_llm=req.use_llm)
-            try:
-                writer_app.registry.get(req.template_id)
-            except KeyError as exc:
-                raise HTTPException(status_code=400, detail=str(exc.args[0])) from exc
-        except Exception:
-            if session_jobs.get(session_id) is job_state:
-                session_jobs.pop(session_id, None)
-            raise
-
-        extra_mats: list[MaterialItem] = []
-        if req.extra_notes.strip():
-            extra_mats.append(
-                MaterialItem(
-                    source="user",
-                    title="追加前提・補足メモ",
-                    text=req.extra_notes.strip(),
-                )
-            )
-        meta_hints = DocMetaHints(
-            title=req.title or rec.title,
-            to=req.to,
-            **({"from": req.from_} if req.from_ else {}),
-            date=req.date,
-        )
-        bundle = DraftingBundle.from_session_messages(
-            list(rec.messages),
-            instruction=req.instruction,
-            template_hint=req.template_id,
-            doc_meta=meta_hints,
-            extra_materials=extra_mats,
-            session_id=session_id,
-            matter_id=rec.matter_id,
-        )
-
-        def _pack(event: str, payload: dict[str, Any]) -> dict[str, str]:
-            return {"event": event, "data": json.dumps(payload, ensure_ascii=False)}
-
-        async def _emit(event: str, payload: dict[str, Any]) -> None:
-            if event == "step_update" and "step" in payload:
-                job_state["steps"][payload["step"]] = payload
-            packed = _pack(event, payload)
-            for sub_q in list(job_state["subscribers"]):
-                await sub_q.put(packed)
-
-        async def _on_step(st_id: str, st_state: str, st_lbl: str) -> None:
-            await _emit("step_update", {"step": st_id, "status": st_state, "label": st_lbl})
-
-        async def _on_thought(author: str, delta: str) -> None:
-            await _emit("thought_delta", {"author": author, "delta": delta})
-
-        async def _run_draft_job() -> None:
-            try:
-                used_llm = eff_llm
-                try:
-                    draft_res = await writer_app.draft(
-                        bundle,
-                        use_llm=eff_llm,
-                        on_step=_on_step,
-                        on_thought=_on_thought,
-                    )
-                    if eff_llm and not draft_res.docx_path:
-                        fb_res = await writer_app.draft(bundle, use_llm=False, on_step=_on_step)
-                        fb_res.gate_status = "escalated_to_human"
-                        fb_res.gate_errors = list(draft_res.gate_errors) + [
-                            e for e in fb_res.gate_errors if e not in draft_res.gate_errors
-                        ]
-                        fb_res.critic_rounds = draft_res.critic_rounds
-                        fb_res.critic_notes = list(draft_res.critic_notes) + [
-                            "AI構造化JSONの生成が規定ラウンド内で収束しなかったため、決定論テンプレートへフォールバックしてWord生成しました。"
-                        ]
-                        draft_res = fb_res
-                        used_llm = False
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    if eff_llm:
-                        logger.exception(
-                            "Streaming writing LLM pipeline failed; falling back to deterministic renderer"
-                        )
-                        fb_res = await writer_app.draft(bundle, use_llm=False, on_step=_on_step)
-                        fb_res.gate_status = "escalated_to_human"
-                        fb_res.gate_errors.append(
-                            f"AI構造化起案でエラーが発生し決定論フォールバックへ切替えました ({type(exc).__name__}: {str(exc)[:180]})"
-                        )
-                        draft_res = fb_res
-                        used_llm = False
-                    else:
-                        raise
-
-                if session_id in deleted_sessions or job_state.get("cancelled"):
-                    # H5: セッション削除・キャンセル済みならディスク上の孤児 .docx を即座に破棄
-                    if draft_res.docx_path:
-                        with contextlib.suppress(OSError):
-                            pathlib.Path(draft_res.docx_path).unlink(missing_ok=True)
-                    return
-                res_dict = draft_res.model_dump()
-                has_file = bool(res_dict.pop("docx_path", None))
-                res_dict["download_url"] = f"/api/drafts/{draft_res.draft_id}/download" if has_file else None
-                res_dict["used_llm"] = used_llm
-                persisted = await asyncio.to_thread(_persist_draft, draft_res.draft_id, session_id, res_dict)
-                if not persisted:
-                    return
-
-                assistant_msg = {
-                    "role": "assistant",
-                    "mode": "writing",
-                    "text": f"Legal Memorandum（**{res_dict.get('docx_filename') or 'legal_memo.docx'}**・脚注 {len(res_dict.get('footnotes') or [])}件）を作成しました。",
-                    "at": _now_iso(),
-                    "citations": [],
-                    "gate_status": res_dict.get("gate_status", "passed"),
-                    "gate_errors": res_dict.get("gate_errors") or [],
-                    "draft": res_dict,
-                }
-                if session_id not in deleted_sessions:
-                    rec.messages.append(assistant_msg)
-                    rec.updated_at = _now_iso()
-                    await asyncio.to_thread(_persist_session, rec)
-                await _emit("assistant_message", assistant_msg)
-                await _emit("draft_ready", res_dict)
-                await _emit("done", {"ok": True})
-            except asyncio.CancelledError:
-                job_state["cancelled"] = True
-            except Exception as exc:
-                logger.exception("Streaming draft background job failed")
-                await _emit(
-                    "error",
-                    {"detail": f"メモ生成中にエラーが発生しました: {type(exc).__name__}"},
-                )
-            finally:
-                job_state["running"] = False
-                if session_jobs.get(session_id) is job_state:
-                    session_jobs.pop(session_id, None)
-                for sub_q in list(job_state["subscribers"]):
-                    await sub_q.put(None)
-
-        task = asyncio.create_task(_run_draft_job())
-        active_jobs.setdefault(session_id, set()).add(task)
-        task.add_done_callback(lambda t: active_jobs.get(session_id, set()).discard(t))
-
-        async def event_gen() -> AsyncGenerator[dict[str, str], None]:
-            try:
-                while True:
-                    item = await queue.get()
-                    if item is None:
-                        break
-                    yield item
-            finally:
-                job_state["subscribers"].discard(queue)
-
-        return EventSourceResponse(
-            event_gen(),
-            headers={
-                "Cache-Control": "no-cache, no-transform",
-                "X-Accel-Buffering": "no",
-            },
-        )
-
-    @app.get("/api/drafts/{draft_id}/download")
-    async def download_draft_docx(draft_id: str):
-        """生成済み Word (.docx) 成果物を安全なファイル名・パス検証付きでダウンロード配信する。"""
-        _validate_draft_id(draft_id)
-        meta = draft_records.get(draft_id)
-        if not meta:
-            raise HTTPException(status_code=404, detail="draft_not_found")
-        file_path = (drafts_dir / f"{draft_id}.docx").resolve()
-        if file_path.parent != drafts_dir.resolve() or not file_path.exists():
-            raise HTTPException(status_code=404, detail="draft_file_not_found")
-        dl_name = str(meta.get("docx_filename") or "legal_memo.docx")
-        ascii_fallback = "legal_memo.docx"
-        encoded_utf8 = quote(dl_name, safe="")
-        return FileResponse(
-            path=file_path,
-            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            headers={
-                "Content-Disposition": f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_utf8}",
-                "Cache-Control": "no-store, must-revalidate",
-            },
-        )
+    register_writing_routes(
+        app,
+        store=store,
+        active_jobs=active_jobs,
+        session_jobs=session_jobs,
+        get_writer_app=_get_writer_app,
+    )
 
     @app.get("/api/viewer/resolve")
     async def viewer_resolve(
@@ -1467,7 +464,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         rec.messages.append(user_msg)
         rec.updated_at = _now_iso()
         try:
-            await asyncio.to_thread(_persist_session, rec)
+            await asyncio.to_thread(store.persist_session, rec)
         except Exception:
             job_state["running"] = False
             if session_jobs.get(session_id) is job_state:
@@ -1572,7 +569,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     has_file = bool(res_dict.pop("docx_path", None))
                     res_dict["download_url"] = f"/api/drafts/{draft_res.draft_id}/download" if has_file else None
                     res_dict["used_llm"] = used_llm
-                    persisted = await asyncio.to_thread(_persist_draft, draft_res.draft_id, session_id, res_dict)
+                    persisted = await asyncio.to_thread(store.persist_draft, draft_res.draft_id, session_id, res_dict)
                     if not persisted:
                         return
                     draft_msg = {
@@ -1588,7 +585,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     if session_id not in deleted_sessions:
                         rec.messages.append(draft_msg)
                         rec.updated_at = _now_iso()
-                        await asyncio.to_thread(_persist_session, rec)
+                        await asyncio.to_thread(store.persist_session, rec)
                     await _emit("assistant_message", draft_msg)
                     await _emit("draft_ready", res_dict)
 
@@ -1770,7 +767,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         if session_id not in deleted_sessions:
                             rec.messages.append(assistant_msg)
                             rec.updated_at = _now_iso()
-                            await asyncio.to_thread(_persist_session, rec)
+                            await asyncio.to_thread(store.persist_session, rec)
                         await _emit("assistant_message", assistant_msg)
                         adk_completed = True
                         adk_gate_st = gate_st
@@ -1846,7 +843,8 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     },
                 )
                 active_sort = req.sort if req.sort in ("relevance", "newest", "oldest") else "relevance"
-                q_res = await _run_quick_search(
+                q_res = await run_quick_search(
+                    svc,
                     query=req.message,
                     sources=["law", "fsa_gl", "fsa_qa", "fsa_pc", "reg_news", "hanrei"],
                     limit=15,
@@ -2154,7 +1152,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 if session_id not in deleted_sessions:
                     rec.messages.append(assistant_msg)
                     rec.updated_at = _now_iso()
-                    await asyncio.to_thread(_persist_session, rec)
+                    await asyncio.to_thread(store.persist_session, rec)
                 await _emit("assistant_message", assistant_msg)
                 if citations:
                     await _emit("viewer_suggest", {"uri": citations[0]["uri"]})
@@ -2176,7 +1174,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     rec.messages.append(err_msg)
                     rec.updated_at = _now_iso()
                     try:
-                        await asyncio.to_thread(_persist_session, rec)
+                        await asyncio.to_thread(store.persist_session, rec)
                     except Exception as persist_exc:  # noqa: BLE001
                         print(
                             f"[bff] failed to persist error message for {session_id}: {persist_exc}",
@@ -2271,9 +1269,6 @@ def __getattr__(name: str) -> Any:
 
 
 def main() -> None:
-    import argparse
-
-    import uvicorn
 
     parser = argparse.ArgumentParser(description="Run local-legal-ai 3-Pane WebApp/PWA server")
     parser.add_argument("--host", default="127.0.0.1")

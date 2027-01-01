@@ -204,7 +204,7 @@ def verify_draft_citations(
       3. Direct statute mentions (`会社法第999条` 等) and court case mentions (`最判...`) in all prose/headings/tables
     Returns (gate_errors, network_errors).
     """
-    from legal_ai.harness.agents.research_pipeline import (
+    from legal_ai.harness.citation_scanner import (
         _COURT_CASE_RE,
         _HANDLE_GROUP_RE,
         _STRAY_BRACKET_HANDLE_RE,

@@ -56,6 +56,8 @@ def test_ui_static_and_manifest(client: TestClient) -> None:
 
     assert client.get("/static/styles.css").status_code == 200
     assert client.get("/static/app.js").status_code == 200
+    for mod in ("core.js", "markdown.js", "viewer.js", "direct_cards.js", "writing.js"):
+        assert client.get(f"/static/js/{mod}").status_code == 200
     assert client.get("/static/icons.svg").status_code == 200
     assert client.get("/static/icon-brand.svg").status_code == 200
     assert client.get("/static/vendor/purify.min.js").status_code == 200

@@ -1640,11 +1640,45 @@ function appendMessageElement(msg, opts = {}) {
            </div>`
         : "";
     card.dataset.rawText = msg.text || "";
+    const roleLabelHtml =
+      msg.mode === "writing"
+        ? `${ico("doc", "ico-xs")}<span>文書起案</span>`
+        : msg.mode === "adk"
+          ? `${ico("agent", "ico-xs")}<span>AI調査</span>`
+          : `${ico("flash", "ico-xs")}<span>高速調査</span>`;
+    let draftCardHtml = "";
+    if (msg.draft) {
+      const d = msg.draft;
+      const dlUrl =
+        safeExternalUrl(d.download_url) ||
+        (String(d.download_url || "").startsWith("/api/drafts/") ? d.download_url : "");
+      const gs = String(d.gate_status || "passed");
+      const gsBadge =
+        gs === "passed"
+          ? `<span class="chip chip-ok">引用・品質検証済</span>`
+          : `<span class="chip chip-warn">要人手確認</span>`;
+      draftCardHtml = `
+        <div class="draft-result-banner">
+          <div class="draft-result-meta">
+            <div class="draft-result-title with-ico">${ico("doc", "ico-sm")}<span>${escapeHtml(d.docx_filename || d.title || "legal_memo.docx")}</span></div>
+            <div class="draft-result-badges">
+              ${gsBadge}
+              <span class="badge">ＭＳ Ｐ明朝</span>
+              <span class="badge">脚注 ${Number((d.footnotes || []).length)}件</span>
+            </div>
+          </div>
+          <div class="draft-result-actions">
+            ${dlUrl ? `<a class="ext-link-btn primary" href="${escapeHtml(dlUrl)}" download="${escapeHtml(d.docx_filename || "legal_memo.docx")}">${ico("doc", "ico-xs")}<span>Word (.docx) ダウンロード</span></a>` : ""}
+            <button type="button" class="ext-link-btn btn-open-draft-preview">${ico("link", "ico-xs")}<span>プレビューを開く</span></button>
+          </div>
+        </div>
+      `;
+    }
     card.innerHTML = `
       <div class="msg-role">
-        <span class="with-ico">${msg.mode === "adk" ? `${ico("agent", "ico-xs")}<span>AI調査</span>` : `${ico("flash", "ico-xs")}<span>高速調査</span>`}</span>
+        <span class="with-ico">${roleLabelHtml}</span>
         <span class="msg-role-right">
-          <button type="button" class="msg-draft-btn" title="この調査結果から Legal Memorandum (.docx) を作成">${ico("doc", "ico-xs")}<span>Docx</span></button>
+          ${msg.mode === "writing" ? "" : `<button type="button" class="msg-draft-btn" title="この調査結果から Legal Memorandum (.docx) を作成">${ico("doc", "ico-xs")}<span>Docx</span></button>`}
           <button type="button" class="msg-copy-btn" title="回答テキストをコピー">${ico("copy", "ico-xs")}</button>
           <span>${escapeHtml(formatLocalTime(msg.at))}</span>
         </span>
@@ -1652,8 +1686,15 @@ function appendMessageElement(msg, opts = {}) {
       ${gateWarnHtml}
       ${thoughtHtml}
       <div class="msg-body">${isDirectCards ? "" : renderMarkdownWithCitations(msg.text)}</div>
+      ${draftCardHtml}
       ${citesHtml ? `<div class="citation-bar">${citesHtml}</div>` : ""}
     `;
+    if (msg.draft) {
+      const previewBtn = card.querySelector(".btn-open-draft-preview");
+      if (previewBtn) {
+        previewBtn.addEventListener("click", () => renderDraftViewer(msg.draft));
+      }
+    }
     attachDirectSearchControls(card, msg);
   }
 
@@ -2141,8 +2182,13 @@ async function consumeSessionSse(streamSessionId, fetchPromise, run, originalQue
             if (payload.at) state.activeUpdatedAt = payload.at;
           } else {
             state.unreadDone.add(streamSessionId);
-            showToast("バックグラウンド調査が完了しました", "ok");
+            showToast(
+              payload.draft ? "Word文書（.docx）の作成が完了しました" : "バックグラウンド調査が完了しました",
+              "ok"
+            );
           }
+        } else if (evName === "draft_ready" && payload) {
+          if (isCurrent()) renderDraftViewer(payload);
         } else if (evName === "viewer_suggest" && payload.uri) {
           if (isCurrent()) openViewer(payload.uri);
         } else if (evName === "error") {
@@ -2380,10 +2426,9 @@ async function submitSessionDraft(e) {
   e.preventDefault();
   const sid = state.activeSessionId;
   if (!sid) return;
-  const submitBtn = $("btn-submit-draft");
-  if (submitBtn) {
-    submitBtn.disabled = true;
-    submitBtn.textContent = "起案・敵対的チェック中...";
+  if (isSessionRunning(sid)) {
+    showToast("このセッションは実行中です。完了後に再度お試しください", "warn");
+    return;
   }
   const payload = {
     template_id: $("draft-template")?.value || "legal_memo",
@@ -2394,32 +2439,44 @@ async function submitSessionDraft(e) {
     extra_notes: $("draft-extra")?.value?.trim() || "",
     use_llm: Boolean($("draft-use-llm")?.checked),
   };
-  try {
-    const res = await apiFetch(`/api/sessions/${encodeURIComponent(sid)}/draft`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err.detail || `HTTP ${res.status}`);
-    }
-    const draft = await res.json();
-    closeDraftModal();
-    if (state.activeSessionId === sid) {
-      renderDraftViewer(draft);
-      showToast(`Word文書を作成しました（脚注 ${Number((draft.footnotes || []).length)}件）`, "ok");
-    } else {
-      showToast("別セッションのWord文書を作成しました", "ok");
-    }
-  } catch (err) {
-    showToast(`メモ生成に失敗しました: ${String(err)}`, "warn");
-  } finally {
-    if (submitBtn) {
-      submitBtn.disabled = false;
-      submitBtn.textContent = "Word (.docx) を生成";
-    }
-  }
+
+  // Close modal immediately so user can switch sessions freely while Docx generates in background
+  closeDraftModal();
+
+  const controller = new AbortController();
+  const run = {
+    mode: "adk",
+    controller,
+    steps: new Map([
+      [
+        "writing_prep",
+        {
+          step: "writing_prep",
+          status: "running",
+          label: payload.use_llm
+            ? "Legal Memorandum の起案・敵対的チェックを開始しました..."
+            : "Legal Memorandum (.docx) を決定論生成中...",
+        },
+      ],
+    ]),
+    thoughtText: "",
+    answerText: "",
+    startedAt: performance.now(),
+    autoCollapsed: false,
+    thinkElapsedSec: "0.0",
+  };
+  state.liveRuns.set(sid, run);
+  renderActiveRunOverlay(sid);
+  refreshSessions();
+  showToast("Word (.docx) 生成を開始しました（別セッションへ切替可）", "info");
+
+  const fetchPromise = apiFetch(`/api/sessions/${encodeURIComponent(sid)}/draft/stream`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    signal: controller.signal,
+  });
+  consumeSessionSse(sid, fetchPromise, run, null);
 }
 
 function openStatusModal() {

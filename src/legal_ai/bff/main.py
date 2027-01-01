@@ -35,6 +35,57 @@ logger = logging.getLogger(__name__)
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
 SESSION_ID_RE = re.compile(r"^S-[0-9a-f]{8,32}$")
 DRAFT_ID_RE = re.compile(r"^D-[0-9a-f]{8,32}$")
+_WRITING_INTENT_RE = re.compile(
+    r"(?:法務メモ|リーガルメモ|legal\s*memo(?:randum)?|メモ|docx|word(?:文書|ファイル)?|意見書)"
+    r"(?:を|に|へ|で)?(?:書い|書け|作成|起案|出力|まとめ|して|作っ|落とし込|化)",
+    re.IGNORECASE,
+)
+_WRITING_SELF_NOTE_RE = re.compile(r"メモ(?:して|を取って)(?:おき|おく|ある|います)")
+_WRITING_ONLY_REF_RE = re.compile(
+    r"(?:今の|上記|これ|さっき|この内容|調査結果|これまでの|前の|そのまま)"
+)
+_RESEARCH_TOPIC_HINT_RE = re.compile(
+    r"(?:調べ|検索|確認|調査|条文|判例|パブコメ|監督指針|Q&A|改正|規制|要件|該当|とは)"
+)
+
+
+def _humanize_gate_error(err: str) -> str:
+    """内部向け再執筆指示（ツール名・ターン用語等）をユーザー向けの分かりやすい日本語へ整形する。"""
+    s = (err or "").strip()
+    m_stat = re.search(r"条文根拠未確認:\s*「([^」]+)」", s)
+    if m_stat:
+        return f"「{m_stat.group(1)}」は本文中で言及されていますが、条文原文の自動取得・照合が未完了です。"
+    m_unfetched = re.search(r"未取得URI引用:\s*`([^`]+)`", s)
+    if m_unfetched:
+        return f"引用箇所（{m_unfetched.group(1)}）は原文の自動照合ができていません（ID誤記または未取得の可能性があります）。"
+    m_missing = re.search(r"URI不実在:\s*`([^`]+)`", s)
+    if m_missing:
+        return f"引用箇所（{m_missing.group(1)}）は一次資料DB上で実在を確認できませんでした。"
+    m_unprov = re.search(r"未提供URI引用:\s*`([^`]+)`", s)
+    if m_unprov:
+        return f"引用箇所（{m_unprov.group(1)}）は本調査で取得済みの一次資料一覧に含まれていません。"
+    # Strip any leaked internal tool / turn instructions as a fallback
+    s = re.sub(r"`pub_[a-z0-9_]+`[^\n。]*。?", "", s)
+    s = re.sub(r"本ターンのツール検索[^\n。]*。?", "原文の自動照合が未完了です。", s)
+    s = re.sub(r"記憶から補完せず[^\n。]*。?", "", s)
+    return s.strip() or "一部の引用について原文の自動照合が未完了です。"
+
+
+def _detect_writing_intent(message: str, has_prior_research: bool) -> str | None:
+    """チャット指示から自動起案の意図（'write_only' / 'research_then_write' / None）を判定する。"""
+    s = (message or "").strip()
+    if not s or _WRITING_SELF_NOTE_RE.search(s):
+        return None
+    if not _WRITING_INTENT_RE.search(s):
+        return None
+    if has_prior_research:
+        if _WRITING_ONLY_REF_RE.search(s) and not re.search(r"調べ|検索", s):
+            return "write_only"
+        if len(s) <= 28 and not _RESEARCH_TOPIC_HINT_RE.search(s):
+            return "write_only"
+    return "research_then_write"
+
+
 _MUTATING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
 _CSP_HEADER = (
     "default-src 'self'; "
@@ -1156,6 +1207,187 @@ def create_app(
             raise HTTPException(status_code=404, detail="draft_not_found")
         return {"deleted": True, "draft_id": draft_id}
 
+    @app.post("/api/sessions/{session_id}/draft/stream")
+    async def stream_session_draft(session_id: str, req: SessionDraftRequest):
+        """非ブロッキング SSE でバックグラウンド起案を実行し、進捗配信＋セッション履歴へWordカードを永続化する。"""
+        _validate_session_id(session_id)
+        if session_id not in sessions or session_id in deleted_sessions:
+            raise HTTPException(status_code=404, detail="session_not_found")
+        if session_jobs.get(session_id, {}).get("running"):
+            raise HTTPException(status_code=409, detail="session_already_running")
+        rec = sessions[session_id]
+        if not rec.messages:
+            raise HTTPException(status_code=400, detail="session_has_no_messages")
+
+        writer_app, eff_llm = await _get_writer_app(use_llm=req.use_llm)
+        try:
+            writer_app.registry.get(req.template_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc.args[0])) from exc
+
+        extra_mats: list[MaterialItem] = []
+        if req.extra_notes.strip():
+            extra_mats.append(
+                MaterialItem(
+                    source="user",
+                    title="追加前提・補足メモ",
+                    text=req.extra_notes.strip(),
+                )
+            )
+        meta_hints = DocMetaHints(
+            title=req.title or rec.title,
+            to=req.to,
+            **({"from": req.from_} if req.from_ else {}),
+            date=req.date,
+        )
+        bundle = DraftingBundle.from_session_messages(
+            list(rec.messages),
+            instruction=req.instruction,
+            template_hint=req.template_id,
+            doc_meta=meta_hints,
+            extra_materials=extra_mats,
+            session_id=session_id,
+            matter_id=rec.matter_id,
+        )
+
+        queue: asyncio.Queue[dict[str, str] | None] = asyncio.Queue()
+        job_state: dict[str, Any] = {
+            "running": True,
+            "cancelled": False,
+            "steps": {},
+            "thought_text": "",
+            "answer_text": "",
+            "subscribers": {queue},
+        }
+        session_jobs[session_id] = job_state
+
+        def _pack(event: str, payload: dict[str, Any]) -> dict[str, str]:
+            return {"event": event, "data": json.dumps(payload, ensure_ascii=False)}
+
+        async def _emit(event: str, payload: dict[str, Any]) -> None:
+            if event == "step_update" and "step" in payload:
+                job_state["steps"][payload["step"]] = payload
+            packed = _pack(event, payload)
+            for sub_q in list(job_state["subscribers"]):
+                await sub_q.put(packed)
+
+        async def _on_step(st_id: str, st_state: str, st_lbl: str) -> None:
+            await _emit(
+                "step_update", {"step": st_id, "status": st_state, "label": st_lbl}
+            )
+
+        async def _run_draft_job() -> None:
+            try:
+                used_llm = eff_llm
+                try:
+                    draft_res = await writer_app.draft(
+                        bundle, use_llm=eff_llm, on_step=_on_step
+                    )
+                    if eff_llm and not draft_res.docx_path:
+                        fb_res = await writer_app.draft(
+                            bundle, use_llm=False, on_step=_on_step
+                        )
+                        fb_res.gate_status = "escalated_to_human"
+                        fb_res.gate_errors = list(draft_res.gate_errors) + [
+                            e
+                            for e in fb_res.gate_errors
+                            if e not in draft_res.gate_errors
+                        ]
+                        fb_res.critic_rounds = draft_res.critic_rounds
+                        fb_res.critic_notes = list(draft_res.critic_notes) + [
+                            "AI構造化JSONの生成が規定ラウンド内で収束しなかったため、決定論テンプレートへフォールバックしてWord生成しました。"
+                        ]
+                        draft_res = fb_res
+                        used_llm = False
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if eff_llm:
+                        logger.exception(
+                            "Streaming writing LLM pipeline failed; falling back to deterministic renderer"
+                        )
+                        fb_res = await writer_app.draft(
+                            bundle, use_llm=False, on_step=_on_step
+                        )
+                        fb_res.gate_status = "escalated_to_human"
+                        fb_res.gate_errors.append(
+                            f"AI構造化起案でエラーが発生し決定論フォールバックへ切替えました ({type(exc).__name__}: {str(exc)[:180]})"
+                        )
+                        draft_res = fb_res
+                        used_llm = False
+                    else:
+                        raise
+
+                if session_id in deleted_sessions:
+                    return
+                res_dict = draft_res.model_dump()
+                has_file = bool(res_dict.pop("docx_path", None))
+                res_dict["download_url"] = (
+                    f"/api/drafts/{draft_res.draft_id}/download" if has_file else None
+                )
+                res_dict["used_llm"] = used_llm
+                persisted = await asyncio.to_thread(
+                    _persist_draft, draft_res.draft_id, session_id, res_dict
+                )
+                if not persisted:
+                    return
+
+                assistant_msg = {
+                    "role": "assistant",
+                    "mode": "writing",
+                    "text": f"Legal Memorandum（**{res_dict.get('docx_filename') or 'legal_memo.docx'}**・脚注 {len(res_dict.get('footnotes') or [])}件）を作成しました。",
+                    "at": _now_iso(),
+                    "citations": [],
+                    "gate_status": res_dict.get("gate_status", "passed"),
+                    "gate_errors": res_dict.get("gate_errors") or [],
+                    "draft": res_dict,
+                }
+                if session_id not in deleted_sessions:
+                    rec.messages.append(assistant_msg)
+                    rec.updated_at = _now_iso()
+                    await asyncio.to_thread(_persist_session, rec)
+                await _emit("assistant_message", assistant_msg)
+                await _emit("draft_ready", res_dict)
+                await _emit("done", {"ok": True})
+            except asyncio.CancelledError:
+                job_state["cancelled"] = True
+            except Exception as exc:
+                logger.exception("Streaming draft background job failed")
+                await _emit(
+                    "error",
+                    {
+                        "detail": f"メモ生成中にエラーが発生しました: {type(exc).__name__}"
+                    },
+                )
+            finally:
+                job_state["running"] = False
+                if session_jobs.get(session_id) is job_state:
+                    session_jobs.pop(session_id, None)
+                for sub_q in list(job_state["subscribers"]):
+                    await sub_q.put(None)
+
+        task = asyncio.create_task(_run_draft_job())
+        active_jobs.setdefault(session_id, set()).add(task)
+        task.add_done_callback(lambda t: active_jobs.get(session_id, set()).discard(t))
+
+        async def event_gen() -> AsyncGenerator[dict[str, str], None]:
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    yield item
+            finally:
+                job_state["subscribers"].discard(queue)
+
+        return EventSourceResponse(
+            event_gen(),
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     @app.get("/api/drafts/{draft_id}/download")
     async def download_draft_docx(draft_id: str):
         """生成済み Word (.docx) 成果物を安全なファイル名・パス検証付きでダウンロード配信する。"""
@@ -1166,8 +1398,8 @@ def create_app(
         file_path = (drafts_dir / f"{draft_id}.docx").resolve()
         if file_path.parent != drafts_dir.resolve() or not file_path.exists():
             raise HTTPException(status_code=404, detail="draft_file_not_found")
-        dl_name = str(meta.get("docx_filename") or f"{draft_id}.docx")
-        ascii_fallback = f"legal_memo_{draft_id}.docx"
+        dl_name = str(meta.get("docx_filename") or "legal_memo.docx")
+        ascii_fallback = "legal_memo.docx"
         encoded_utf8 = quote(dl_name, safe="")
         return FileResponse(
             path=file_path,
@@ -1278,6 +1510,111 @@ def create_app(
 
         async def _run_job() -> None:
             try:
+                has_prior_research = any(
+                    m.get("role") == "assistant" for m in prior_messages
+                )
+                writing_intent = (
+                    _detect_writing_intent(req.message, has_prior_research)
+                    if req.mode == "adk"
+                    else None
+                )
+
+                async def _auto_chain_write(
+                    source_messages: list[dict[str, Any]],
+                ) -> None:
+                    writer_app, eff_llm = await _get_writer_app(use_llm=True)
+                    bundle = DraftingBundle.from_session_messages(
+                        source_messages,
+                        instruction=req.message,
+                        template_hint="legal_memo",
+                        doc_meta=DocMetaHints(title=rec.title),
+                        session_id=session_id,
+                        matter_id=rec.matter_id,
+                    )
+
+                    async def _w_step(st_id: str, st_state: str, st_lbl: str) -> None:
+                        await _emit(
+                            "step_update",
+                            {"step": st_id, "status": st_state, "label": st_lbl},
+                        )
+
+                    used_llm = eff_llm
+                    try:
+                        draft_res = await writer_app.draft(
+                            bundle, use_llm=eff_llm, on_step=_w_step
+                        )
+                        if eff_llm and not draft_res.docx_path:
+                            fb_res = await writer_app.draft(
+                                bundle, use_llm=False, on_step=_w_step
+                            )
+                            fb_res.gate_status = "escalated_to_human"
+                            fb_res.gate_errors = list(draft_res.gate_errors) + [
+                                e
+                                for e in fb_res.gate_errors
+                                if e not in draft_res.gate_errors
+                            ]
+                            fb_res.critic_rounds = draft_res.critic_rounds
+                            fb_res.critic_notes = list(draft_res.critic_notes) + [
+                                "AI構造化JSONの生成が規定ラウンド内で収束しなかったため、決定論テンプレートへフォールバックしてWord生成しました。"
+                            ]
+                            draft_res = fb_res
+                            used_llm = False
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        if eff_llm:
+                            logger.exception(
+                                "Auto-chained writing pipeline failed; falling back to deterministic renderer"
+                            )
+                            fb_res = await writer_app.draft(
+                                bundle, use_llm=False, on_step=_w_step
+                            )
+                            fb_res.gate_status = "escalated_to_human"
+                            fb_res.gate_errors.append(
+                                f"AI構造化起案でエラーが発生し決定論フォールバックへ切替えました ({type(exc).__name__}: {str(exc)[:180]})"
+                            )
+                            draft_res = fb_res
+                            used_llm = False
+                        else:
+                            raise
+
+                    if session_id in deleted_sessions:
+                        return
+                    res_dict = draft_res.model_dump()
+                    has_file = bool(res_dict.pop("docx_path", None))
+                    res_dict["download_url"] = (
+                        f"/api/drafts/{draft_res.draft_id}/download"
+                        if has_file
+                        else None
+                    )
+                    res_dict["used_llm"] = used_llm
+                    persisted = await asyncio.to_thread(
+                        _persist_draft, draft_res.draft_id, session_id, res_dict
+                    )
+                    if not persisted:
+                        return
+                    draft_msg = {
+                        "role": "assistant",
+                        "mode": "writing",
+                        "text": f"Legal Memorandum（**{res_dict.get('docx_filename') or 'legal_memo.docx'}**・脚注 {len(res_dict.get('footnotes') or [])}件）を作成しました。",
+                        "at": _now_iso(),
+                        "citations": [],
+                        "gate_status": res_dict.get("gate_status", "passed"),
+                        "gate_errors": res_dict.get("gate_errors") or [],
+                        "draft": res_dict,
+                    }
+                    if session_id not in deleted_sessions:
+                        rec.messages.append(draft_msg)
+                        rec.updated_at = _now_iso()
+                        await asyncio.to_thread(_persist_session, rec)
+                    await _emit("assistant_message", draft_msg)
+                    await _emit("draft_ready", res_dict)
+
+                if writing_intent == "write_only":
+                    await _auto_chain_write(list(rec.messages))
+                    await _emit("done", {"ok": True})
+                    return
+
                 if req.mode == "adk":
                     await _emit(
                         "step_update",
@@ -1427,7 +1764,11 @@ def create_app(
                             for a in (pkt.get("authorities") or [])
                         ]
                         gate_st = result.get("gate_status") or "unknown"
-                        gate_errors = pkt.get("missing_or_uncertain") or []
+                        gate_errors = [
+                            _humanize_gate_error(str(e))
+                            for e in (pkt.get("missing_or_uncertain") or [])
+                            if str(e).strip()
+                        ]
                         step_st = (
                             "warning"
                             if gate_st
@@ -1468,7 +1809,13 @@ def create_app(
                             rec.updated_at = _now_iso()
                             await asyncio.to_thread(_persist_session, rec)
                         await _emit("assistant_message", assistant_msg)
-                        if citations:
+                        if (
+                            writing_intent == "research_then_write"
+                            and gate_st != "clarification"
+                            and session_id not in deleted_sessions
+                        ):
+                            await _auto_chain_write(list(rec.messages))
+                        elif citations:
                             await _emit("viewer_suggest", {"uri": citations[0]["uri"]})
                         await _emit("done", {"ok": True})
                         return

@@ -54,6 +54,15 @@ _COMBINED_INLINE_URI_RE = re.compile(
 _LEADING_NUM_RE = re.compile(
     r"^(?:[0-9０-９]+[\.\．、\)）]\s*|\([0-9a-zA-ZivxlcdmIVXLCDM]+\)\s*|（[0-9a-zA-ZivxlcdmIVXLCDM]+）\s*)"
 )
+_INTERNAL_ID_SUFFIX_RE = re.compile(
+    r"\s*[\(（](?:(?:P\d+#Q\d+)|(?:H\d+(?:#\d+)?)|(?:(?:law|fsa_gl|fsa_qa|fsa_pc|hanrei):[^\)）]+))[\)）]\s*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_internal_ids(text: str) -> str:
+    """Strip internal DB/URI identifiers (e.g. '(P0001298#Q069)') from client-facing citation titles."""
+    return _INTERNAL_ID_SUFFIX_RE.sub("", (text or "").strip()).strip()
 
 
 def _to_roman_lower(n: int) -> str:
@@ -320,21 +329,22 @@ def _format_footnote_text(
                 meta["title"] = label
                 parts.append(f"{label}{tail}")
             elif src_type == "fsa_pc":
-                title = doc.get("title") or uri
+                raw_title = _strip_internal_ids(str(doc.get("title") or ""))
+                title = raw_title or "金融庁パブリックコメント回答"
                 as_of = f"公表日：{doc['as_of']}" if doc.get("as_of") else ""
                 pg = f"、{doc['page_ref']}" if doc.get("page_ref") else ""
                 tail = f"（{as_of}{pg}）" if (as_of or pg) else ""
                 meta["title"] = title
                 parts.append(f"金融庁パブコメ回答「{title}」{tail}")
             elif src_type == "hanrei":
-                title = doc.get("title") or uri
+                title = _strip_internal_ids(str(doc.get("title") or "")) or "裁判例"
                 as_of = f"言渡日：{doc['as_of']}" if doc.get("as_of") else ""
                 pg = f"、{doc['page_ref']}" if doc.get("page_ref") else ""
                 tail = f"（{as_of}{pg}）" if (as_of or pg) else ""
                 meta["title"] = title
                 parts.append(f"{title}{tail}")
             else:
-                title = doc.get("title") or uri
+                title = _strip_internal_ids(str(doc.get("title") or "")) or uri
                 meta["title"] = title
                 parts.append(title)
 
@@ -345,15 +355,12 @@ def _format_footnote_text(
             parts.append(f"【未確認】{uri}")
 
     if cite.note and cite.note.strip():
-        parts.append(cite.note.strip())
-    if uri:
-        parts.append(f"[{uri}]")
-    if meta.get("source_url"):
-        parts.append(str(meta["source_url"]))
+        parts.append(_strip_internal_ids(cite.note.strip()))
 
-    full_fn = " ".join(p for p in parts if p).strip()
-    meta["citation_text"] = full_fn
-    return full_fn, meta
+    # Never print internal URI hashes in footnotes; source_url is rendered as a clickable OOXML hyperlink
+    body_fn = " ".join(p for p in parts if p).strip()
+    meta["citation_text"] = body_fn
+    return body_fn, meta
 
 
 def _render_paragraph_with_footnotes(
@@ -386,10 +393,18 @@ def _render_paragraph_with_footnotes(
 
     md_parts: list[str] = [prefix] if prefix else []
     emitted_uris: set[str] = set()
+    prev_was_fn = False
 
     def _emit_fn(cite: CitationRef) -> int:
+        nonlocal prev_was_fn
         fn_txt, meta = _format_footnote_text(cite, authority_resolver)
-        fn_id = fn_mgr.add_reference(p, fn_txt)
+        fn_id = fn_mgr.add_reference(
+            p,
+            fn_txt,
+            url=meta.get("source_url"),
+            add_separator=prev_was_fn,
+        )
+        prev_was_fn = True
         footnotes_log.append({"index": fn_id, **meta})
         return fn_id
 
@@ -402,6 +417,7 @@ def _render_paragraph_with_footnotes(
             r = p.add_run(seg)
             _style_run(r, size_pt=10.5, color=INK)
             md_parts.append(seg)
+            prev_was_fn = False
         uri_tok = (m.group(1) or m.group(2) or "").rstrip(".,、。の")
         if uri_tok:
             emitted_uris.add(uri_tok)
@@ -413,6 +429,7 @@ def _render_paragraph_with_footnotes(
         r = p.add_run(tail)
         _style_run(r, size_pt=10.5, color=INK)
         md_parts.append(tail)
+        prev_was_fn = False
 
     # 2. Append explicit structured citations as page-bottom footnotes at paragraph end
     for cite in mp.citations:
@@ -523,6 +540,112 @@ def render_docx(
         (10.5, 32.0, 22.0, 42.0, 5.0, INK, False),
     ]
 
+    def _render_section_body(sec: MemoSection, b_left: float) -> None:
+        for mp in sec.paragraphs:
+            md_p = _render_paragraph_with_footnotes(
+                doc,
+                fn_mgr,
+                footnotes_log,
+                mp,
+                left_indent_pt=b_left,
+                authority_resolver=authority_resolver,
+            )
+            md_lines.append(md_p)
+            md_lines.append("")
+
+        for bp in sec.bullets:
+            md_b = _render_paragraph_with_footnotes(
+                doc,
+                fn_mgr,
+                footnotes_log,
+                bp,
+                left_indent_pt=b_left + 14.0,
+                hanging_pt=12.0,
+                prefix="・",
+                authority_resolver=authority_resolver,
+            )
+            md_lines.append(f"- {md_b.lstrip('・')}")
+        if sec.bullets:
+            md_lines.append("")
+
+        if sec.table and (sec.table.headers or sec.table.rows):
+            if sec.table.caption:
+                p_cap = doc.add_paragraph()
+                p_cap.paragraph_format.left_indent = Pt(b_left)
+                p_cap.paragraph_format.space_before = Pt(4)
+                p_cap.paragraph_format.space_after = Pt(2)
+                p_cap.paragraph_format.keep_with_next = True
+                _style_run(
+                    p_cap.add_run(sanitize_xml_text(sec.table.caption)),
+                    size_pt=9.5,
+                    bold=True,
+                    color=NAVY,
+                )
+                md_lines.append(f"**{sec.table.caption}**")
+
+            ncols = max(
+                len(sec.table.headers),
+                max((len(r) for r in sec.table.rows), default=0),
+            )
+            if ncols > 0:
+                total_rows = (1 if sec.table.headers else 0) + len(sec.table.rows)
+                tbl = doc.add_table(rows=total_rows, cols=ncols)
+                tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+                _set_table_borders(
+                    tbl,
+                    outer_color="1B365D",
+                    inner_color="D0D7DE",
+                    horizontal_only=False,
+                )
+                r_ptr = 0
+                if sec.table.headers:
+                    for c_i in range(ncols):
+                        cell = tbl.rows[0].cells[c_i]
+                        _set_cell_margins(cell, top=70, bottom=70, left=90, right=90)
+                        _set_cell_shading(cell, "1B365D")
+                        pc = cell.paragraphs[0]
+                        pc.paragraph_format.space_before = Pt(0)
+                        pc.paragraph_format.space_after = Pt(0)
+                        h_txt = (
+                            sanitize_xml_text(sec.table.headers[c_i])
+                            if c_i < len(sec.table.headers)
+                            else ""
+                        )
+                        _style_run(
+                            pc.add_run(h_txt), size_pt=9.5, bold=True, color=WHITE
+                        )
+                    md_lines.append("| " + " | ".join(sec.table.headers[:ncols]) + " |")
+                    md_lines.append("| " + " | ".join(["---"] * ncols) + " |")
+                    r_ptr = 1
+                for row_i, r_vals in enumerate(sec.table.rows):
+                    for c_i in range(ncols):
+                        cell = tbl.rows[r_ptr + row_i].cells[c_i]
+                        _set_cell_margins(cell, top=65, bottom=65, left=90, right=90)
+                        if row_i % 2 == 1:
+                            _set_cell_shading(cell, "F6F8FA")
+                        pc = cell.paragraphs[0]
+                        pc.paragraph_format.space_before = Pt(0)
+                        pc.paragraph_format.space_after = Pt(0)
+                        pc.paragraph_format.line_spacing = 1.25
+                        val_txt = (
+                            sanitize_xml_text(str(r_vals[c_i]))
+                            if c_i < len(r_vals)
+                            else ""
+                        )
+                        _style_run(pc.add_run(val_txt), size_pt=9.5, color=INK)
+                    md_lines.append(
+                        "| "
+                        + " | ".join(
+                            str(r_vals[c_i]) if c_i < len(r_vals) else ""
+                            for c_i in range(ncols)
+                        )
+                        + " |"
+                    )
+                p_sp = doc.add_paragraph()
+                p_sp.paragraph_format.space_before = Pt(0)
+                p_sp.paragraph_format.space_after = Pt(4)
+                md_lines.append("")
+
     def _render_sections(sections: list[MemoSection], depth: int = 0) -> None:
         st_idx = min(depth, len(level_styles) - 1)
         f_sz, h_left, h_hang, b_left, sp_before, h_color, has_border = level_styles[
@@ -557,119 +680,33 @@ def render_docx(
             md_lines.append(f"{md_hashes} {full_heading}")
             md_lines.append("")
 
-            for mp in sec.paragraphs:
-                md_p = _render_paragraph_with_footnotes(
-                    doc,
-                    fn_mgr,
-                    footnotes_log,
-                    mp,
-                    left_indent_pt=b_left,
-                    authority_resolver=authority_resolver,
-                )
-                md_lines.append(md_p)
-                md_lines.append("")
-
-            for bp in sec.bullets:
-                md_b = _render_paragraph_with_footnotes(
-                    doc,
-                    fn_mgr,
-                    footnotes_log,
-                    bp,
-                    left_indent_pt=b_left + 14.0,
-                    hanging_pt=12.0,
-                    prefix="・",
-                    authority_resolver=authority_resolver,
-                )
-                md_lines.append(f"- {md_b.lstrip('・')}")
-            if sec.bullets:
-                md_lines.append("")
-
-            if sec.table and (sec.table.headers or sec.table.rows):
-                if sec.table.caption:
-                    p_cap = doc.add_paragraph()
-                    p_cap.paragraph_format.left_indent = Pt(b_left)
-                    p_cap.paragraph_format.space_before = Pt(4)
-                    p_cap.paragraph_format.space_after = Pt(2)
-                    p_cap.paragraph_format.keep_with_next = True
-                    _style_run(
-                        p_cap.add_run(sanitize_xml_text(sec.table.caption)),
-                        size_pt=9.5,
-                        bold=True,
-                        color=NAVY,
-                    )
-                    md_lines.append(f"**{sec.table.caption}**")
-
-                ncols = max(
-                    len(sec.table.headers),
-                    max((len(r) for r in sec.table.rows), default=0),
-                )
-                if ncols > 0:
-                    total_rows = (1 if sec.table.headers else 0) + len(sec.table.rows)
-                    tbl = doc.add_table(rows=total_rows, cols=ncols)
-                    tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
-                    _set_table_borders(
-                        tbl,
-                        outer_color="1B365D",
-                        inner_color="D0D7DE",
-                        horizontal_only=False,
-                    )
-                    r_ptr = 0
-                    if sec.table.headers:
-                        for c_i in range(ncols):
-                            cell = tbl.rows[0].cells[c_i]
-                            _set_cell_margins(
-                                cell, top=70, bottom=70, left=90, right=90
-                            )
-                            _set_cell_shading(cell, "1B365D")
-                            pc = cell.paragraphs[0]
-                            pc.paragraph_format.space_before = Pt(0)
-                            pc.paragraph_format.space_after = Pt(0)
-                            h_txt = (
-                                sanitize_xml_text(sec.table.headers[c_i])
-                                if c_i < len(sec.table.headers)
-                                else ""
-                            )
-                            _style_run(
-                                pc.add_run(h_txt), size_pt=9.5, bold=True, color=WHITE
-                            )
-                        md_lines.append(
-                            "| " + " | ".join(sec.table.headers[:ncols]) + " |"
-                        )
-                        md_lines.append("| " + " | ".join(["---"] * ncols) + " |")
-                        r_ptr = 1
-                    for row_i, r_vals in enumerate(sec.table.rows):
-                        for c_i in range(ncols):
-                            cell = tbl.rows[r_ptr + row_i].cells[c_i]
-                            _set_cell_margins(
-                                cell, top=65, bottom=65, left=90, right=90
-                            )
-                            if row_i % 2 == 1:
-                                _set_cell_shading(cell, "F6F8FA")
-                            pc = cell.paragraphs[0]
-                            pc.paragraph_format.space_before = Pt(0)
-                            pc.paragraph_format.space_after = Pt(0)
-                            pc.paragraph_format.line_spacing = 1.25
-                            val_txt = (
-                                sanitize_xml_text(str(r_vals[c_i]))
-                                if c_i < len(r_vals)
-                                else ""
-                            )
-                            _style_run(pc.add_run(val_txt), size_pt=9.5, color=INK)
-                        md_lines.append(
-                            "| "
-                            + " | ".join(
-                                str(r_vals[c_i]) if c_i < len(r_vals) else ""
-                                for c_i in range(ncols)
-                            )
-                            + " |"
-                        )
-                    p_sp = doc.add_paragraph()
-                    p_sp.paragraph_format.space_before = Pt(0)
-                    p_sp.paragraph_format.space_after = Pt(4)
-                    md_lines.append("")
+            _render_section_body(sec, b_left)
 
             if sec.subsections:
-                _render_sections(sec.subsections, depth=depth + 1)
+                if len(sec.subsections) == 1:
+                    # Safety net: NEVER emit a lonely (1) / (i) / (a) without a sibling.
+                    # Fold the single child into the parent as an unnumbered bold lead-in.
+                    lone = sec.subsections[0]
+                    lone_head = _strip_duplicate_prefix(lone.heading)
+                    if lone_head:
+                        p_lh = doc.add_paragraph()
+                        p_lh.paragraph_format.left_indent = Pt(b_left)
+                        p_lh.paragraph_format.space_before = Pt(6)
+                        p_lh.paragraph_format.space_after = Pt(2)
+                        p_lh.paragraph_format.keep_with_next = True
+                        _style_run(
+                            p_lh.add_run(sanitize_xml_text(lone_head)),
+                            size_pt=10.5,
+                            bold=True,
+                            color=INK,
+                        )
+                        md_lines.append(f"**{lone_head}**")
+                        md_lines.append("")
+                    _render_section_body(lone, b_left)
+                    if lone.subsections:
+                        _render_sections(lone.subsections, depth=depth + 1)
+                else:
+                    _render_sections(sec.subsections, depth=depth + 1)
 
     _render_sections(memo.sections, depth=0)
 
@@ -703,7 +740,12 @@ def render_docx(
         md_lines.append("### 脚注（引用文献・条文引用）")
         md_lines.append("")
         for fn in footnotes_log:
-            md_lines.append(f"{fn['index']}. {fn['citation_text']}")
+            url_md = (
+                f" [{fn['source_url']}]({fn['source_url']})"
+                if fn.get("source_url")
+                else ""
+            )
+            md_lines.append(f"{fn['index']}. {fn['citation_text']}{url_md}")
 
     fn_mgr.save_with_footnotes(doc, output_docx)
     return {

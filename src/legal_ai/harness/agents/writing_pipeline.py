@@ -17,7 +17,7 @@ import logging
 import pathlib
 import re
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from typing import Any
 
 from google.adk.agents import BaseAgent, LlmAgent, LoopAgent, SequentialAgent
@@ -130,6 +130,36 @@ def _walk_json_citations_and_strings(
             _walk_json_citations_and_strings(
                 v, citation_refs=citation_refs, all_strings=all_strings
             )
+
+
+def _check_outline_singletons(doc_json: dict[str, Any]) -> list[str]:
+    """Detect invalid single-child subsections (e.g. a lone '(1)' or '(i)' with no sibling) across any template JSON."""
+    issues: list[str] = []
+
+    def _walk(sections: Any, path_prefix: str = "") -> None:
+        if not isinstance(sections, list):
+            return
+        for idx, sec in enumerate(sections, 1):
+            if not isinstance(sec, dict):
+                continue
+            head = str(sec.get("heading") or f"#{idx}").strip()
+            cur = f"{path_prefix} > {head}" if path_prefix else head
+            subs = sec.get("subsections")
+            if isinstance(subs, list):
+                if len(subs) == 1:
+                    child_head = (
+                        str(subs[0].get("heading") or "子項目").strip()
+                        if isinstance(subs[0], dict)
+                        else "子項目"
+                    )
+                    issues.append(
+                        f"項目建て違反（単独子項目）: 「{cur}」配下に子項目が1件のみ（「{child_head}」）です。"
+                        "子項目は必ず2項目以上立てるか、親項目の本文へ統合してください。"
+                    )
+                _walk(subs, cur)
+
+    _walk(doc_json.get("sections"))
+    return issues
 
 
 def verify_draft_citations(
@@ -447,6 +477,9 @@ class WritingGateAgent(BaseAgent):
             )
             gate_errors.extend(c_errs)
             network_errors.extend(n_errs)
+            # Enforce outline hygiene on Round 1 so the LLM fixes lone (1)/(i)/(a) cleanly before finalization
+            if attempt < self._max_iterations:
+                gate_errors.extend(_check_outline_singletons(validated_dict))
 
         # Critic レビューの厳格解析（解析不能・approved=False も必ずブロック対象にする）
         critic_dict = extract_json_object(raw_critic)
@@ -659,8 +692,8 @@ class DeterministicDocxRenderAgent(BaseAgent):
         ]
         safe_title = re.sub(
             r'[\\/:*?"<>|\r\n]+', "_", str(rendered.get("title") or "legal_memo")
-        ).strip(" _")[:48]
-        dl_name = f"{safe_title or 'legal_memo'}_{draft_id}.docx"
+        ).strip(" _")[:60]
+        dl_name = f"{safe_title or 'legal_memo'}.docx"
 
         result = DraftingResult(
             draft_id=draft_id,
@@ -722,7 +755,7 @@ def build_writing_workflow(
                 "**厳密にスキーマ準拠のJSONオブジェクト1個だけ**を出力せよ（前置き・解説文・Markdown装飾は不要）。\n\n"
                 "### 必須ルール\n"
                 "1. 標題は `title` / `to`（御中不要） / `from` / `date` を設定する。\n"
-                "2. `sections` は `1. -> (1) -> (i) -> (a)` の4階層（必要な深さまで）で構成し、各階層に分かりやすい小見出し（`heading`）を付ける（先頭に `1.` や `(1)` の番号文字は書かないこと。レンダラーが自動採番する）。\n"
+                "2. `sections` は `1. -> (1) -> (i) -> (a)` の4階層（必要な深さまで）で構成し、各階層に分かりやすい小見出し（`heading`）を付ける（先頭に `1.` や `(1)` の番号文字は書かないこと。レンダラーが自動採番する）。**子項目（`subsections`）を立てる場合は必ず2項目以上**とし、`(2)` のない `(1)` や `(ii)` のない `(i)` のような単独子項目は絶対に作らないこと。\n"
                 "3. 推奨構成：`結論（Executive Summary）` → `前提事実・検討範囲` → `法的検討`（論点ごとにサブセクション化） → `実務上の留意点・推奨対応`。\n"
                 '4. **引用文献・条文引用はすべて脚注へ**：各段落の本文 `text` に生URIを羅列せず、`citations` 配列に `{"uri": "...", "note": "条文趣旨や補足（任意）"}` を格納せよ。`uri` は必ず提供された「引用可能な検証済み一次資料」一覧にある実在URIのみ使うこと。\n'
                 "5. 素材にない前提・事実は捏造せず `[[要確認: 〇〇]]` とし、`missing_fields` へ列挙せよ。\n"
@@ -759,7 +792,7 @@ def build_writing_workflow(
                 "1. 結論（Executive Summary）と法的検討本文に論理矛盾や結論の飛びがないか。\n"
                 "2. 提供素材に含まれる重要な法令・監督指針・公式Q&A・パブコメ・判例・論点が抜け落ちていないか。\n"
                 "3. 根拠となる一次資料URIが `citations` に適切に紐付けられ、素材にない事実や条文を捏造していないか。\n"
-                "4. 見出し階層（`1 -> (1) -> (i) -> (a)`）と小見出しが実務的に読みやすく整理されているか（「御中」等の儀礼語や内部システム用語が混入していないか）。\n"
+                "4. 見出し階層（`1 -> (1) -> (i) -> (a)`）と小見出しが実務的に読みやすく整理されているか、**単独子項目（`(2)` のない `(1)`、`(ii)` のない `(i)`、`(b)` のない `(a)`）がないか**（「御中」等の儀礼語や内部システム用語が混入していないか）。\n"
                 "- `critical` または `major` の問題が1件もなければ `approved: true` とせよ。"
             ),
             state_injections=[
@@ -979,20 +1012,34 @@ class LegalWriterApp:
         *,
         use_llm: bool = True,
         user_id: str = "inhouse-user",
+        on_step: Callable[[str, str, str], Awaitable[None]] | None = None,
     ) -> DraftingResult:
         """DraftingBundle を受け取り、構造化起案（＋Critic 2ループ）→ 決定論 Docx を返す。"""
         tpl = self.registry.get(bundle.template_hint)
         if not use_llm:
+            if on_step:
+                await on_step(
+                    "writing_render",
+                    "running",
+                    "決定論テンプレートで Word (.docx) を生成中...",
+                )
             fb_builder = tpl.load_fallback_builder() or build_fallback_memo_json
             _, allowed_uris = await asyncio.to_thread(
                 _build_source_digest, bundle, self.service
             )
-            return await self.render_deterministic(
+            res = await self.render_deterministic(
                 fb_builder(bundle),
                 template_id=tpl.template_id,
                 allowed_uris=set(allowed_uris),
                 upstream_warnings=list(bundle.upstream_warnings),
             )
+            if on_step:
+                await on_step(
+                    "writing_render",
+                    "done",
+                    f"Word文書（{res.docx_filename} / 脚注 {len(res.footnotes)}件）を生成しました",
+                )
+            return res
 
         runner = self._ensure_runner()
         run_sid = f"W-{uuid.uuid4().hex[:8]}"
@@ -1002,8 +1049,54 @@ class LegalWriterApp:
             session_id=run_sid,
             state={"drafting:bundle": bundle.model_dump(by_alias=True)},
         )
+        if on_step:
+            await on_step(
+                "writing_prep",
+                "running",
+                f"テンプレート「{tpl.name}」と素材を準備中...",
+            )
+        step_map = {
+            "DraftPrep": (
+                "writing_prep",
+                "done",
+                "素材・検証済み一次資料の準備完了 → 構造化起案へ",
+            ),
+            "MemoStructurer": (
+                "writing_draft",
+                "done",
+                "構造化起案ドラフトを作成 → 敵対的チェックへ",
+            ),
+            "AdversarialCritic": (
+                "writing_critic",
+                "done",
+                "敵対的レビュー完了 → 項目建て・引用検証へ",
+            ),
+            "WritingGate": ("writing_gate", "done", "項目建て・引用検証完了"),
+            "DeterministicDocxRender": (
+                "writing_render",
+                "done",
+                "Word (.docx) 生成完了",
+            ),
+        }
+        next_running = {
+            "DraftPrep": (
+                "writing_draft",
+                "running",
+                "AI構造化起案（Legal Memorandum）を執筆中...",
+            ),
+            "MemoStructurer": (
+                "writing_critic",
+                "running",
+                "シニアパートナー視点で敵対的レビュー中...",
+            ),
+            "AdversarialCritic": (
+                "writing_gate",
+                "running",
+                "項目建て・引用URIを機械検証中...",
+            ),
+        }
         try:
-            async for _ in runner.run_async(
+            async for ev in runner.run_async(
                 user_id=user_id,
                 session_id=run_sid,
                 new_message=types.Content(
@@ -1012,7 +1105,39 @@ class LegalWriterApp:
                 ),
                 run_config=RunConfig(),
             ):
-                pass
+                if on_step and ev.author in step_map:
+                    st_id, st_state, st_lbl = step_map[ev.author]
+                    ev_txt = ""
+                    if ev.content and ev.content.parts:
+                        ev_txt = "".join(
+                            p.text or ""
+                            for p in ev.content.parts
+                            if getattr(p, "text", None)
+                        ).strip()
+                    if (
+                        ev.author
+                        in ("DraftPrep", "WritingGate", "DeterministicDocxRender")
+                        and ev_txt
+                    ):
+                        st_lbl = ev_txt[:90]
+                    await on_step(st_id, st_state, st_lbl)
+                    if ev.author in next_running:
+                        n_id, n_st, n_lbl = next_running[ev.author]
+                        await on_step(n_id, n_st, n_lbl)
+                    elif ev.author == "WritingGate":
+                        # Check if looping or rendering next
+                        if "差し戻し" in ev_txt:
+                            await on_step(
+                                "writing_draft",
+                                "running",
+                                "敵対的レビュー指摘を反映して改訂起案中...",
+                            )
+                        else:
+                            await on_step(
+                                "writing_render",
+                                "running",
+                                "決定論レンダラーで Word (.docx) を生成中...",
+                            )
             updated = await self._session_service.get_session(
                 app_name="legal-ai-writer", user_id=user_id, session_id=run_sid
             )
@@ -1072,8 +1197,8 @@ class LegalWriterApp:
         ]
         safe_title = re.sub(
             r'[\\/:*?"<>|\r\n]+', "_", str(rendered.get("title") or "legal_memo")
-        ).strip(" _")[:48]
-        dl_name = f"{safe_title or 'legal_memo'}_{draft_id}.docx"
+        ).strip(" _")[:60]
+        dl_name = f"{safe_title or 'legal_memo'}.docx"
         return DraftingResult(
             draft_id=draft_id,
             template_id=tpl.template_id,

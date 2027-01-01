@@ -38,6 +38,8 @@ from legal_ai.writing.docx_footnotes import (
     CT_NS,
     FOOTNOTES_CONTENT_TYPE,
     FOOTNOTES_REL_TYPE,
+    HYPERLINK_REL_TYPE,
+    R_NS,
     REL_NS,
     W_NS,
 )
@@ -245,11 +247,38 @@ def test_deterministic_render_docx_structure_and_ooxml_footnotes(
                                                 "citations": [],
                                             }
                                         ],
+                                    },
+                                    {
+                                        "heading": "(b) 届出実務上の留意点",
+                                        "paragraphs": [
+                                            {
+                                                "text": "変更報告書の提出要否も併せて確認する。",
+                                                "citations": [],
+                                            }
+                                        ],
+                                    },
+                                ],
+                            },
+                            {
+                                "heading": "(ii) 保有割合の算定基準",
+                                "paragraphs": [
+                                    {
+                                        "text": "潜在株式を含めた分母・分子の算定を確認する。",
+                                        "citations": [],
                                     }
                                 ],
+                            },
+                        ],
+                    },
+                    {
+                        "heading": "(2) 提出期限と罰則リスク",
+                        "paragraphs": [
+                            {
+                                "text": "5営業日以内の提出を怠った場合は課徴金対象となる。",
+                                "citations": [],
                             }
                         ],
-                    }
+                    },
                 ],
             },
         ],
@@ -299,13 +328,34 @@ def test_deterministic_render_docx_structure_and_ooxml_footnotes(
     assert "fsa_gl:G001#S1" not in all_para_text
     assert "hanrei:H0000001#1" not in all_para_text
 
-    # Footnotes text contains full official citations
+    # Footnotes text contains full official citations WITHOUT raw URI hashes,
+    # and URLs are real clickable OOXML <w:hyperlink> elements via word/_rels/footnotes.xml.rels
     with zipfile.ZipFile(out_docx, "r") as zf:
         fn_text = zf.read("word/footnotes.xml").decode("utf-8")
         assert "金融商品取引法第二十七条の二十三" in fn_text
         assert "金融商品取引業者等向けの総合的な監督指針" in fn_text
         assert "最判平成8年4月26日" in fn_text
         assert "黒沼悦郎『金融商品取引法』第2版" in fn_text
+        assert "[law:" not in fn_text
+        assert "[fsa_gl:" not in fn_text
+        assert "[hanrei:" not in fn_text
+
+        assert "word/_rels/footnotes.xml.rels" in zf.namelist()
+        fn_root = etree.fromstring(zf.read("word/footnotes.xml"))
+        hl_els = fn_root.findall(f".//{{{W_NS}}}hyperlink")
+        assert len(hl_els) == 3  # law, fsa_gl, hanrei all have source_url
+        fn_rels = etree.fromstring(zf.read("word/_rels/footnotes.xml.rels"))
+        rel_targets = {
+            el.get("Id"): el.get("Target")
+            for el in fn_rels.findall(f"{{{REL_NS}}}Relationship")
+            if el.get("Type") == HYPERLINK_REL_TYPE
+            and el.get("TargetMode") == "External"
+        }
+        assert len(rel_targets) == 3
+        for hl in hl_els:
+            rid = hl.get(f"{{{R_NS}}}id")
+            assert rid in rel_targets
+            assert rel_targets[rid].startswith("https://")
 
 
 def test_drafting_bundle_from_session_messages() -> None:
@@ -994,3 +1044,121 @@ async def test_adversarial_writing_regressions_all_ten(
     (bad_t / "render.py").write_text("", encoding="utf-8")
     broken_reg = TemplateRegistry(tdir)
     assert broken_reg.list_templates() == []
+
+
+@pytest.mark.asyncio
+async def test_memo_polish_no_hash_no_lone_subsection_and_chat_intent(
+    writing_cfg: RuntimeConfig, tmp_path: pathlib.Path
+) -> None:
+    """Verify common memo standards: no hash in filename/footnote, lone (i) folded & caught, and chat writing intent."""
+    from legal_ai.bff.main import _detect_writing_intent
+    from legal_ai.harness.agents.writing_pipeline import _check_outline_singletons
+
+    # 1. Clean filename without draft_id hash
+    writer = LegalWriterApp(writing_cfg)
+    res = await writer.draft(
+        DraftingBundle(
+            instruction="TOB規制改正の要点整理",
+            doc_meta={"title": "最近のTOB規制の変更内容について"},
+        ),
+        use_llm=False,
+    )
+    assert res.docx_filename == "最近のTOB規制の変更内容について.docx"
+    assert res.draft_id not in res.docx_filename
+
+    # 2. Lone single subsection detection + deterministic folding (no lonely '(1)' or '(i)')
+    lone_json = {
+        "title": "単独子項目テスト",
+        "to": "法務部",
+        "from": "法務部",
+        "date": "2027年1月1日",
+        "sections": [
+            {
+                "heading": "法的検討",
+                "subsections": [
+                    {
+                        "heading": "予告公表に関する留意点",
+                        "paragraphs": [{"text": "本文。", "citations": []}],
+                        "subsections": [
+                            {
+                                "heading": "予告公表を行う場合のリスク",
+                                "paragraphs": [
+                                    {"text": "風説の流布リスク。", "citations": []}
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "heading": "現行の基本ルール",
+                        "paragraphs": [{"text": "30%超ルール。", "citations": []}],
+                    },
+                ],
+            }
+        ],
+    }
+    singletons = _check_outline_singletons(lone_json)
+    assert len(singletons) == 1
+    assert "予告公表を行う場合のリスク" in singletons[0]
+
+    reg = TemplateRegistry(ROOT_DIR / "templates")
+    tpl = reg.get("legal_memo")
+    out_lone = tmp_path / "no_lone_i.docx"
+    tpl.load_renderer()(lone_json, tpl.docx_template_path, out_lone)
+    doc = Document(str(out_lone))
+    body_txt = "\n".join(p.text for p in doc.paragraphs)
+    assert "(1) 予告公表に関する留意点" in body_txt
+    assert "(2) 現行の基本ルール" in body_txt
+    assert "予告公表を行う場合のリスク" in body_txt
+    assert "(i) 予告公表を行う場合のリスク" not in body_txt
+
+    # 3. Chat autonomous writing intent detection
+    assert _detect_writing_intent("メモ書いて", has_prior_research=True) == "write_only"
+    assert (
+        _detect_writing_intent("今の調査結果をWordにして", has_prior_research=True)
+        == "write_only"
+    )
+    assert (
+        _detect_writing_intent(
+            "最近TOB規制が改正されたと思うんだけどその内容を調べて、メモにして。",
+            has_prior_research=False,
+        )
+        == "research_then_write"
+    )
+    assert (
+        _detect_writing_intent("メモしておきます、ありがとう", has_prior_research=True)
+        is None
+    )
+    assert (
+        _detect_writing_intent("金商法27条の23の要件は？", has_prior_research=False)
+        is None
+    )
+
+    # 4. Non-blocking /draft/stream SSE endpoint persists message card with draft
+    client = TestClient(create_app(writing_cfg))
+    sid = client.post("/api/sessions", json={"title": "SSE起案テスト"}).json()[
+        "session_id"
+    ]
+    assert (
+        client.post(
+            f"/api/sessions/{sid}/stream",
+            json={"message": "分別管理", "mode": "direct"},
+        ).status_code
+        == 200
+    )
+    r_sse = client.post(
+        f"/api/sessions/{sid}/draft/stream",
+        json={
+            "template_id": "legal_memo",
+            "to": "法務部",
+            "from": "法務部",
+            "use_llm": False,
+        },
+    )
+    assert r_sse.status_code == 200
+    assert "event: draft_ready" in r_sse.text
+    assert "event: done" in r_sse.text
+    sess_after = client.get(f"/api/sessions/{sid}").json()
+    assert any(
+        m.get("mode") == "writing" and m.get("draft") for m in sess_after["messages"]
+    )
+    assert client.delete(f"/api/sessions/{sid}").status_code == 200

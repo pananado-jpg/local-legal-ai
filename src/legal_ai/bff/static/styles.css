@@ -927,6 +927,50 @@ html, body {
 }
 
 /* Mobile Responsive (Android PWA) */
+.draft-result-banner {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.draft-result-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.draft-result-title {
+  font-weight: 700;
+  font-size: 13.5px;
+  color: var(--text);
+}
+.draft-result-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.draft-result-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.chip-ok {
+  background: rgba(46, 160, 67, 0.16);
+  color: #3fb950;
+  border: 1px solid rgba(46, 160, 67, 0.35);
+}
+.chip-warn {
+  background: rgba(210, 153, 34, 0.16);
+  color: #d29922;
+  border: 1px solid rgba(210, 153, 34, 0.35);
+}
+
 .label-short { display: none; }
 .mobile-tabs { display: none; }
 @media (max-width: 960px) {

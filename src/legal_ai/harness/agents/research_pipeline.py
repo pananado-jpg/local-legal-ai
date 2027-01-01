@@ -7,7 +7,7 @@ import json
 import re
 import unicodedata
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import Any
 
 from google.adk.agents import BaseAgent, LlmAgent, LoopAgent, SequentialAgent
@@ -25,6 +25,7 @@ from legal_ai.harness.callbacks.guards import (
 )
 from legal_ai.harness.model_factory import build_model
 from legal_ai.harness.skill_loader import SkillLoader
+from legal_ai.harness.statute_extractor import extract_statute_mentions_via_local_llm
 from legal_ai.mcp_gateway.egov_client import normalize_article_key
 from legal_ai.mcp_gateway.public_legal_service import PublicLegalService
 from legal_ai.mcp_gateway.uri import extract_uri_candidates, parse_unified_uri
@@ -440,10 +441,44 @@ def _extract_law_mentions_in_span(
     return found
 
 
+_HANDLE_REF_RE = re.compile(r"(?:\[|【)\s*(S\d{1,3})\s*(?:\]|】)")
+_TRAILING_LAW_ASSIGN_RE = re.compile(
+    r"^[、・および及び並びに\s0-9０-９一二三四五六七八九十百千条の]*は[、,\s]*"
+    r"([一-龥ァ-ヶー]{2,30}?(?:に関する内閣府令|施行規則|施行細則|施行令|内閣府令|省令|府令|政令|規則|法))"
+    r"(?:の(?:条文|規定)|に(?:規定|定める))"
+)
+
+
+def _expand_citation_handles(
+    text: str, handle_to_uri: dict[str, str]
+) -> tuple[str, list[str], list[str]]:
+    """Expand short session handles (`[S1]` -> `[law:...]`) deterministically.
+    Returns (expanded_text, expanded_uris, unknown_handles).
+    """
+    if not text:
+        return text, [], []
+    expanded_uris: list[str] = []
+    unknown_handles: list[str] = []
+
+    def _repl(m: re.Match[str]) -> str:
+        hid = m.group(1)
+        uri = handle_to_uri.get(hid)
+        if uri:
+            if uri not in expanded_uris:
+                expanded_uris.append(uri)
+            return f"[{uri}]"
+        if hid not in unknown_handles:
+            unknown_handles.append(hid)
+        return m.group(0)
+
+    new_text = _HANDLE_REF_RE.sub(_repl, text)
+    return new_text, expanded_uris, unknown_handles
+
+
 def _scan_statute_article_citations(
     service: PublicLegalService, text: str
 ) -> list[dict[str, Any]]:
-    """R2-1/R2-2/R2-3 & R4-A: テキスト中の全条文言及を左から走査し、親法・施行令・施行規則を分離追跡して帰属確定する。"""
+    """テキスト中の全条文言及を走査し、直接隣接（attribution='direct'）と文脈依存（attribution='context'）を分離して返す。"""
     norm = _normalize_for_legal_scan(text)
     results: list[dict[str, Any]] = []
     last_parent_law: dict[str, Any] | None = None
@@ -486,6 +521,11 @@ def _scan_statute_article_citations(
         between = norm[cursor : m.start()]
         cursor = m.end()
 
+        # Markdown見出しをまたいだ場合、直前セクション末尾の下位法令引きずりをリセット
+        if re.search(r"(?:^|\n)#{1,4}", between):
+            last_cited_law = last_parent_law
+            last_unresolved_name = None
+
         pre_window = norm[max(0, m.start() - 48) : m.start()]
         if not has_dai and _NON_STATUTE_COUNT_PREFIX_RE.search(pre_window):
             continue
@@ -526,6 +566,7 @@ def _scan_statute_article_citations(
                     results.append(
                         {
                             "status": "resolved",
+                            "attribution": "context",
                             "law_id": str(sub_res["law_id"]),
                             "law_title": str(
                                 sub_res.get("title") or f"{parent_title}{sub_sfx}"
@@ -541,6 +582,7 @@ def _scan_statute_article_citations(
                 results.append(
                     {
                         "status": "unresolved_law",
+                        "attribution": "context",
                         "law_id": None,
                         "law_title": f"{parent_title}{sub_sfx}",
                         "art_norm": art_norm,
@@ -552,6 +594,7 @@ def _scan_statute_article_citations(
             results.append(
                 {
                     "status": "unattributed",
+                    "attribution": "context",
                     "law_id": None,
                     "law_title": sub_m.group(0),
                     "art_norm": art_norm,
@@ -568,7 +611,7 @@ def _scan_statute_article_citations(
         )
         pronoun_hit = pronoun_m.group(1) if pronoun_m else None
 
-        # 末尾固定($)で直前語に密着する明示法令名（銀行法施行規則 等）を先に判定
+        # 末尾固定($)で直前語に密着する明示法令名（銀行法施行規則 等）を先に判定 -> attribution='direct'
         direct_law_m = _DIRECT_LAW_END_RE.search(pre_stripped)
         if direct_law_m and not pronoun_hit:
             raw_pref = direct_law_m.group(1)
@@ -581,6 +624,7 @@ def _scan_statute_article_citations(
                     results.append(
                         {
                             "status": "resolved",
+                            "attribution": "direct",
                             "law_id": str(res["law_id"]),
                             "law_title": str(res.get("title") or raw_pref),
                             "art_norm": art_norm,
@@ -598,6 +642,7 @@ def _scan_statute_article_citations(
                 results.append(
                     {
                         "status": "unresolved_law",
+                        "attribution": "direct",
                         "law_id": None,
                         "law_title": unres_label,
                         "art_norm": art_norm,
@@ -620,6 +665,7 @@ def _scan_statute_article_citations(
                 results.append(
                     {
                         "status": "resolved",
+                        "attribution": "context",
                         "law_id": str(target_law["law_id"]),
                         "law_title": str(target_law.get("title") or ""),
                         "art_norm": art_norm,
@@ -631,6 +677,7 @@ def _scan_statute_article_citations(
                 results.append(
                     {
                         "status": "unattributed",
+                        "attribution": "context",
                         "law_id": None,
                         "law_title": pronoun_hit,
                         "art_norm": art_norm,
@@ -640,11 +687,32 @@ def _scan_statute_article_citations(
                 )
             continue
 
+        # 後置法令名（「125条・132条は、金融商品取引業等に関する内閣府令の条文です」）
+        post_window = norm[m.end() : min(len(norm), m.end() + 64)]
+        post_m = _TRAILING_LAW_ASSIGN_RE.match(post_window)
+        if post_m:
+            post_res = _resolve_law_name_boundary_safe(service, post_m.group(1))
+            if post_res:
+                _record_resolved_law(post_res)
+                results.append(
+                    {
+                        "status": "resolved",
+                        "attribution": "context",
+                        "law_id": str(post_res["law_id"]),
+                        "law_title": str(post_res.get("title") or post_m.group(1)),
+                        "art_norm": art_norm,
+                        "art_disp": art_disp,
+                        "raw_span": f"{post_m.group(1)}{art_disp}",
+                    }
+                )
+                continue
+
         # 番号のみの並列・表・単独「第X条」は直前に引用した法令 (last_cited_law) へ帰属
         if last_cited_law is not None:
             results.append(
                 {
                     "status": "resolved",
+                    "attribution": "context",
                     "law_id": str(last_cited_law["law_id"]),
                     "law_title": str(last_cited_law.get("title") or ""),
                     "art_norm": art_norm,
@@ -656,6 +724,7 @@ def _scan_statute_article_citations(
             results.append(
                 {
                     "status": "unresolved_law",
+                    "attribution": "context",
                     "law_id": None,
                     "law_title": last_unresolved_name,
                     "art_norm": art_norm,
@@ -667,6 +736,7 @@ def _scan_statute_article_citations(
             results.append(
                 {
                     "status": "unattributed",
+                    "attribution": "context",
                     "law_id": None,
                     "law_title": "",
                     "art_norm": art_norm,
@@ -834,28 +904,51 @@ def _build_packet_dict(
 
 
 class AnswerCitationGateAgent(BaseAgent):
-    """関所1（最終回答検証版・完全非AI）：全引用URIの実在・未知スキーム・無引用・通信障害を厳格に機械検証する。"""
+    """関所1（Neuro-Symbolic 引用検証）：
+    - `[S1]` 参照ハンドルを実URIへ決定論展開（15桁ID誤記を構造的に根絶）
+    - 全引用URIの実在・取得実績・直接隣接する明示条文を100%決定論検証
+    - 省略表記・後置法令名・見出しまたぎ等の文脈依存条文は軽量構造化抽出（LLM）→ 決定論照合のハイブリッドで検証
+    """
 
     _service: PublicLegalService = PrivateAttr()
     _max_iterations: int = PrivateAttr(default=2)
+    _cfg: RuntimeConfig | None = PrivateAttr(default=None)
+    _statute_extractor_fn: (
+        Callable[[str, list[str]], list[dict[str, Any]] | None] | None
+    ) = PrivateAttr(default=None)
 
     def __init__(
-        self, name: str, service: PublicLegalService, max_iterations: int = 2
+        self,
+        name: str,
+        service: PublicLegalService,
+        max_iterations: int = 2,
+        cfg: RuntimeConfig | None = None,
+        statute_extractor_fn: (
+            Callable[[str, list[str]], list[dict[str, Any]] | None] | None
+        ) = None,
     ) -> None:
         super().__init__(
             name=name,
-            description="関所1: 最終回答内の全引用URI実在検証＋確定ResearchPacket格納",
+            description="関所1: 最終回答内の全引用URI・参照ハンドル・条文根拠検証＋確定ResearchPacket格納",
         )
         self._service = service
         self._max_iterations = max_iterations
+        self._cfg = cfg
+        self._statute_extractor_fn = statute_extractor_fn
 
     async def _run_async_impl(
         self, ctx: InvocationContext
     ) -> AsyncGenerator[Event, None]:
         attempt = int(ctx.session.state.get("gate:attempt") or 0) + 1
-        answer_text = str(
+        raw_answer_text = str(
             ctx.session.state.get("artifact:final_answer_draft") or ""
         ).strip()
+        handle_to_uri: dict[str, str] = dict(
+            ctx.session.state.get("research:handle_to_uri") or {}
+        )
+        answer_text, _, unknown_handles = _expand_citation_handles(
+            raw_answer_text, handle_to_uri
+        )
         used_tools = bool(ctx.session.state.get("research:used_tools"))
         search_executed = bool(ctx.session.state.get("research:search_executed"))
         unavailable_sources: list[str] = list(
@@ -882,6 +975,10 @@ class AnswerCitationGateAgent(BaseAgent):
 
         errors: list[str] = []
         network_errors: list[str] = []
+        for uh in unknown_handles:
+            errors.append(
+                f"未取得参照番号: `[{uh}]` は本ターンのツール検索で割り当てられていません。ツールが返した `ref`（`[S1]` 等）のみ使用してください。"
+            )
         prev_draft = str(ctx.session.state.get("gate:first_draft") or "")
         is_meta_stub = bool(
             attempt >= 2
@@ -1067,8 +1164,99 @@ class AnswerCitationGateAgent(BaseAgent):
                         )
                         network_law_pairs.add((str(pu["law_id"]), ak.replace("_", "-")))
 
+            scanned_items = _scan_statute_article_citations(self._service, answer_text)
+            direct_items = [
+                it for it in scanned_items if it.get("attribution") == "direct"
+            ]
+            context_items = [
+                it for it in scanned_items if it.get("attribution") != "direct"
+            ]
+
+            # Neuro-Symbolic: 文脈依存の条文言及がある場合のみ、軽量構造化抽出(LLM)で帰属を確定 → 決定論照合
+            items_to_verify: list[dict[str, Any]] = list(direct_items)
+            used_llm_extractor = False
+            if context_items and (
+                self._statute_extractor_fn is not None or self._cfg is not None
+            ):
+                candidate_law_titles: list[str] = []
+                for a in verified_auths:
+                    if a.get("source_type") == "law":
+                        t = str(a.get("law_title") or a.get("title") or "").strip()
+                        if t:
+                            candidate_law_titles.append(t)
+                for lid in verified_law_ids:
+                    r_law = self._service.egov.resolve(lid)
+                    if r_law.get("found") and r_law.get("title"):
+                        candidate_law_titles.append(str(r_law["title"]))
+
+                extracted: list[dict[str, Any]] | None = None
+                if self._statute_extractor_fn is not None:
+                    extracted = self._statute_extractor_fn(
+                        answer_text, candidate_law_titles
+                    )
+                elif self._cfg is not None:
+                    extracted = await asyncio.to_thread(
+                        extract_statute_mentions_via_local_llm,
+                        self._cfg,
+                        answer_text,
+                        candidate_law_titles,
+                    )
+
+                if extracted is not None:
+                    used_llm_extractor = True
+                    for ex in extracted:
+                        art_key = normalize_article_key(str(ex.get("article") or ""))
+                        if not art_key:
+                            continue
+                        art_norm = art_key.replace("_", "-")
+                        art_disp, _ = _format_article_display_and_variants(
+                            art_key.replace("_", "の").replace("-", "の")
+                        )
+                        raw_ln = str(ex.get("law_name") or "").strip()
+                        raw_span = (
+                            str(ex.get("span") or "").strip() or f"{raw_ln}{art_disp}"
+                        )
+                        if not raw_ln:
+                            items_to_verify.append(
+                                {
+                                    "status": "unattributed",
+                                    "law_id": None,
+                                    "law_title": "",
+                                    "art_norm": art_norm,
+                                    "art_disp": art_disp,
+                                    "raw_span": raw_span,
+                                }
+                            )
+                            continue
+                        lres = _resolve_law_name_boundary_safe(self._service, raw_ln)
+                        if lres and lres.get("law_id"):
+                            items_to_verify.append(
+                                {
+                                    "status": "resolved",
+                                    "law_id": str(lres["law_id"]),
+                                    "law_title": str(lres.get("title") or raw_ln),
+                                    "art_norm": art_norm,
+                                    "art_disp": art_disp,
+                                    "raw_span": raw_span,
+                                }
+                            )
+                        else:
+                            items_to_verify.append(
+                                {
+                                    "status": "unresolved_law",
+                                    "law_id": None,
+                                    "law_title": raw_ln,
+                                    "art_norm": art_norm,
+                                    "art_disp": art_disp,
+                                    "raw_span": raw_span,
+                                }
+                            )
+
+            if not used_llm_extractor:
+                items_to_verify.extend(context_items)
+
             checked_mentions: set[tuple[str, str, str]] = set()
-            for item in _scan_statute_article_citations(self._service, answer_text):
+            for item in items_to_verify:
                 st_kind = item["status"]
                 art_norm = item["art_norm"]
                 art_disp = item["art_disp"]
@@ -1885,6 +2073,8 @@ class TurnResetAgent(BaseAgent):
                     "research:search_executed": False,
                     "research:unavailable_sources": [],
                     "research:seen_uris": [],
+                    "research:handle_to_uri": {},
+                    "research:uri_to_handle": {},
                     "research:any_hits": False,
                     "research:search_traces": [],
                     "gate:attempt": 0,
@@ -2075,7 +2265,7 @@ def build_autonomous_research_workflow(
                 "- 十分な一次資料が揃ったら**関連性・権威（最高裁・現行条文・監督指針・公式Q&A・最新パブコメ）・新しさ**で厳選（3〜8件）して執筆へ移る。\n\n"
                 "### ③ レポート執筆（厳格な一次資料根拠・自然な法務文書）\n"
                 "- 構成：①結論・要点、②根拠法令・監督指針・公式Q&A・パブコメ・判例の整理（比較表やMermaid図・数式が有効な場面では積極活用）、③実務上の留意点・未確認事項。\n"
-                "- 根拠となる一次資料には必ずツールで取得した統一URIをそのまま `[law:...]` `[fsa_gl:...]` `[fsa_qa:...]` `[fsa_pc:...]` `[hanrei:...]` 形式で併記せよ。\n"
+                "- 根拠となる一次資料には必ずツール戻り値の `ref`（例: `[S1]`, `[S2]`）または統一URI（`[law:...]` 等）を併記せよ。長い15桁の法令IDを手打ちするとゼロ個数ミスが起きやすいため、**可能な限り短い `[S1]` `[S2]` をそのまま使うこと**（システムが自動で正規URIへ展開する）。\n"
                 "- **内部用語の禁止**：ユーザー向け回答には「引用ゲート」「関所」「ResearchPacket」「引用ブロック」「ツール呼び出し上限」「了解しました」等のシステム内部の仕組み・ツール名・メタ応答を**絶対に書かないこと**。法務調査レポート本体のみを自然な日本語で出力せよ。\n"
                 "- DBが未配置（available=false）または検索していない領域を「該当なし」と断定せず、「未確認・要別途確認」と正直に記載せよ。"
             ),
@@ -2103,6 +2293,7 @@ def build_autonomous_research_workflow(
         name="CitationGate1",
         service=service,
         max_iterations=cfg.guards.max_verify_iterations,
+        cfg=cfg,
     )
 
     verify_loop = LoopAgent(

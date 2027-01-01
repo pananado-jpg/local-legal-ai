@@ -83,35 +83,71 @@ def _record_tool_evidence(
     args: dict[str, Any],
     tool_context: ToolContext,
     resp: dict[str, Any],
-) -> None:
-    """関所1がツール経由で実在URI・ヒット有無を判定できるよう session.state へ決定論的に記録する。"""
+) -> dict[str, Any] | None:
+    """関所1がツール経由で実在URI・ヒット有無・短い参照ハンドル([S1],[S2]...)を判定できるよう session.state へ決定論的に記録する。"""
     if not isinstance(resp, dict):
-        return
+        return None
     seen: list[str] = list(tool_context.state.get("research:seen_uris") or [])
     seen_set = set(seen)
+    handle_to_uri: dict[str, str] = dict(
+        tool_context.state.get("research:handle_to_uri") or {}
+    )
+    uri_to_handle: dict[str, str] = dict(
+        tool_context.state.get("research:uri_to_handle") or {}
+    )
     added_any = False
+    assigned_any = False
 
-    def _add(u: Any) -> None:
-        nonlocal added_any
-        if isinstance(u, str) and ":" in u and u not in seen_set:
+    def _add(u: Any) -> str | None:
+        nonlocal added_any, assigned_any
+        if not (isinstance(u, str) and ":" in u):
+            return None
+        if u not in seen_set:
             seen_set.add(u)
             seen.append(u)
             added_any = True
+        h = uri_to_handle.get(u)
+        if not h and len(handle_to_uri) < 200:
+            h = f"S{len(handle_to_uri) + 1}"
+            handle_to_uri[h] = u
+            uri_to_handle[u] = h
+            assigned_any = True
+        return h
 
+    enriched: dict[str, Any] | None = None
     if resp.get("found") and resp.get("uri"):
-        _add(resp["uri"])
+        h = _add(resp["uri"])
+        if h:
+            enriched = dict(resp)
+            enriched["ref"] = f"[{h}]"
     items = resp.get("items")
     if isinstance(items, list):
+        new_items: list[Any] = []
+        items_changed = False
         for it in items:
             if isinstance(it, dict):
+                it_copy = dict(it)
                 if it.get("uri"):
-                    _add(it["uri"])
+                    h = _add(it["uri"])
+                    if h:
+                        it_copy["ref"] = f"[{h}]"
+                        items_changed = True
                 if it.get("doc_uri"):
                     _add(it["doc_uri"])
+                new_items.append(it_copy)
+            else:
+                new_items.append(it)
+        if items_changed:
+            if enriched is None:
+                enriched = dict(resp)
+            enriched["items"] = new_items
 
     if added_any:
         tool_context.state["research:seen_uris"] = seen[:500]
         tool_context.state["research:any_hits"] = True
+    if assigned_any:
+        tool_context.state["research:handle_to_uri"] = handle_to_uri
+        tool_context.state["research:uri_to_handle"] = uri_to_handle
 
     # H-1: 実際の一次資料検索・取得ツールが利用可能ソースに対して実行された場合のみ search_executed=True
     if tool.name in _SEARCH_RETRIEVAL_TOOLS and not resp.get("blocked"):
@@ -159,6 +195,7 @@ def _record_tool_evidence(
             }
         )
         tool_context.state["research:search_traces"] = traces[:30]
+    return enriched
 
 
 def _truncate_response(resp: dict[str, Any], cap: int) -> dict[str, Any]:
@@ -242,13 +279,14 @@ def make_after_tool_guard(cfg: RuntimeConfig):
         tool_context: ToolContext,
         tool_response: dict[str, Any],
     ) -> dict[str, Any] | None:
-        _record_tool_evidence(tool, args, tool_context, tool_response)
+        enriched = _record_tool_evidence(tool, args, tool_context, tool_response)
+        target = enriched if enriched is not None else tool_response
         try:
-            serialized = json.dumps(tool_response, ensure_ascii=False)
+            serialized = json.dumps(target, ensure_ascii=False)
         except TypeError:
-            return None
+            return enriched
         if len(serialized) <= cap:
-            return None
-        return _truncate_response(tool_response, cap)
+            return enriched
+        return _truncate_response(target, cap)
 
     return _after_tool

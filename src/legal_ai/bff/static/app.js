@@ -20,12 +20,12 @@ import {
   persistActiveSessionPointer,
   getInitialSessionIdFromLocation,
   switchMobilePane,
-} from "./js/core.js?v=36";
+} from "./js/core.js?v=37";
 import {
   renderMarkdownWithCitations,
   renderMermaidDiagrams,
-} from "./js/markdown.js?v=36";
-import { openViewer } from "./js/viewer.js?v=36";
+} from "./js/markdown.js?v=37";
+import { openViewer } from "./js/viewer.js?v=37";
 import {
   buildHighlightTerms,
   renderFsaGlHitCardsHtml,
@@ -35,13 +35,13 @@ import {
   renderHanreiHitCardsHtml,
   renderLawCardsHtml,
   attachDirectSearchControls,
-} from "./js/direct_cards.js?v=36";
+} from "./js/direct_cards.js?v=37";
 import {
   openDraftModal,
   closeDraftModal,
   renderDraftViewer,
   submitSessionDraft as submitSessionDraftCore,
-} from "./js/writing.js?v=36";
+} from "./js/writing.js?v=37";
 
 function submitSessionDraft(e) {
   return submitSessionDraftCore(e, {
@@ -72,7 +72,7 @@ async function fetchStatus() {
   const webSearch = data.sources.web_search || { enabled: false, available: false };
   const hanrei = data.sources.hanrei;
   state.webSearchSupported = Boolean(webSearch.enabled);
-  updateWebSearchToggleUi();
+  syncWebSearchForSession(state.activeSessionId);
   const egov = data.sources.egov;
   const llm = data.llm || {};
 
@@ -262,8 +262,12 @@ function setWebSearch(enabled, opts = {}) {
 }
 
 function syncWebSearchForSession(sid) {
-  // M8: Default every new session to OFF and isolate Web toggle per session (never leak ON across matters)
-  state.webSearch = Boolean(sid && state.sessionWebSearch[sid]);
+  // Default to ON when server Web Search is enabled, while preserving explicit per-session OFF/ON choices
+  if (sid && Object.prototype.hasOwnProperty.call(state.sessionWebSearch, sid)) {
+    state.webSearch = Boolean(state.sessionWebSearch[sid]);
+  } else {
+    state.webSearch = Boolean(state.webSearchSupported);
+  }
   updateWebSearchToggleUi();
 }
 

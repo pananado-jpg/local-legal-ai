@@ -48,6 +48,7 @@ _LAW_FIRM_HINTS = (
     "nishimura.com",
     "amt-law.com",
     "morihamada.com",
+    "mhmjapan.com",
     "noandt.com",
     "tmi.gr.jp",
     "ohebashi.com",
@@ -55,13 +56,21 @@ _LAW_FIRM_HINTS = (
     "atsumilaw.com",
     "nagashima",
     "miura-partners",
-    "zeLo",
+    "zelo",
+    "shojihomu",
     "law.co.jp",
     "legal",
     "法律事務所",
     "弁護士",
     "法務",
 )
+
+_TIER_PRIORITY = {
+    "official_gov": 0,
+    "sro_exchange": 1,
+    "law_firm_or_pro": 2,
+    "web_general": 3,
+}
 
 _BROWSER_HEADERS = {
     "User-Agent": (
@@ -390,26 +399,56 @@ class WebSearchClient:
 
         raw_results = payload.get("results") or []
         now_iso = dt.datetime.now(dt.UTC).isoformat()
-        items: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
 
+        # Deduplicate & tier-rerank top candidates so official_gov / sro_exchange / law_firm_or_pro
+        # consistently rank above generic noise pages (e.g. kanji dictionaries) while preserving
+        # original engine order within each tier.
+        candidates: list[tuple[int, int, dict[str, Any]]] = []
+        seen_ids: set[str] = set()
+        for idx, r in enumerate(raw_results[: max(cap * 5, 30)]):
+            raw_url = safe_external_url(str(r.get("url") or ""))
+            if not raw_url:
+                continue
+            wid = make_web_id(raw_url)
+            if wid in seen_ids:
+                continue
+            seen_ids.add(wid)
+            title = re.sub(r"\s+", " ", str(r.get("title") or raw_url)).strip()[:200]
+            snippet = re.sub(r"\s+", " ", str(r.get("content") or "")).strip()[:400]
+            domain = (urllib.parse.urlparse(raw_url).hostname or "").lower()
+            tier, tier_label = classify_web_tier(raw_url, title)
+            pub_date = str(r.get("publishedDate") or "")[:10] or None
+            candidates.append(
+                (
+                    _TIER_PRIORITY.get(tier, 3),
+                    idx,
+                    {
+                        "wid": wid,
+                        "raw_url": raw_url,
+                        "title": title,
+                        "snippet": snippet,
+                        "domain": domain,
+                        "tier": tier,
+                        "tier_label": tier_label,
+                        "pub_date": pub_date,
+                    },
+                )
+            )
+        candidates.sort(key=lambda t: (t[0], t[1]))
+        selected = [c[2] for c in candidates[:cap]]
+
+        items: list[dict[str, Any]] = []
         try:
             with self._connect() as con:
-                for r in raw_results:
-                    if len(items) >= cap:
-                        break
-                    raw_url = safe_external_url(str(r.get("url") or ""))
-                    if not raw_url:
-                        continue
-                    wid = make_web_id(raw_url)
-                    if wid in seen_ids:
-                        continue
-                    seen_ids.add(wid)
-                    title = re.sub(r"\s+", " ", str(r.get("title") or raw_url)).strip()[:200]
-                    snippet = re.sub(r"\s+", " ", str(r.get("content") or "")).strip()[:400]
-                    domain = (urllib.parse.urlparse(raw_url).hostname or "").lower()
-                    tier, tier_label = classify_web_tier(raw_url, title)
-                    pub_date = str(r.get("publishedDate") or "")[:10] or None
+                for cand in selected:
+                    wid = cand["wid"]
+                    raw_url = cand["raw_url"]
+                    title = cand["title"]
+                    snippet = cand["snippet"]
+                    domain = cand["domain"]
+                    tier = cand["tier"]
+                    tier_label = cand["tier_label"]
+                    pub_date = cand["pub_date"]
 
                     # H2/M5/M6/M9: Atomic UPSERT; never overwrite mismatched URL, never overwrite non-empty snippet, never store cross-matter query
                     con.execute(

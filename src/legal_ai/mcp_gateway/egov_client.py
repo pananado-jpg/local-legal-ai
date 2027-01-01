@@ -123,7 +123,9 @@ def _extract_inline_text(node: Any) -> str:
         ):
             # Column が複数ある条文（例: 定義表・読替規定）は全角スペースで区切る
             col_parts = [
-                _extract_inline_text(c).strip() for c in children if isinstance(c, dict) and c.get("tag") == "Column"
+                _extract_inline_text(c).strip()
+                for c in children
+                if isinstance(c, dict) and c.get("tag") == "Column"
             ]
             if col_parts:
                 return "　".join(p for p in col_parts if p)
@@ -141,7 +143,9 @@ _SUB_TAG_META: dict[str, tuple[str, str, str, int]] = {
 }
 
 
-def _collect_structured_blocks(node: dict[str, Any], out: list[dict[str, Any]], parent_depth: int = 0) -> None:
+def _collect_structured_blocks(
+    node: dict[str, Any], out: list[dict[str, Any]], parent_depth: int = 0
+) -> None:
     """e-Gov JSON の Paragraph / Item / Subitem1..4 / List / TableStruct を階層構造ブロック列へ変換する。"""
     tag = node.get("tag", "")
     children = node.get("children") or []
@@ -307,7 +311,9 @@ def _walk_articles(
     """
     if isinstance(node, list):
         for x in node:
-            _walk_articles(x, main_out, suppl_out, in_suppl=in_suppl, suppl_tag=suppl_tag)
+            _walk_articles(
+                x, main_out, suppl_out, in_suppl=in_suppl, suppl_tag=suppl_tag
+            )
     elif isinstance(node, dict):
         tag = node.get("tag")
         if tag == "SupplProvision":
@@ -361,7 +367,9 @@ def _walk_articles(
                     suppl_out[skey] = rec
             return
         for c in node.get("children") or []:
-            _walk_articles(c, main_out, suppl_out, in_suppl=in_suppl, suppl_tag=suppl_tag)
+            _walk_articles(
+                c, main_out, suppl_out, in_suppl=in_suppl, suppl_tag=suppl_tag
+            )
 
 
 class EgovLawClient:
@@ -386,7 +394,9 @@ class EgovLawClient:
         self._load_master(law_master_json)
 
     def _init_cache_db(self) -> None:
-        with contextlib.closing(sqlite3.connect(self.cache_db_path, timeout=5.0)) as con:
+        with contextlib.closing(
+            sqlite3.connect(self.cache_db_path, timeout=5.0)
+        ) as con:
             con.execute("PRAGMA journal_mode=WAL;")
             con.execute("PRAGMA busy_timeout=5000;")
             con.executescript(
@@ -521,14 +531,18 @@ class EgovLawClient:
             }
 
         cached_payload: dict[str, Any] | None = None
-        with contextlib.closing(sqlite3.connect(self.cache_db_path, timeout=5.0)) as con:
+        with contextlib.closing(
+            sqlite3.connect(self.cache_db_path, timeout=5.0)
+        ) as con:
             row = con.execute(
                 "SELECT fetched_at, payload_json FROM law_revisions_cache WHERE law_id = ?",
                 (law_id,),
             ).fetchone()
             if row:
                 cached_payload = json.loads(row[1])
-                if not force_refresh and (self._is_fresh(row[0]) or not self.allow_network):
+                if not force_refresh and (
+                    self._is_fresh(row[0]) or not self.allow_network
+                ):
                     return cached_payload
 
         if not self.allow_network:
@@ -580,7 +594,9 @@ class EgovLawClient:
             }
 
         now_iso = dt.datetime.now(dt.UTC).isoformat()
-        with contextlib.closing(sqlite3.connect(self.cache_db_path, timeout=5.0)) as con:
+        with contextlib.closing(
+            sqlite3.connect(self.cache_db_path, timeout=5.0)
+        ) as con:
             con.execute(
                 "INSERT OR REPLACE INTO law_revisions_cache(law_id, fetched_at, payload_json) VALUES (?, ?, ?)",
                 (law_id, now_iso, json.dumps(payload, ensure_ascii=False)),
@@ -598,7 +614,9 @@ class EgovLawClient:
             }
 
         cached_articles: dict[str, dict[str, Any]] | None = None
-        with contextlib.closing(sqlite3.connect(self.cache_db_path, timeout=5.0)) as con:
+        with contextlib.closing(
+            sqlite3.connect(self.cache_db_path, timeout=5.0)
+        ) as con:
             row = con.execute(
                 "SELECT articles_json, parser_version FROM law_data_cache WHERE law_revision_id = ?",
                 (revision_id,),
@@ -637,7 +655,9 @@ class EgovLawClient:
         _walk_articles(data.get("law_full_text"), articles)
 
         now_iso = dt.datetime.now(dt.UTC).isoformat()
-        with contextlib.closing(sqlite3.connect(self.cache_db_path, timeout=5.0)) as con:
+        with contextlib.closing(
+            sqlite3.connect(self.cache_db_path, timeout=5.0)
+        ) as con:
             con.execute(
                 "INSERT OR REPLACE INTO law_data_cache(law_revision_id, law_id, as_of, fetched_at, articles_json, parser_version) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -675,7 +695,9 @@ class EgovLawClient:
         upcoming = [
             {
                 "law_revision_id": r.get("law_revision_id"),
-                "scheduled_enforcement_date": r.get("amendment_scheduled_enforcement_date")
+                "scheduled_enforcement_date": r.get(
+                    "amendment_scheduled_enforcement_date"
+                )
                 or r.get("amendment_enforcement_date"),
                 "amendment_law_title": r.get("amendment_law_title"),
                 "amendment_law_num": r.get("amendment_law_num"),
@@ -687,7 +709,10 @@ class EgovLawClient:
         chosen: dict[str, Any] | None = None
         if as_of:
             enforced_before = [
-                r for r in revisions if r.get("amendment_enforcement_date") and r["amendment_enforcement_date"] <= as_of
+                r
+                for r in revisions
+                if r.get("amendment_enforcement_date")
+                and r["amendment_enforcement_date"] <= as_of
             ]
             if not enforced_before:
                 return {
@@ -701,13 +726,19 @@ class EgovLawClient:
             chosen = enforced_before[0]
         else:
             chosen = next(
-                (r for r in revisions if r.get("current_revision_status") == "CurrentEnforced"),
+                (
+                    r
+                    for r in revisions
+                    if r.get("current_revision_status") == "CurrentEnforced"
+                ),
                 revisions[0],
             )
 
         rev_id = chosen["law_revision_id"]
         eff_date = chosen.get("amendment_enforcement_date")
-        law_title = chosen.get("law_title") or self._by_id.get(law_id, {}).get("title", law_id)
+        law_title = chosen.get("law_title") or self._by_id.get(law_id, {}).get(
+            "title", law_id
+        )
         articles, fetch_meta = self._get_articles_map(law_id, rev_id, eff_date)
         if not articles and fetch_meta.get("error"):
             return {
@@ -749,7 +780,9 @@ class EgovLawClient:
 
         p_clean: str | None = None
         text = art["full_text"]
-        struct_map: dict[str, list[dict[str, Any]]] = art.get("structured_paragraphs") or {}
+        struct_map: dict[str, list[dict[str, Any]]] = (
+            art.get("structured_paragraphs") or {}
+        )
         structured_blocks: list[dict[str, Any]] = []
         if paragraph:
             p_clean = str(_knum(paragraph))
@@ -764,7 +797,9 @@ class EgovLawClient:
                     "error": f"paragraph_{p_clean}_not_found",
                     "error_kind": "not_found",
                 }
-            header = "　".join(x for x in (art.get("caption") or "", art.get("title") or "") if x).strip()
+            header = "　".join(
+                x for x in (art.get("caption") or "", art.get("title") or "") if x
+            ).strip()
             text = f"{header}\n{p_text}".strip() if header else p_text
             structured_blocks = list(struct_map.get(p_clean) or [])
         else:

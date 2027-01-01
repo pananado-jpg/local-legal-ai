@@ -78,6 +78,7 @@ class SkillLoader:
         role_appendix: str = "",
         inject_gate_errors: bool = False,
         state_injections: list[tuple[str, str]] | None = None,
+        max_injection_chars: int = 14000,
     ) -> Callable[[ReadonlyContext], str]:
         def _provider(ctx: ReadonlyContext) -> str:
             dom = ctx.state.get("active_domain_skill")
@@ -91,8 +92,8 @@ class SkillLoader:
                         if isinstance(val, str)
                         else json.dumps(val, ensure_ascii=False, indent=2)
                     )
-                    if len(rendered) > 14000:
-                        rendered = rendered[:14000] + "\n... (truncated)"
+                    if max_injection_chars > 0 and len(rendered) > max_injection_chars:
+                        rendered = rendered[:max_injection_chars] + "\n... (truncated)"
                     extra_blocks.append(
                         f"## {label} (`state['{key}']`)\n```json\n{rendered}\n```"
                     )

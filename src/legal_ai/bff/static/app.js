@@ -1644,6 +1644,7 @@ function appendMessageElement(msg, opts = {}) {
       <div class="msg-role">
         <span class="with-ico">${msg.mode === "adk" ? `${ico("agent", "ico-xs")}<span>AI調査</span>` : `${ico("flash", "ico-xs")}<span>高速調査</span>`}</span>
         <span class="msg-role-right">
+          <button type="button" class="msg-draft-btn" title="この調査結果から Legal Memorandum (.docx) を作成">${ico("doc", "ico-xs")}<span>Docx</span></button>
           <button type="button" class="msg-copy-btn" title="回答テキストをコピー">${ico("copy", "ico-xs")}</button>
           <span>${escapeHtml(formatLocalTime(msg.at))}</span>
         </span>
@@ -2277,6 +2278,150 @@ async function sendQuery(text) {
   consumeSessionSse(streamSessionId, fetchPromise, run, q);
 }
 
+function openDraftModal() {
+  if (!state.activeSessionId) {
+    showToast("先に調査を実行してからメモを作成してください", "info");
+    return;
+  }
+  const m = $("draft-modal");
+  if (!m) return;
+  const titleEl = $("draft-title");
+  if (titleEl) {
+    titleEl.value = ($("active-session-title")?.textContent || "").trim();
+  }
+  m.classList.remove("hidden");
+  loadWritingTemplates();
+}
+
+function closeDraftModal() {
+  const m = $("draft-modal");
+  if (m) m.classList.add("hidden");
+}
+
+async function loadWritingTemplates() {
+  const sel = $("draft-template");
+  if (!sel) return;
+  try {
+    const res = await apiFetch("/api/writing/templates", { cache: "no-store" });
+    if (!res.ok) return;
+    const data = await res.json();
+    const list = data.templates || [];
+    if (!list.length) return;
+    sel.innerHTML = list
+      .map(
+        (t) =>
+          `<option value="${escapeHtml(t.template_id)}" ${t.is_default ? "selected" : ""}>${escapeHtml(t.name)}（${escapeHtml(t.font)} / ${escapeHtml(t.numbering_style)}）</option>`
+      )
+      .join("");
+  } catch {
+    // keep default option
+  }
+}
+
+function renderDraftViewer(draft) {
+  state.viewerGen += 1;
+  $("viewer-uri-pill").textContent = `${draft.template_id}:${draft.draft_id}`;
+  const body = $("viewer-body");
+  const dlUrl = safeExternalUrl(draft.download_url) || (String(draft.download_url || "").startsWith("/api/drafts/") ? draft.download_url : "");
+  const dlBtn = dlUrl
+    ? `<a class="ext-link-btn primary" href="${escapeHtml(dlUrl)}" download="${escapeHtml(draft.docx_filename || "legal_memo.docx")}">${ico("doc", "ico-xs")}<span>Word (.docx) をダウンロード</span></a>`
+    : "";
+  const criticHtml = (draft.critic_notes || []).length
+    ? `<div class="viewer-card">
+         <div class="viewer-card-label"><span>敵対的レビュー経過（${Number(draft.critic_rounds || 0)}ラウンド）</span></div>
+         <div class="viewer-text">${escapeHtml((draft.critic_notes || []).join("\n"))}</div>
+       </div>`
+    : "";
+  const missingHtml = (draft.missing_fields || []).length
+    ? `<div class="viewer-card">
+         <div class="viewer-card-label"><span>未確認事項・要確認前提</span></div>
+         <ul class="draft-missing-list">${(draft.missing_fields || []).map((x) => `<li>${escapeHtml(x)}</li>`).join("")}</ul>
+       </div>`
+    : "";
+  const warnHtml = (draft.gate_errors || []).length
+    ? `<div class="gate-warning-banner warn">
+         <strong>引用チェック要確認事項</strong>
+         <ul>${(draft.gate_errors || []).map((e) => `<li>${escapeHtml(e)}</li>`).join("")}</ul>
+       </div>`
+    : "";
+
+  const gs = String(draft.gate_status || "passed");
+  const gsLabel =
+    gs === "passed"
+      ? "引用・品質検証済"
+      : gs === "verification_unavailable"
+        ? "照合不能（通信/DB未接続）"
+        : "要人手確認";
+  const gsClass = gs === "passed" ? "chip-ok" : "chip-warn";
+
+  body.innerHTML = `
+    <h3 class="viewer-title">${escapeHtml(draft.title || "Legal Memorandum")}</h3>
+    <div class="viewer-meta-grid">
+      <span class="chip chip-law with-ico">${ico("doc", "ico-xs")}<span>Legal Memorandum (.docx)</span></span>
+      <span class="chip ${gsClass}">${escapeHtml(gsLabel)}</span>
+      <span class="badge">ＭＳ Ｐ明朝</span>
+      <span class="badge">脚注 ${Number((draft.footnotes || []).length)}件</span>
+      ${draft.used_llm ? `<span class="badge">Critic ${Number(draft.critic_rounds || 0)}周</span>` : `<span class="badge">決定論生成</span>`}
+    </div>
+    <div class="viewer-links">${dlBtn}</div>
+    ${warnHtml}
+    ${missingHtml}
+    ${criticHtml}
+    <div class="viewer-card highlight">
+      <div class="viewer-card-label"><span>メモ プレビュー（Wordでは引用をすべてページ下部脚注へ配置）</span><span>${escapeHtml(draft.docx_filename || "")}</span></div>
+      <div class="msg-body draft-preview-md">${renderMarkdownWithCitations(draft.preview_markdown || "", { allowMermaid: false })}</div>
+    </div>
+  `;
+  body.querySelectorAll(".uri-chip").forEach((b) => b.addEventListener("click", () => openViewer(b.dataset.uri)));
+  switchMobilePane("pane-right");
+}
+
+async function submitSessionDraft(e) {
+  e.preventDefault();
+  const sid = state.activeSessionId;
+  if (!sid) return;
+  const submitBtn = $("btn-submit-draft");
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = "起案・敵対的チェック中...";
+  }
+  const payload = {
+    template_id: $("draft-template")?.value || "legal_memo",
+    title: $("draft-title")?.value?.trim() || null,
+    to: $("draft-to")?.value?.trim() || null,
+    from: $("draft-from")?.value?.trim() || null,
+    instruction: $("draft-instruction")?.value?.trim() || "",
+    extra_notes: $("draft-extra")?.value?.trim() || "",
+    use_llm: Boolean($("draft-use-llm")?.checked),
+  };
+  try {
+    const res = await apiFetch(`/api/sessions/${encodeURIComponent(sid)}/draft`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `HTTP ${res.status}`);
+    }
+    const draft = await res.json();
+    closeDraftModal();
+    if (state.activeSessionId === sid) {
+      renderDraftViewer(draft);
+      showToast(`Word文書を作成しました（脚注 ${Number((draft.footnotes || []).length)}件）`, "ok");
+    } else {
+      showToast("別セッションのWord文書を作成しました", "ok");
+    }
+  } catch (err) {
+    showToast(`メモ生成に失敗しました: ${String(err)}`, "warn");
+  } finally {
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = "Word (.docx) を生成";
+    }
+  }
+}
+
 function openStatusModal() {
   const m = $("status-modal");
   if (!m) return;
@@ -2297,11 +2442,20 @@ function initEvents() {
   $("btn-open-status").addEventListener("click", () => openStatusModal());
   $("btn-close-status").addEventListener("click", () => closeStatusModal());
   $("btn-refresh-status").addEventListener("click", () => fetchStatus());
+  $("btn-close-draft")?.addEventListener("click", () => closeDraftModal());
+  $("btn-cancel-draft")?.addEventListener("click", () => closeDraftModal());
+  $("draft-modal")?.addEventListener("click", (e) => {
+    if (e.target === $("draft-modal")) closeDraftModal();
+  });
+  $("draft-form")?.addEventListener("submit", submitSessionDraft);
   $("status-modal").addEventListener("click", (e) => {
     if (e.target === $("status-modal")) closeStatusModal();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") closeStatusModal();
+    if (e.key === "Escape") {
+      closeStatusModal();
+      closeDraftModal();
+    }
   });
   $("theme-toggle").addEventListener("click", () => {
     const root = document.documentElement;
@@ -2352,8 +2506,14 @@ function initEvents() {
     syncLatest({ forceActive: false, showFeedback: false });
   });
 
-  // S-5: Single delegated click handler for all URI chips, Q&A hit cards, and copy buttons inside #chat-feed
+  // S-5: Single delegated click handler for all URI chips, Q&A hit cards, draft and copy buttons inside #chat-feed
   $("chat-feed").addEventListener("click", (e) => {
+    const draftBtn = e.target.closest(".msg-draft-btn");
+    if (draftBtn) {
+      e.stopPropagation();
+      openDraftModal();
+      return;
+    }
     const copyBtn = e.target.closest(".msg-copy-btn");
     if (copyBtn) {
       e.stopPropagation();

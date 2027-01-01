@@ -8,7 +8,7 @@
   <link rel="icon" type="image/svg+xml" href="/static/icon-brand.svg" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="stylesheet" href="/static/vendor/katex.min.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=23" />
+  <link rel="stylesheet" href="/static/styles.css?v=24" />
   <script defer src="/static/vendor/marked.min.js"></script>
   <script defer src="/static/vendor/purify.min.js"></script>
   <script defer src="/static/vendor/katex.min.js"></script>
@@ -180,8 +180,63 @@
     </div>
   </div>
 
+  <!-- Legal Memorandum (.docx) Drafting Modal -->
+  <div id="draft-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="draft-modal-title">
+    <div class="modal-dialog draft-modal-dialog">
+      <div class="modal-header">
+        <span id="draft-modal-title" class="pane-title with-ico">
+          <svg class="ico ico-sm" aria-hidden="true"><use href="/static/icons.svg#ico-doc"></use></svg>
+          <span>Legal Memorandum (.docx) 作成</span>
+        </span>
+        <button id="btn-close-draft" class="icon-btn" type="button" title="閉じる">
+          <svg class="ico ico-sm" aria-hidden="true"><use href="/static/icons.svg#ico-close"></use></svg>
+        </button>
+      </div>
+      <form id="draft-form" class="modal-body draft-form">
+        <div class="draft-field">
+          <label for="draft-template">テンプレート</label>
+          <select id="draft-template" class="draft-input">
+            <option value="legal_memo">Legal Memorandum（標準法務メモ / ＭＳ Ｐ明朝・脚注）</option>
+          </select>
+        </div>
+        <div class="draft-field">
+          <label for="draft-title">件名（タイトル）</label>
+          <input id="draft-title" class="draft-input" type="text" placeholder="例：最良執行方針の策定・公表義務に関する検討" />
+        </div>
+        <div class="draft-row-2">
+          <div class="draft-field">
+            <label for="draft-to">To（宛先・任意）</label>
+            <input id="draft-to" class="draft-input" type="text" placeholder="例：経営会議 / 企画部" />
+          </div>
+          <div class="draft-field">
+            <label for="draft-from">From（作成者・任意）</label>
+            <input id="draft-from" class="draft-input" type="text" placeholder="例：法務部" value="法務部" />
+          </div>
+        </div>
+        <div class="draft-field">
+          <label for="draft-instruction">起案方針・強調したい観点（任意）</label>
+          <textarea id="draft-instruction" class="draft-input" rows="2" placeholder="例：実務対応の優先順位と監督指針上の着眼点を簡潔にまとめてほしい"></textarea>
+        </div>
+        <div class="draft-field">
+          <label for="draft-extra">追加の前提事実・補足メモ（任意）</label>
+          <textarea id="draft-extra" class="draft-input" rows="2" placeholder="チャット外の前提事実があればここに貼り付け"></textarea>
+        </div>
+        <div class="draft-actions">
+          <label class="draft-checkbox">
+            <input id="draft-use-llm" type="checkbox" checked />
+            <span>AI構造化＋敵対的チェック（2ループ）で清書</span>
+          </label>
+          <div class="draft-actions-btns">
+            <button type="button" id="btn-cancel-draft" class="btn-secondary-sm">キャンセル</button>
+            <button type="submit" id="btn-submit-draft" class="btn-primary">Word (.docx) を生成</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script defer src="/static/app.js?v=28"></script>
+  <script defer src="/static/app.js?v=30"></script>
 </body>
 </html>

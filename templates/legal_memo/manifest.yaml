@@ -1,0 +1,6 @@
+id: legal_memo
+name: Legal Memorandum（標準法務メモ）
+description: 標題（タイトル・To・From・日付）、4階層ナンバリング（1 -> (1) -> (i) -> (a)＋小見出し）、全引用文献・条文引用のページ下部脚注、ＭＳ Ｐ明朝
+default: true
+font: ＭＳ Ｐ明朝
+numbering: "1 -> (1) -> (i) -> (a)"

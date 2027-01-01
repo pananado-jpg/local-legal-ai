@@ -837,6 +837,95 @@ html, body {
   white-space: pre-wrap;
 }
 
+/* Legal Memo Drafting Modal & Button */
+.msg-draft-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--fg);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.msg-draft-btn:hover {
+  border-color: var(--primary);
+  color: var(--law-fg);
+  background: var(--law-bg);
+}
+.draft-modal-dialog {
+  max-width: 520px;
+}
+.draft-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.draft-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.draft-field label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.draft-input {
+  width: 100%;
+  box-sizing: border-box;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--fg);
+  padding: 7px 10px;
+  font-size: 13px;
+  font-family: inherit;
+}
+.draft-input:focus {
+  outline: none;
+  border-color: var(--primary);
+}
+.draft-row-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.draft-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+}
+.draft-checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--fg);
+  cursor: pointer;
+}
+.draft-actions-btns {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.draft-missing-list {
+  margin: 4px 0 0 18px;
+  padding: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+.draft-preview-md {
+  font-size: 12.5px;
+  line-height: 1.68;
+}
+
 /* Mobile Responsive (Android PWA) */
 .label-short { display: none; }
 .mobile-tabs { display: none; }

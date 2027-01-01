@@ -31,6 +31,8 @@ class PathsConfig(BaseModel):
     session_db: str = "/data/private/adk_sessions.sqlite"
     audit_db: str = "/data/private/audit_logs.sqlite"
     skills_dir: str = "./skills"
+    templates_dir: str = "./templates"
+    drafts_dir: str = "/data/private/drafts"
 
 
 class EgovConfig(BaseModel):

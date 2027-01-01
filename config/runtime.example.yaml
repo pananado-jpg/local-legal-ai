@@ -21,6 +21,8 @@ paths:
   session_db: "./sample_data/adk_sessions.sqlite"
   audit_db: "./sample_data/audit_logs.sqlite"
   skills_dir: "./skills"
+  templates_dir: "./templates"
+  drafts_dir: "./sample_data/drafts"
 
 egov:
   base_url: "https://laws.e-gov.go.jp/api/2"

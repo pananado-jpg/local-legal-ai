@@ -1,0 +1,1091 @@
+"""ADK WritingPipeline (DraftPrep -> [MemoStructurer -> AdversarialCritic -> WritingGate] x2 -> DeterministicDocxRender).
+
+Template-agnostic Legal Writing Agent:
+- Accepts ANY upstream material packaged in `DraftingBundle` (data container, not an agent).
+- Loads the selected template's 3-part bundle (schema.json + template.docx + render.py).
+- Runs up to 2 adversarial Critic revision loops on structured JSON before deterministic .docx generation.
+- Verifies all cited URIs against PublicLegalService (zero hallucinated citations) and places every
+  statutory & literature reference into real Word page-bottom footnotes.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+import logging
+import pathlib
+import re
+import uuid
+from collections.abc import AsyncGenerator
+from typing import Any
+
+from google.adk.agents import BaseAgent, LlmAgent, LoopAgent, SequentialAgent
+from google.adk.agents.invocation_context import InvocationContext
+from google.adk.agents.run_config import RunConfig
+from google.adk.events import Event, EventActions
+from google.adk.runners import Runner
+from google.adk.sessions import InMemorySessionService
+from google.genai import types
+from pydantic import PrivateAttr, ValidationError
+
+from legal_ai.config import RuntimeConfig
+from legal_ai.harness.callbacks.guards import make_before_model_guard
+from legal_ai.harness.model_factory import build_model
+from legal_ai.harness.skill_loader import SkillLoader
+from legal_ai.mcp_gateway.public_legal_service import PublicLegalService
+from legal_ai.mcp_gateway.uri import extract_uri_candidates
+from legal_ai.schemas.writing import (
+    CriticReview,
+    DraftingBundle,
+    DraftingResult,
+    FootnoteEntry,
+)
+from legal_ai.writing.registry import TemplateRegistry
+
+logger = logging.getLogger(__name__)
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
+_IGNORED_SCHEMES = frozenset({"http", "https", "mailto", "tel", "ftp", "data"})
+
+
+def extract_json_object(raw: Any) -> dict[str, Any] | None:
+    """LLM出力（素のJSON / ```json ... ``` / 前置き付きJSON）から最外JSONオブジェクトを頑健に抽出する。"""
+    if isinstance(raw, dict):
+        return raw
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    # 1. 直接パース
+    try:
+        obj = json.loads(s)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    # 2. コードフェンス内を試行
+    for m in _FENCED_JSON_RE.finditer(s):
+        try:
+            obj = json.loads(m.group(1).strip())
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            continue
+    # 3. 最初の '{' から対応する '}' までをバランススキャン
+    start = s.find("{")
+    if start == -1:
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(s)):
+        ch = s[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        obj = json.loads(s[start : i + 1])
+                        if isinstance(obj, dict):
+                            return obj
+                    except json.JSONDecodeError:
+                        return None
+    return None
+
+
+def _walk_json_citations_and_strings(
+    node: Any,
+    *,
+    citation_refs: list[dict[str, Any]],
+    all_strings: list[str],
+) -> None:
+    """Recursively collect every string and every structured `citations` entry across arbitrary template JSON."""
+    if isinstance(node, str):
+        all_strings.append(node)
+        return
+    if isinstance(node, list):
+        for item in node:
+            _walk_json_citations_and_strings(
+                item, citation_refs=citation_refs, all_strings=all_strings
+            )
+        return
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if k == "citations" and isinstance(v, list):
+                for c in v:
+                    if isinstance(c, dict):
+                        citation_refs.append(c)
+                    elif isinstance(c, str):
+                        citation_refs.append({"uri": c})
+            _walk_json_citations_and_strings(
+                v, citation_refs=citation_refs, all_strings=all_strings
+            )
+
+
+def verify_draft_citations(
+    doc_json: dict[str, Any],
+    allowed_uris: set[str] | None,
+    service: PublicLegalService,
+) -> tuple[list[str], list[str]]:
+    """Template-agnostic citation verification across ALL strings & structured citations in doc_json.
+    Returns (gate_errors, network_errors).
+    """
+    gate_errors: list[str] = []
+    network_errors: list[str] = []
+    supported_schemes = service.registry.schemes()
+
+    citation_refs: list[dict[str, Any]] = []
+    all_strings: list[str] = []
+    _walk_json_citations_and_strings(
+        doc_json, citation_refs=citation_refs, all_strings=all_strings
+    )
+
+    uris_to_check: list[str] = []
+    seen_u: set[str] = set()
+
+    def _queue_uri(u: str) -> None:
+        if u and u not in seen_u:
+            seen_u.add(u)
+            uris_to_check.append(u)
+
+    for cref in citation_refs:
+        raw_uri = str(cref.get("uri") or "").strip()
+        raw_label = str(cref.get("label") or "").strip()
+        if not raw_uri:
+            gate_errors.append(
+                f"未検証引用（URI欠落）: `{raw_label or '(空)'}` は統一URIがないため根拠として採用できません。"
+            )
+            continue
+        if ":" not in raw_uri:
+            gate_errors.append(
+                f"不正URI形式: `{raw_uri}` は統一URI形式（例: law:... / fsa_gl:... / hanrei:...）ではありません。"
+            )
+            continue
+        scheme = raw_uri.split(":", 1)[0].lower()
+        if scheme not in supported_schemes:
+            gate_errors.append(
+                f"未対応スキームURI: `{raw_uri}` は一次資料DBの正規URIではありません。"
+            )
+            continue
+        _queue_uri(raw_uri)
+
+    for s in all_strings:
+        for cand in extract_uri_candidates(s):
+            if ":" not in cand:
+                continue
+            scheme = cand.split(":", 1)[0].lower()
+            if scheme in _IGNORED_SCHEMES:
+                continue
+            if scheme not in supported_schemes:
+                gate_errors.append(
+                    f"未対応スキームURI: `{cand}` は存在しません。提供された一次資料URIのみ使用してください。"
+                )
+                continue
+            _queue_uri(cand)
+
+    for uri in uris_to_check:
+        if allowed_uris is not None and uri not in allowed_uris:
+            gate_errors.append(
+                f"未提供URI引用: `{uri}` は提供された DraftingBundle の一次資料一覧にありません。"
+            )
+            continue
+        doc = service.get_text(uri, context_window=0)
+        if not doc.get("found"):
+            if doc.get("error_kind") in ("network", "offline", "db_unavailable"):
+                network_errors.append(
+                    f"引用照合不能（通信/DB未接続）: `{uri}` ({doc.get('error', doc.get('error_kind'))})"
+                )
+            else:
+                gate_errors.append(f"URI不実在: `{uri}` は一次資料DBに存在しません。")
+
+    return gate_errors, network_errors
+
+
+def _build_source_digest(
+    bundle: DraftingBundle,
+    service: PublicLegalService,
+    max_chars: int = 24000,
+) -> tuple[str, list[str]]:
+    """DraftingBundle の素材＋一次資料を整形する。
+    重要情報（起案依頼・標題メタ・追加前提メモ・検証済み一次資料URI一覧）を先頭へ固定配置し、
+    残余予算で会話・調査素材を最新優先で収める（長文セッションでもURI一覧が切り落とされない）。
+    """
+    priority_parts: list[str] = [f"### 起案依頼\n{bundle.instruction}"]
+    meta_lines = []
+    if bundle.doc_meta.title:
+        meta_lines.append(f"- 件名ヒント: {bundle.doc_meta.title}")
+    if bundle.doc_meta.to:
+        meta_lines.append(f"- To: {bundle.doc_meta.to}")
+    if bundle.doc_meta.from_:
+        meta_lines.append(f"- From: {bundle.doc_meta.from_}")
+    if bundle.doc_meta.date:
+        meta_lines.append(f"- Date: {bundle.doc_meta.date}")
+    if meta_lines:
+        priority_parts.append("### 標題メタ指定\n" + "\n".join(meta_lines))
+
+    extra_user_mats = [
+        m
+        for m in bundle.materials
+        if m.source == "user"
+        and ("追加" in m.title or "補足" in m.title or "前提" in m.title)
+    ]
+    regular_mats = [m for m in bundle.materials if m not in extra_user_mats]
+    if extra_user_mats:
+        ex_lines = ["### 追加前提・優先指示メモ"]
+        for m in extra_user_mats:
+            ex_lines.append(f"#### {m.title}\n{m.text[:3000]}")
+        priority_parts.append("\n\n".join(ex_lines))
+
+    allowed_uris: list[str] = []
+    seen_u: set[str] = set()
+    auth_lines: list[str] = [
+        "### 引用可能な検証済み一次資料（citations の uri には必ずこの一覧にあるURIのみ使用せよ）"
+    ]
+    for a in bundle.authorities:
+        if a.uri in seen_u:
+            continue
+        seen_u.add(a.uri)
+        allowed_uris.append(a.uri)
+        snippet = (a.excerpt or a.full_text or "")[:240].replace("\n", " ")
+        if not snippet:
+            doc = service.get_text(a.uri, context_window=0)
+            if doc.get("found"):
+                snippet = str(doc.get("full_text") or "")[:240].replace("\n", " ")
+        as_of_s = f" ({a.as_of})" if a.as_of else ""
+        auth_lines.append(f"- `{a.uri}` | {a.title}{as_of_s} | {snippet}")
+    for m in bundle.materials:
+        for cand in extract_uri_candidates(m.text):
+            if cand in seen_u:
+                continue
+            scheme = cand.split(":", 1)[0].lower()
+            if scheme in service.registry.schemes():
+                doc = service.get_text(cand, context_window=0)
+                if doc.get("found"):
+                    seen_u.add(cand)
+                    allowed_uris.append(cand)
+                    snip = str(doc.get("full_text") or "")[:200].replace("\n", " ")
+                    auth_lines.append(f"- `{cand}` | {doc.get('title', cand)} | {snip}")
+    if allowed_uris:
+        priority_parts.append("\n".join(auth_lines))
+    else:
+        priority_parts.append(
+            "### 引用可能な検証済み一次資料\n（一次資料URIなし。法令・判例を推測で補わず、必要事項は missing_fields へ明記せよ）"
+        )
+
+    header_block = "\n\n".join(priority_parts)
+    remaining_budget = max(2000, max_chars - len(header_block) - 200)
+
+    if not regular_mats:
+        return header_block, allowed_uris
+
+    selected_reversed: list[str] = []
+    used = 0
+    for idx in range(len(regular_mats) - 1, -1, -1):
+        m = regular_mats[idx]
+        head = f"#### 素材{idx + 1} [{m.source}] {m.title}".strip()
+        body = m.text[:4000]
+        entry = f"{head}\n{body}"
+        if used + len(entry) + 2 > remaining_budget:
+            if not selected_reversed:
+                selected_reversed.append(entry[:remaining_budget] + "\n... (一部省略)")
+            break
+        selected_reversed.append(entry)
+        used += len(entry) + 2
+
+    selected_reversed.reverse()
+    omitted = len(regular_mats) - len(selected_reversed)
+    mat_header = (
+        f"### 提供素材（全{len(regular_mats)}件中、最新{len(selected_reversed)}件を掲載・旧素材{omitted}件省略）"
+        if omitted > 0
+        else "### 提供素材（自由テキスト群）"
+    )
+    digest = (
+        header_block + "\n\n" + mat_header + "\n\n" + "\n\n".join(selected_reversed)
+    )
+    return digest, allowed_uris
+
+
+class DraftPrepAgent(BaseAgent):
+    """非AI: DraftingBundle からテンプレート・JSON Schema・素材ダイジェストを準備し状態を初期化する。"""
+
+    _service: PublicLegalService = PrivateAttr()
+    _registry: TemplateRegistry = PrivateAttr()
+
+    def __init__(
+        self,
+        name: str,
+        service: PublicLegalService,
+        registry: TemplateRegistry,
+    ) -> None:
+        super().__init__(
+            name=name,
+            description="DraftingBundle からテンプレートと素材ダイジェストを準備する非AIエージェント",
+        )
+        self._service = service
+        self._registry = registry
+
+    async def _run_async_impl(
+        self, ctx: InvocationContext
+    ) -> AsyncGenerator[Event, None]:
+        raw_bundle = ctx.session.state.get("drafting:bundle")
+        bundle = (
+            raw_bundle
+            if isinstance(raw_bundle, DraftingBundle)
+            else DraftingBundle.model_validate(
+                raw_bundle or {"instruction": "法務メモ作成"}
+            )
+        )
+        tpl = self._registry.get(bundle.template_hint)
+        schema_json = tpl.load_schema()
+        digest, allowed_uris = await asyncio.to_thread(
+            _build_source_digest, bundle, self._service
+        )
+
+        yield Event(
+            author=self.name,
+            content=types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        text=f"テンプレート「{tpl.name}」と素材（一次資料 {len(allowed_uris)}件）を準備しました。"
+                    )
+                ],
+            ),
+            actions=EventActions(
+                state_delta={
+                    "writing:template_id": tpl.template_id,
+                    "writing:template_name": tpl.name,
+                    "writing:schema_json": json.dumps(
+                        schema_json, ensure_ascii=False, indent=2
+                    ),
+                    "writing:source_digest": digest,
+                    "writing:allowed_uris": allowed_uris,
+                    "writing:upstream_warnings": list(bundle.upstream_warnings),
+                    "writing:attempt": 0,
+                    "writing:critic_rounds": 0,
+                    "writing:critic_notes": [],
+                    "writing:critic_feedback": "",
+                    "writing:gate_errors": [],
+                    "writing:gate_status": "pending",
+                    "writing:draft_json_raw": "",
+                    "writing:draft_json": None,
+                    "writing:critic_review_raw": "",
+                    "artifact:draft_result": None,
+                }
+            ),
+        )
+
+
+class WritingGateAgent(BaseAgent):
+    """非AI関所: テンプレート契約JSON検証・全引用URIの実在＆許可リスト検証・Critic承認判定を行う。"""
+
+    _service: PublicLegalService = PrivateAttr()
+    _registry: TemplateRegistry = PrivateAttr()
+    _max_iterations: int = PrivateAttr(default=2)
+
+    def __init__(
+        self,
+        name: str,
+        service: PublicLegalService,
+        registry: TemplateRegistry,
+        max_iterations: int = 2,
+    ) -> None:
+        super().__init__(
+            name=name,
+            description="構造化起案JSONのスキーマ・引用URI・Critic承認を決定論的に検証する関所",
+        )
+        self._service = service
+        self._registry = registry
+        self._max_iterations = max_iterations
+
+    async def _run_async_impl(
+        self, ctx: InvocationContext
+    ) -> AsyncGenerator[Event, None]:
+        attempt = int(ctx.session.state.get("writing:attempt") or 0) + 1
+        tid = str(ctx.session.state.get("writing:template_id") or "")
+        raw_draft = ctx.session.state.get("writing:draft_json_raw")
+        raw_critic = ctx.session.state.get("writing:critic_review_raw")
+        allowed_uris: set[str] = set(
+            ctx.session.state.get("writing:allowed_uris") or []
+        )
+        upstream_warnings: list[str] = list(
+            ctx.session.state.get("writing:upstream_warnings") or []
+        )
+        critic_notes: list[str] = list(
+            ctx.session.state.get("writing:critic_notes") or []
+        )
+
+        gate_errors: list[str] = []
+        network_errors: list[str] = []
+        parsed_dict = extract_json_object(raw_draft)
+        validated_dict: dict[str, Any] | None = None
+
+        if parsed_dict is None:
+            gate_errors.append(
+                "構造化出力が有効なJSONオブジェクトではありません。余計な説明文を省き、スキーマ通りのJSONオブジェクトのみ出力してください。"
+            )
+        else:
+            try:
+                tpl = self._registry.get(tid or None)
+                validated_dict = tpl.validate_json(parsed_dict)
+            except (ValidationError, ValueError, TypeError, KeyError) as exc:
+                gate_errors.append(f"JSONスキーマ違反: {str(exc)[:400]}")
+
+        if validated_dict is not None:
+            c_errs, n_errs = await asyncio.to_thread(
+                verify_draft_citations, validated_dict, allowed_uris, self._service
+            )
+            gate_errors.extend(c_errs)
+            network_errors.extend(n_errs)
+
+        # Critic レビューの厳格解析（解析不能・approved=False も必ずブロック対象にする）
+        critic_dict = extract_json_object(raw_critic)
+        critic_review: CriticReview | None = None
+        if critic_dict is not None:
+            try:
+                critic_review = CriticReview.model_validate(critic_dict)
+            except ValidationError:
+                critic_review = None
+
+        blocking_critic_issues: list[str] = []
+        if critic_review is None:
+            blocking_critic_issues.append(
+                "敵対的レビュー結果が有効なJSON形式で取得できませんでした（再検証が必要）。"
+            )
+        else:
+            if critic_review.overall_assessment:
+                critic_notes.append(
+                    f"[Round {attempt}] {critic_review.overall_assessment}"
+                )
+            for iss in critic_review.issues:
+                if iss.severity in ("critical", "major"):
+                    blocking_critic_issues.append(
+                        f"[{iss.severity.upper()} / {iss.section_ref}] {iss.problem} → 修正: {iss.fix_instruction}"
+                    )
+            if not critic_review.approved and not blocking_critic_issues:
+                if critic_review.issues:
+                    iss0 = critic_review.issues[0]
+                    blocking_critic_issues.append(
+                        f"[{iss0.section_ref}] {iss0.problem} → 修正: {iss0.fix_instruction}"
+                    )
+                else:
+                    blocking_critic_issues.append(
+                        critic_review.overall_assessment
+                        or "敵対的レビューで不承認（approved=false）と判定されました。"
+                    )
+
+        # 合格判定
+        if (
+            validated_dict is not None
+            and not gate_errors
+            and not network_errors
+            and not blocking_critic_issues
+        ):
+            final_status = "escalated_to_human" if upstream_warnings else "passed"
+            msg = (
+                f"構造化チェック＆敵対的レビュー合格（Round {attempt}/{self._max_iterations}）。Word(.docx)生成へ進みます。"
+                if final_status == "passed"
+                else "構造化チェック完了（上流調査に未確定警告あり・要人手確認）。Word(.docx)生成へ進みます。"
+            )
+            yield Event(
+                author=self.name,
+                content=types.Content(role="model", parts=[types.Part(text=msg)]),
+                actions=EventActions(
+                    escalate=True,
+                    state_delta={
+                        "writing:attempt": attempt,
+                        "writing:critic_rounds": attempt,
+                        "writing:critic_notes": critic_notes,
+                        "writing:critic_feedback": "",
+                        "writing:gate_errors": upstream_warnings,
+                        "writing:gate_status": final_status,
+                        "writing:draft_json": validated_dict,
+                    },
+                ),
+            )
+            return
+
+        # 2ループ上限到達時の最終確定（未解消のCritic指摘・上流警告も必ず gate_errors へ残す）
+        if attempt >= self._max_iterations:
+            all_errs = (
+                gate_errors
+                + blocking_critic_issues
+                + network_errors
+                + upstream_warnings
+            )
+            if not gate_errors and not blocking_critic_issues and network_errors:
+                status = "verification_unavailable"
+            elif not all_errs and validated_dict is not None:
+                status = "passed"
+            else:
+                status = "escalated_to_human"
+            final_json = (
+                validated_dict
+                if validated_dict is not None
+                else ctx.session.state.get("writing:draft_json")
+            )
+            msg = (
+                f"2ループ完了（状態: {status}）。Word(.docx)生成へ進みます。"
+                if final_json
+                else f"構造化JSON生成に失敗しました: {' / '.join(all_errs)}"
+            )
+            yield Event(
+                author=self.name,
+                content=types.Content(role="model", parts=[types.Part(text=msg)]),
+                actions=EventActions(
+                    escalate=True,
+                    state_delta={
+                        "writing:attempt": attempt,
+                        "writing:critic_rounds": attempt,
+                        "writing:critic_notes": critic_notes,
+                        "writing:gate_errors": all_errs,
+                        "writing:gate_status": status,
+                        "writing:draft_json": final_json,
+                    },
+                ),
+            )
+            return
+
+        # Round 1 -> Round 2 差し戻し
+        feedback_lines = gate_errors + blocking_critic_issues
+        feedback_text = "\n".join(f"- {x}" for x in feedback_lines)
+        msg = f"敵対的レビュー差し戻し（Round {attempt}/{self._max_iterations}・指摘 {len(feedback_lines)}件）→ 構造化JSONを改訂します。"
+        delta: dict[str, Any] = {
+            "writing:attempt": attempt,
+            "writing:critic_rounds": attempt,
+            "writing:critic_notes": critic_notes,
+            "writing:critic_feedback": feedback_text,
+            "writing:gate_errors": gate_errors
+            + blocking_critic_issues
+            + network_errors,
+            "writing:gate_status": "retry_needed",
+        }
+        if validated_dict is not None:
+            delta["writing:draft_json"] = validated_dict
+        yield Event(
+            author=self.name,
+            content=types.Content(role="model", parts=[types.Part(text=msg)]),
+            actions=EventActions(state_delta=delta),
+        )
+
+
+class DeterministicDocxRenderAgent(BaseAgent):
+    """非AI決定論レンダラー: 検証済み構造化JSONをテンプレートの render.py へ流し込み .docx を生成する。"""
+
+    _service: PublicLegalService = PrivateAttr()
+    _registry: TemplateRegistry = PrivateAttr()
+    _drafts_dir: pathlib.Path = PrivateAttr()
+
+    def __init__(
+        self,
+        name: str,
+        service: PublicLegalService,
+        registry: TemplateRegistry,
+        drafts_dir: pathlib.Path,
+    ) -> None:
+        super().__init__(
+            name=name,
+            description="検証済み構造化JSONを決定論Pythonスクリプトで Word (.docx) へレンダリングする非AIエージェント",
+        )
+        self._service = service
+        self._registry = registry
+        self._drafts_dir = drafts_dir
+
+    async def _run_async_impl(
+        self, ctx: InvocationContext
+    ) -> AsyncGenerator[Event, None]:
+        draft_json = ctx.session.state.get("writing:draft_json")
+        tid = str(ctx.session.state.get("writing:template_id") or "legal_memo")
+        gate_status = str(
+            ctx.session.state.get("writing:gate_status") or "escalated_to_human"
+        )
+        gate_errors = list(ctx.session.state.get("writing:gate_errors") or [])
+        critic_rounds = int(ctx.session.state.get("writing:critic_rounds") or 0)
+        critic_notes = list(ctx.session.state.get("writing:critic_notes") or [])
+
+        if not isinstance(draft_json, dict):
+            res = DraftingResult(
+                template_id=tid,
+                title="起案失敗",
+                gate_status="escalated_to_human",
+                gate_errors=gate_errors or ["有効な構造化JSONが生成されませんでした。"],
+                critic_rounds=critic_rounds,
+                critic_notes=critic_notes,
+            )
+            yield Event(
+                author=self.name,
+                content=types.Content(
+                    role="model",
+                    parts=[
+                        types.Part(
+                            text="構造化JSONの生成に失敗したため .docx を作成できませんでした。"
+                        )
+                    ],
+                ),
+                actions=EventActions(
+                    state_delta={"artifact:draft_result": res.model_dump()}
+                ),
+            )
+            return
+
+        tpl = self._registry.get(tid)
+        render_fn = tpl.load_renderer()
+        draft_id = f"D-{uuid.uuid4().hex[:8]}"
+        self._drafts_dir.mkdir(parents=True, exist_ok=True)
+        out_path = self._drafts_dir / f"{draft_id}.docx"
+
+        def _resolve_auth(uri: str) -> dict[str, Any]:
+            return self._service.get_text(uri, context_window=0)
+
+        rendered = await asyncio.to_thread(
+            render_fn,
+            draft_json,
+            tpl.docx_template_path,
+            out_path,
+            authority_resolver=_resolve_auth,
+        )
+        footnotes = [
+            FootnoteEntry.model_validate(f) for f in rendered.get("footnotes") or []
+        ]
+        safe_title = re.sub(
+            r'[\\/:*?"<>|\r\n]+', "_", str(rendered.get("title") or "legal_memo")
+        ).strip(" _")[:48]
+        dl_name = f"{safe_title or 'legal_memo'}_{draft_id}.docx"
+
+        result = DraftingResult(
+            draft_id=draft_id,
+            template_id=tpl.template_id,
+            title=str(rendered.get("title") or "Legal Memorandum"),
+            structured_json=draft_json,
+            footnotes=footnotes,
+            missing_fields=list(rendered.get("missing_fields") or []),
+            gate_status=gate_status,
+            gate_errors=gate_errors,
+            critic_rounds=critic_rounds,
+            critic_notes=critic_notes,
+            docx_filename=dl_name,
+            docx_path=str(out_path),
+            preview_markdown=str(rendered.get("preview_markdown") or ""),
+        )
+        yield Event(
+            author=self.name,
+            content=types.Content(
+                role="model",
+                parts=[
+                    types.Part(
+                        text=f"Word文書（{dl_name} / 脚注 {len(footnotes)}件）を生成しました。"
+                    )
+                ],
+            ),
+            actions=EventActions(
+                state_delta={"artifact:draft_result": result.model_dump()}
+            ),
+        )
+
+
+def build_writing_workflow(
+    cfg: RuntimeConfig,
+    service: PublicLegalService,
+    skill_loader: SkillLoader,
+    registry: TemplateRegistry,
+    override_model: Any = None,
+) -> SequentialAgent:
+    """汎用書くエージェント（DraftPrep -> [Structurer -> Critic -> Gate] x2 -> DeterministicDocxRender）。"""
+    model = build_model(cfg, override_model=override_model)
+    before_model = make_before_model_guard(cfg)
+
+    prep = DraftPrepAgent(
+        name="DraftPrep",
+        service=service,
+        registry=registry,
+    )
+
+    structurer = LlmAgent(
+        name="MemoStructurer",
+        model=model,
+        description="DraftingBundle を読み込み、選択テンプレートのJSONスキーマへ構造化起案するエージェント",
+        instruction=skill_loader.make_instruction_provider(
+            base_skill_id="core/02_writing_base",
+            role_appendix=(
+                "## あなたの担当：構造化起案（MemoStructurer）\n"
+                "下の素材ダイジェスト（`writing:source_digest`）と出力JSONスキーマ（`writing:schema_json`）を読み、"
+                "**厳密にスキーマ準拠のJSONオブジェクト1個だけ**を出力せよ（前置き・解説文・Markdown装飾は不要）。\n\n"
+                "### 必須ルール\n"
+                "1. 標題は `title` / `to`（御中不要） / `from` / `date` を設定する。\n"
+                "2. `sections` は `1. -> (1) -> (i) -> (a)` の4階層（必要な深さまで）で構成し、各階層に分かりやすい小見出し（`heading`）を付ける（先頭に `1.` や `(1)` の番号文字は書かないこと。レンダラーが自動採番する）。\n"
+                "3. 推奨構成：`結論（Executive Summary）` → `前提事実・検討範囲` → `法的検討`（論点ごとにサブセクション化） → `実務上の留意点・推奨対応`。\n"
+                '4. **引用文献・条文引用はすべて脚注へ**：各段落の本文 `text` に生URIを羅列せず、`citations` 配列に `{"uri": "...", "note": "条文趣旨や補足（任意）"}` を格納せよ。`uri` は必ず提供された「引用可能な検証済み一次資料」一覧にある実在URIのみ使うこと。\n'
+                "5. 素材にない前提・事実は捏造せず `[[要確認: 〇〇]]` とし、`missing_fields` へ列挙せよ。\n"
+                "6. もし下の「前回の敵対的レビュー指摘（`writing:critic_feedback`）」がある場合は、全指摘を反映した完全な改訂版JSON全文を出力せよ。"
+            ),
+            state_injections=[
+                ("出力JSONスキーマ", "writing:schema_json"),
+                ("提供素材・一次資料ダイジェスト", "writing:source_digest"),
+                ("前回ドラフトJSON", "writing:draft_json"),
+                ("前回の敵対的レビュー指摘・検証エラー", "writing:critic_feedback"),
+            ],
+            max_injection_chars=32000,
+        ),
+        output_key="writing:draft_json_raw",
+        before_model_callback=before_model,
+    )
+
+    critic = LlmAgent(
+        name="AdversarialCritic",
+        model=model,
+        description="起案された構造化JSONをシニアパートナー視点で敵対的レビューするエージェント",
+        instruction=skill_loader.make_instruction_provider(
+            base_skill_id=None,
+            role_appendix=(
+                "## あなたの担当：敵対的レビュー（AdversarialCritic）\n"
+                "企業法務・金融規制のシニアパートナー／ゼネラルカウンセルの立場で、"
+                "下の起案ドラフトJSON（`writing:draft_json_raw`）を提供素材（`writing:source_digest`）と突き合わせて厳しく検証し、"
+                "以下の JSON 形式のみで評価結果を出力せよ：\n"
+                "```json\n"
+                '{"approved": true/false, "overall_assessment": "総評1〜2文", '
+                '"issues": [{"severity": "critical|major|minor", "section_ref": "3.(1)", "problem": "問題点", "fix_instruction": "具体的な修正指示"}]}\n'
+                "```\n\n"
+                "### 重点チェック項目（重箱の隅は指摘しない）\n"
+                "1. 結論（Executive Summary）と法的検討本文に論理矛盾や結論の飛びがないか。\n"
+                "2. 提供素材に含まれる重要な法令・監督指針・公式Q&A・パブコメ・判例・論点が抜け落ちていないか。\n"
+                "3. 根拠となる一次資料URIが `citations` に適切に紐付けられ、素材にない事実や条文を捏造していないか。\n"
+                "4. 見出し階層（`1 -> (1) -> (i) -> (a)`）と小見出しが実務的に読みやすく整理されているか（「御中」等の儀礼語や内部システム用語が混入していないか）。\n"
+                "- `critical` または `major` の問題が1件もなければ `approved: true` とせよ。"
+            ),
+            state_injections=[
+                ("提供素材・一次資料ダイジェスト", "writing:source_digest"),
+                ("起案ドラフトJSON", "writing:draft_json_raw"),
+            ],
+            max_injection_chars=32000,
+        ),
+        output_key="writing:critic_review_raw",
+        before_model_callback=before_model,
+    )
+
+    gate = WritingGateAgent(
+        name="WritingGate",
+        service=service,
+        registry=registry,
+        max_iterations=2,
+    )
+
+    critic_loop = LoopAgent(
+        name="WritingCriticLoop",
+        sub_agents=[structurer, critic, gate],
+        max_iterations=2,
+    )
+
+    renderer = DeterministicDocxRenderAgent(
+        name="DeterministicDocxRender",
+        service=service,
+        registry=registry,
+        drafts_dir=cfg.resolve_path(cfg.paths.drafts_dir),
+    )
+
+    return SequentialAgent(
+        name="LegalWritingWorkflow",
+        description="汎用リーガルライティング・パイプライン（素材準備→構造化起案＆敵対的Critic 2ループ→決定論Docx生成）",
+        sub_agents=[prep, critic_loop, renderer],
+    )
+
+
+def build_fallback_memo_json(bundle: DraftingBundle) -> dict[str, Any]:
+    """LLM未起動時でも決定論的に LegalMemoDocument JSON を組み立てるフォールバック。
+    追加前提メモは必ず含め、調査結果は最新優先で収録し、省略が発生した場合は missing_fields へ明示する。
+    """
+    now_jst = dt.datetime.now(dt.timezone(dt.timedelta(hours=9)))
+    date_str = (
+        bundle.doc_meta.date or f"{now_jst.year}年{now_jst.month}月{now_jst.day}日"
+    )
+    title = bundle.doc_meta.title or bundle.instruction[:48] or "法務調査メモ"
+    to_val = bundle.doc_meta.to or "関係者各位"
+    from_val = bundle.doc_meta.from_ or "法務部"
+
+    missing_notes: list[str] = []
+    extra_user_mats = [
+        m
+        for m in bundle.materials
+        if m.source == "user"
+        and ("追加" in m.title or "補足" in m.title or "前提" in m.title)
+    ]
+    normal_user_mats = [
+        m for m in bundle.materials if m.source == "user" and m not in extra_user_mats
+    ]
+    research_mats = [m for m in bundle.materials if m.source != "user"]
+
+    cite_refs = [
+        {"uri": a.uri, "note": (a.relevance or None)} for a in bundle.authorities[:20]
+    ]
+    if len(bundle.authorities) > 20:
+        missing_notes.append(
+            f"関連一次資料のうち上位20件を掲載（残余{len(bundle.authorities) - 20}件は省略）"
+        )
+
+    sections: list[dict[str, Any]] = [
+        {
+            "heading": "本メモの目的・結論概要",
+            "paragraphs": [
+                {
+                    "text": bundle.instruction,
+                    "citations": cite_refs[:3],
+                }
+            ],
+            "bullets": [],
+            "subsections": [],
+        }
+    ]
+
+    kept_users = normal_user_mats[-3:] + extra_user_mats
+    if len(normal_user_mats) > 3:
+        missing_notes.append(
+            f"相談・質問履歴のうち最新3件＋追加前提を掲載（旧相談{len(normal_user_mats) - 3}件は省略）"
+        )
+    if kept_users:
+        user_paras: list[dict[str, Any]] = []
+        for um in kept_users:
+            txt = um.text
+            if len(txt) > 2500:
+                txt = txt[:2500] + "…"
+                missing_notes.append(
+                    f"素材「{um.title or '相談事項'}」は長文のため2500字で省略"
+                )
+            user_paras.append({"text": txt, "citations": []})
+        sections.append(
+            {
+                "heading": "前提事実・相談事項",
+                "paragraphs": user_paras,
+                "bullets": [],
+                "subsections": [],
+            }
+        )
+
+    if research_mats or bundle.authorities:
+        sub_secs: list[dict[str, Any]] = []
+        kept_research = research_mats[-4:]
+        if len(research_mats) > 4:
+            missing_notes.append(
+                f"調査結果のうち最新4件を掲載（旧調査{len(research_mats) - 4}件は省略）"
+            )
+        for idx, rm in enumerate(kept_research, 1):
+            all_blocks = [
+                blk.strip() for blk in re.split(r"\n{2,}", rm.text) if blk.strip()
+            ]
+            if len(all_blocks) > 12:
+                missing_notes.append(
+                    f"調査結果「{rm.title or idx}」は段落数が多いため12段落で省略（全{len(all_blocks)}段落）"
+                )
+            paras = []
+            for blk in all_blocks[:12]:
+                if len(blk) > 1800:
+                    blk = blk[:1800] + "…"
+                paras.append({"text": blk, "citations": []})
+            if paras:
+                sub_secs.append(
+                    {
+                        "heading": rm.title
+                        or (
+                            f"調査内容の整理（{idx}）"
+                            if len(kept_research) > 1
+                            else "調査結果の整理"
+                        ),
+                        "paragraphs": paras,
+                        "bullets": [],
+                        "subsections": [],
+                    }
+                )
+        if bundle.authorities:
+            auth_bullets = [
+                {
+                    "text": f"{a.title}：{(a.excerpt or a.relevance or '一次資料を確認')[:160]}",
+                    "citations": [{"uri": a.uri, "note": a.relevance or None}],
+                }
+                for a in bundle.authorities[:20]
+            ]
+            sub_secs.append(
+                {
+                    "heading": "関連一次資料・根拠条文",
+                    "paragraphs": [],
+                    "bullets": auth_bullets,
+                    "subsections": [],
+                }
+            )
+        sections.append(
+            {
+                "heading": "法的検討・調査結果",
+                "paragraphs": [],
+                "bullets": [],
+                "subsections": sub_secs,
+            }
+        )
+
+    return {
+        "title": title,
+        "to": to_val,
+        "from": from_val,
+        "date": date_str,
+        "sections": sections,
+        "missing_fields": missing_notes,
+    }
+
+
+class LegalWriterApp:
+    """書くエージェント（LegalWritingWorkflow）の実行ファサード。単独起動・BFF・オーケストレーターから共通利用。"""
+
+    def __init__(
+        self,
+        cfg: RuntimeConfig,
+        service: PublicLegalService | None = None,
+        override_model: Any = None,
+    ) -> None:
+        self.cfg = cfg
+        self.service = service or PublicLegalService(cfg)
+        self.registry = TemplateRegistry(cfg.resolve_path(cfg.paths.templates_dir))
+        self.skill_loader = SkillLoader(cfg.resolve_path(cfg.paths.skills_dir))
+        self.drafts_dir = cfg.resolve_path(cfg.paths.drafts_dir)
+        self._override_model = override_model
+        self._workflow: SequentialAgent | None = None
+        self._session_service = InMemorySessionService()
+        self._runner: Runner | None = None
+
+    def _ensure_runner(self) -> Runner:
+        if self._runner is None:
+            self._workflow = build_writing_workflow(
+                self.cfg,
+                service=self.service,
+                skill_loader=self.skill_loader,
+                registry=self.registry,
+                override_model=self._override_model,
+            )
+            self._runner = Runner(
+                agent=self._workflow,
+                app_name="legal-ai-writer",
+                session_service=self._session_service,
+            )
+        return self._runner
+
+    async def draft(
+        self,
+        bundle: DraftingBundle,
+        *,
+        use_llm: bool = True,
+        user_id: str = "inhouse-user",
+    ) -> DraftingResult:
+        """DraftingBundle を受け取り、構造化起案（＋Critic 2ループ）→ 決定論 Docx を返す。"""
+        tpl = self.registry.get(bundle.template_hint)
+        if not use_llm:
+            fb_builder = tpl.load_fallback_builder() or build_fallback_memo_json
+            _, allowed_uris = await asyncio.to_thread(
+                _build_source_digest, bundle, self.service
+            )
+            return await self.render_deterministic(
+                fb_builder(bundle),
+                template_id=tpl.template_id,
+                allowed_uris=set(allowed_uris),
+                upstream_warnings=list(bundle.upstream_warnings),
+            )
+
+        runner = self._ensure_runner()
+        run_sid = f"W-{uuid.uuid4().hex[:8]}"
+        await self._session_service.create_session(
+            app_name="legal-ai-writer",
+            user_id=user_id,
+            session_id=run_sid,
+            state={"drafting:bundle": bundle.model_dump(by_alias=True)},
+        )
+        try:
+            async for _ in runner.run_async(
+                user_id=user_id,
+                session_id=run_sid,
+                new_message=types.Content(
+                    role="user",
+                    parts=[types.Part(text=bundle.instruction)],
+                ),
+                run_config=RunConfig(),
+            ):
+                pass
+            updated = await self._session_service.get_session(
+                app_name="legal-ai-writer", user_id=user_id, session_id=run_sid
+            )
+            raw_res = (
+                (updated.state or {}).get("artifact:draft_result") if updated else None
+            )
+            if isinstance(raw_res, dict):
+                return DraftingResult.model_validate(raw_res)
+            raise RuntimeError(
+                "LegalWritingWorkflow did not produce artifact:draft_result"
+            )
+        finally:
+            await self._session_service.delete_session(
+                app_name="legal-ai-writer", user_id=user_id, session_id=run_sid
+            )
+
+    async def render_deterministic(
+        self,
+        doc_json: dict[str, Any],
+        *,
+        template_id: str | None = None,
+        allowed_uris: set[str] | None = None,
+        upstream_warnings: list[str] | None = None,
+    ) -> DraftingResult:
+        """構造化JSONから非AI決定論で引用検証＋.docx生成を行う（オフライン・高速フォールバック・単体検証用）。"""
+        tpl = self.registry.get(template_id)
+        validated_json = tpl.validate_json(doc_json)
+        gate_errs, net_errs = await asyncio.to_thread(
+            verify_draft_citations, validated_json, allowed_uris, self.service
+        )
+        up_warns = list(upstream_warnings or [])
+        all_errs = gate_errs + net_errs + up_warns
+        if not gate_errs and not up_warns and net_errs:
+            gate_status = "verification_unavailable"
+        elif all_errs:
+            gate_status = "escalated_to_human"
+        else:
+            gate_status = "passed"
+
+        render_fn = tpl.load_renderer()
+        draft_id = f"D-{uuid.uuid4().hex[:8]}"
+        self.drafts_dir.mkdir(parents=True, exist_ok=True)
+        out_path = self.drafts_dir / f"{draft_id}.docx"
+
+        def _resolve_auth(uri: str) -> dict[str, Any]:
+            return self.service.get_text(uri, context_window=0)
+
+        rendered = await asyncio.to_thread(
+            render_fn,
+            validated_json,
+            tpl.docx_template_path,
+            out_path,
+            authority_resolver=_resolve_auth,
+        )
+        footnotes = [
+            FootnoteEntry.model_validate(f) for f in rendered.get("footnotes") or []
+        ]
+        safe_title = re.sub(
+            r'[\\/:*?"<>|\r\n]+', "_", str(rendered.get("title") or "legal_memo")
+        ).strip(" _")[:48]
+        dl_name = f"{safe_title or 'legal_memo'}_{draft_id}.docx"
+        return DraftingResult(
+            draft_id=draft_id,
+            template_id=tpl.template_id,
+            title=str(rendered.get("title") or "Legal Memorandum"),
+            structured_json=validated_json,
+            footnotes=footnotes,
+            missing_fields=list(rendered.get("missing_fields") or []),
+            gate_status=gate_status,
+            gate_errors=all_errs,
+            critic_rounds=0,
+            critic_notes=["非AI決定論モードで引用検証・Word生成"],
+            docx_filename=dl_name,
+            docx_path=str(out_path),
+            preview_markdown=str(rendered.get("preview_markdown") or ""),
+        )

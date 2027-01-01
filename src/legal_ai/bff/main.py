@@ -7,6 +7,7 @@ import contextlib
 import datetime as dt
 import hmac
 import json
+import logging
 import pathlib
 import re
 import sqlite3
@@ -15,7 +16,7 @@ import threading
 import uuid
 from collections.abc import AsyncGenerator, Iterator
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -24,11 +25,16 @@ from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
 from legal_ai.config import RuntimeConfig, load_config
+from legal_ai.harness.agents.writing_pipeline import LegalWriterApp
 from legal_ai.harness.model_factory import probe_local_openai_model
 from legal_ai.mcp_gateway.public_legal_service import PublicLegalService
+from legal_ai.schemas.writing import DocMetaHints, DraftingBundle, MaterialItem
+
+logger = logging.getLogger(__name__)
 
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
 SESSION_ID_RE = re.compile(r"^S-[0-9a-f]{8,32}$")
+DRAFT_ID_RE = re.compile(r"^D-[0-9a-f]{8,32}$")
 _MUTATING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
 _CSP_HEADER = (
     "default-src 'self'; "
@@ -73,10 +79,34 @@ class SessionRecord(BaseModel):
     messages: list[dict[str, Any]] = Field(default_factory=list)
 
 
+class SessionDraftRequest(BaseModel):
+    instruction: str = Field(default="", max_length=4000)
+    template_id: str | None = Field(default=None, max_length=64)
+    title: str | None = Field(default=None, max_length=160)
+    to: str | None = Field(default=None, max_length=120)
+    from_: str | None = Field(default=None, alias="from", max_length=120)
+    date: str | None = Field(default=None, max_length=40)
+    extra_notes: str = Field(default="", max_length=8000)
+    use_llm: bool = Field(default=True)
+
+    model_config = {"populate_by_name": True}
+
+
+class StandaloneDraftRequest(BaseModel):
+    bundle: DraftingBundle
+    use_llm: bool = Field(default=True)
+
+
 def _validate_session_id(session_id: str) -> str:
     if not SESSION_ID_RE.fullmatch(session_id or ""):
         raise HTTPException(status_code=400, detail="invalid_session_id")
     return session_id
+
+
+def _validate_draft_id(draft_id: str) -> str:
+    if not DRAFT_ID_RE.fullmatch(draft_id or ""):
+        raise HTTPException(status_code=400, detail="invalid_draft_id")
+    return draft_id
 
 
 def _extract_host_only(host_header: str) -> str:
@@ -146,7 +176,11 @@ def create_app(
     session_jobs: dict[str, dict[str, Any]] = {}
     session_io_lock = threading.Lock()
     adk_app_holder: dict[str, Any] = {"instance": None, "model_key": None}
+    writer_app_holder: dict[str, Any] = {"instance": None, "model_key": None}
     adk_init_lock = asyncio.Lock()
+    drafts_dir = runtime_cfg.resolve_path(runtime_cfg.paths.drafts_dir)
+    drafts_dir.mkdir(parents=True, exist_ok=True)
+    draft_records: dict[str, dict[str, Any]] = {}
 
     allowed_hosts = {
         h.strip().lower() for h in runtime_cfg.server.allowed_hosts if h.strip()
@@ -182,6 +216,46 @@ def create_app(
                 )
                 """
             )
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ui_drafts (
+                    draft_id TEXT PRIMARY KEY,
+                    session_id TEXT,
+                    template_id TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    docx_filename TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    result_json TEXT NOT NULL
+                )
+                """
+            )
+            for drow in con.execute(
+                "SELECT draft_id, session_id, template_id, title, docx_filename, created_at, result_json FROM ui_drafts"
+            ).fetchall():
+                if not DRAFT_ID_RE.fullmatch(drow[0] or ""):
+                    continue
+                try:
+                    parsed_d = json.loads(drow[6]) if drow[6] else {}
+                except (json.JSONDecodeError, TypeError):
+                    parsed_d = {}
+                draft_records[drow[0]] = {
+                    "draft_id": drow[0],
+                    "session_id": drow[1],
+                    "template_id": drow[2],
+                    "title": drow[3],
+                    "docx_filename": drow[4],
+                    "created_at": drow[5],
+                    "result": parsed_d,
+                }
+            # Sweep unreferenced .docx / .tmp files left behind by prior crashes
+            for fp in drafts_dir.iterdir():
+                if not fp.is_file():
+                    continue
+                if fp.name.endswith(".tmp") or (
+                    fp.suffix == ".docx" and fp.stem not in draft_records
+                ):
+                    with contextlib.suppress(OSError):
+                        fp.unlink()
             for row in con.execute(
                 "SELECT session_id, title, matter_id, created_at, updated_at, messages_json FROM ui_sessions"
             ).fetchall():
@@ -227,14 +301,92 @@ def create_app(
                     ),
                 )
 
+    def _persist_draft(
+        draft_id: str,
+        session_id: str | None,
+        result_dict: dict[str, Any],
+    ) -> bool:
+        with session_io_lock:
+            if session_id and session_id in deleted_sessions:
+                fp = (drafts_dir / f"{draft_id}.docx").resolve()
+                if fp.parent == drafts_dir.resolve() and fp.exists():
+                    with contextlib.suppress(OSError):
+                        fp.unlink()
+                return False
+            rec_d = {
+                "draft_id": draft_id,
+                "session_id": session_id,
+                "template_id": str(result_dict.get("template_id") or "legal_memo"),
+                "title": str(result_dict.get("title") or "Legal Memorandum"),
+                "docx_filename": str(
+                    result_dict.get("docx_filename") or f"{draft_id}.docx"
+                ),
+                "created_at": str(result_dict.get("created_at") or _now_iso()),
+                "result": result_dict,
+            }
+            draft_records[draft_id] = rec_d
+            with _connect_session_db() as con:
+                con.execute(
+                    """
+                    INSERT OR REPLACE INTO ui_drafts
+                    (draft_id, session_id, template_id, title, docx_filename, created_at, result_json)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        rec_d["draft_id"],
+                        rec_d["session_id"],
+                        rec_d["template_id"],
+                        rec_d["title"],
+                        rec_d["docx_filename"],
+                        rec_d["created_at"],
+                        json.dumps(result_dict, ensure_ascii=False),
+                    ),
+                )
+            return True
+
+    def _delete_persisted_draft(draft_id: str) -> bool:
+        """Delete a single draft (.docx + SQLite row). Keeps DB row if file unlink fails so retry is possible."""
+        with session_io_lock:
+            if draft_id not in draft_records:
+                return False
+            fp = (drafts_dir / f"{draft_id}.docx").resolve()
+            if fp.parent == drafts_dir.resolve() and fp.exists():
+                fp.unlink()
+            draft_records.pop(draft_id, None)
+            with _connect_session_db() as con:
+                con.execute("DELETE FROM ui_drafts WHERE draft_id = ?", (draft_id,))
+                con.commit()
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            return True
+
     def _delete_persisted_session(session_id: str) -> None:
         with session_io_lock:
             deleted_sessions.add(session_id)
             sessions.pop(session_id, None)
+            orphan_draft_ids = [
+                did
+                for did, d in list(draft_records.items())
+                if d.get("session_id") == session_id
+            ]
+            unlinked_draft_ids: list[str] = []
+            for did in orphan_draft_ids:
+                fp = (drafts_dir / f"{did}.docx").resolve()
+                unlinked = True
+                if fp.parent == drafts_dir.resolve() and fp.exists():
+                    try:
+                        fp.unlink()
+                    except OSError as exc:
+                        logger.warning("Failed to unlink draft file %s: %s", fp, exc)
+                        unlinked = False
+                if unlinked:
+                    draft_records.pop(did, None)
+                    unlinked_draft_ids.append(did)
             with _connect_session_db() as con:
                 con.execute(
                     "DELETE FROM ui_sessions WHERE session_id = ?", (session_id,)
                 )
+                for did in unlinked_draft_ids:
+                    con.execute("DELETE FROM ui_drafts WHERE draft_id = ?", (did,))
                 con.commit()
                 con.execute("PRAGMA wal_checkpoint(TRUNCATE);")
             svc.purge_session_audit(session_id)
@@ -809,6 +961,221 @@ def create_app(
             offset=req.offset,
             sort=req.sort,
             session_id=sid,
+        )
+
+    async def _get_writer_app(use_llm: bool) -> tuple[LegalWriterApp, bool]:
+        """LegalWriterApp を取得。ローカルLLM未起動時は安全に決定論フォールバック可否を返す。"""
+        effective_llm = use_llm
+        active_key = runtime_cfg.llm.model
+        if effective_llm and runtime_cfg.llm.provider == "openai":
+            probed = await asyncio.to_thread(
+                probe_local_openai_model, runtime_cfg.llm.api_base, 1.2
+            )
+            if not probed.get("online"):
+                effective_llm = False
+            else:
+                active_key = str(probed.get("model_id") or active_key)
+        async with adk_init_lock:
+            if writer_app_holder.get("instance") is None or (
+                effective_llm and writer_app_holder.get("model_key") != active_key
+            ):
+                writer_app_holder["instance"] = LegalWriterApp(runtime_cfg, service=svc)
+                writer_app_holder["model_key"] = active_key
+            return writer_app_holder["instance"], effective_llm
+
+    @app.get("/api/writing/templates")
+    async def list_writing_templates() -> dict[str, Any]:
+        writer_app, _ = await _get_writer_app(use_llm=False)
+        return {"templates": writer_app.registry.list_templates()}
+
+    @app.post("/api/sessions/{session_id}/draft")
+    async def create_session_draft(
+        session_id: str, req: SessionDraftRequest
+    ) -> dict[str, Any]:
+        """既存セッションの調査結果・一次資料を DraftingBundle へ詰め、書くエージェントで Word (.docx) を生成する。"""
+        _validate_session_id(session_id)
+        if session_id not in sessions or session_id in deleted_sessions:
+            raise HTTPException(status_code=404, detail="session_not_found")
+        rec = sessions[session_id]
+        if not rec.messages:
+            raise HTTPException(status_code=400, detail="session_has_no_messages")
+
+        extra_mats: list[MaterialItem] = []
+        if req.extra_notes.strip():
+            extra_mats.append(
+                MaterialItem(
+                    source="user",
+                    title="追加前提・補足メモ",
+                    text=req.extra_notes.strip(),
+                )
+            )
+        meta_hints = DocMetaHints(
+            title=req.title or rec.title,
+            to=req.to,
+            **({"from": req.from_} if req.from_ else {}),
+            date=req.date,
+        )
+        bundle = DraftingBundle.from_session_messages(
+            list(rec.messages),
+            instruction=req.instruction,
+            template_hint=req.template_id,
+            doc_meta=meta_hints,
+            extra_materials=extra_mats,
+            session_id=session_id,
+            matter_id=rec.matter_id,
+        )
+        writer_app, eff_llm = await _get_writer_app(use_llm=req.use_llm)
+        try:
+            writer_app.registry.get(req.template_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc.args[0])) from exc
+
+        async def _execute_draft() -> tuple[Any, bool]:
+            used_llm_local = eff_llm
+            try:
+                res_obj = await writer_app.draft(bundle, use_llm=eff_llm)
+                if eff_llm and not res_obj.docx_path:
+                    fb_res = await writer_app.draft(bundle, use_llm=False)
+                    fb_res.gate_status = "escalated_to_human"
+                    fb_res.gate_errors = list(res_obj.gate_errors) + [
+                        e for e in fb_res.gate_errors if e not in res_obj.gate_errors
+                    ]
+                    fb_res.critic_rounds = res_obj.critic_rounds
+                    fb_res.critic_notes = list(res_obj.critic_notes) + [
+                        "AI構造化JSONの生成が規定ラウンド内で収束しなかったため、決定論テンプレートへフォールバックしてWord生成しました。"
+                    ]
+                    return fb_res, False
+                return res_obj, used_llm_local
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if eff_llm:
+                    logger.exception(
+                        "Writing LLM pipeline failed; falling back to deterministic renderer"
+                    )
+                    fb_res = await writer_app.draft(bundle, use_llm=False)
+                    fb_res.gate_status = "escalated_to_human"
+                    fb_res.gate_errors.append(
+                        f"AI構造化起案でエラーが発生し決定論フォールバックへ切替えました ({type(exc).__name__}: {str(exc)[:180]})"
+                    )
+                    return fb_res, False
+                raise
+
+        draft_task = asyncio.create_task(_execute_draft())
+        active_jobs.setdefault(session_id, set()).add(draft_task)
+        try:
+            draft_res, used_llm = await draft_task
+        except asyncio.CancelledError as exc:
+            raise HTTPException(status_code=409, detail="session_deleted") from exc
+        finally:
+            active_jobs.get(session_id, set()).discard(draft_task)
+
+        res_dict = draft_res.model_dump()
+        has_file = bool(res_dict.pop("docx_path", None))
+        res_dict["download_url"] = (
+            f"/api/drafts/{draft_res.draft_id}/download" if has_file else None
+        )
+        res_dict["used_llm"] = used_llm
+        persisted = await asyncio.to_thread(
+            _persist_draft, draft_res.draft_id, session_id, res_dict
+        )
+        if not persisted:
+            raise HTTPException(status_code=409, detail="session_deleted")
+        return res_dict
+
+    @app.post("/api/writing/draft")
+    async def create_standalone_draft(req: StandaloneDraftRequest) -> dict[str, Any]:
+        """テンプレート非依存の DraftingBundle を直接受け取り、書くエージェントで Word (.docx) を生成する。"""
+        if req.bundle.session_id:
+            _validate_session_id(req.bundle.session_id)
+            if (
+                req.bundle.session_id not in sessions
+                or req.bundle.session_id in deleted_sessions
+            ):
+                raise HTTPException(status_code=404, detail="session_not_found")
+        writer_app, eff_llm = await _get_writer_app(use_llm=req.use_llm)
+        try:
+            writer_app.registry.get(req.bundle.template_hint)
+        except KeyError as exc:
+            raise HTTPException(status_code=400, detail=str(exc.args[0])) from exc
+
+        used_llm = eff_llm
+        try:
+            draft_res = await writer_app.draft(req.bundle, use_llm=eff_llm)
+            if eff_llm and not draft_res.docx_path:
+                fb_res = await writer_app.draft(req.bundle, use_llm=False)
+                fb_res.gate_status = "escalated_to_human"
+                fb_res.gate_errors = list(draft_res.gate_errors) + [
+                    e for e in fb_res.gate_errors if e not in draft_res.gate_errors
+                ]
+                fb_res.critic_rounds = draft_res.critic_rounds
+                fb_res.critic_notes = list(draft_res.critic_notes) + [
+                    "AI構造化JSONの生成が規定ラウンド内で収束しなかったため、決定論テンプレートへフォールバックしてWord生成しました。"
+                ]
+                draft_res = fb_res
+                used_llm = False
+        except Exception as exc:
+            if eff_llm:
+                logger.exception(
+                    "Standalone writing LLM pipeline failed; falling back to deterministic renderer"
+                )
+                fb_res = await writer_app.draft(req.bundle, use_llm=False)
+                fb_res.gate_status = "escalated_to_human"
+                fb_res.gate_errors.append(
+                    f"AI構造化起案でエラーが発生し決定論フォールバックへ切替えました ({type(exc).__name__}: {str(exc)[:180]})"
+                )
+                draft_res = fb_res
+                used_llm = False
+            else:
+                raise
+        res_dict = draft_res.model_dump()
+        has_file = bool(res_dict.pop("docx_path", None))
+        res_dict["download_url"] = (
+            f"/api/drafts/{draft_res.draft_id}/download" if has_file else None
+        )
+        res_dict["used_llm"] = used_llm
+        persisted = await asyncio.to_thread(
+            _persist_draft, draft_res.draft_id, req.bundle.session_id, res_dict
+        )
+        if not persisted:
+            raise HTTPException(status_code=409, detail="session_deleted")
+        return res_dict
+
+    @app.delete("/api/drafts/{draft_id}")
+    async def delete_draft(draft_id: str) -> dict[str, Any]:
+        """生成済みドラフト（単独起案・セッション紐付け問わず）をファイル＋SQLiteから完全削除する。"""
+        _validate_draft_id(draft_id)
+        try:
+            deleted = await asyncio.to_thread(_delete_persisted_draft, draft_id)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"draft_file_delete_failed: {type(exc).__name__}",
+            ) from exc
+        if not deleted:
+            raise HTTPException(status_code=404, detail="draft_not_found")
+        return {"deleted": True, "draft_id": draft_id}
+
+    @app.get("/api/drafts/{draft_id}/download")
+    async def download_draft_docx(draft_id: str):
+        """生成済み Word (.docx) 成果物を安全なファイル名・パス検証付きでダウンロード配信する。"""
+        _validate_draft_id(draft_id)
+        meta = draft_records.get(draft_id)
+        if not meta:
+            raise HTTPException(status_code=404, detail="draft_not_found")
+        file_path = (drafts_dir / f"{draft_id}.docx").resolve()
+        if file_path.parent != drafts_dir.resolve() or not file_path.exists():
+            raise HTTPException(status_code=404, detail="draft_file_not_found")
+        dl_name = str(meta.get("docx_filename") or f"{draft_id}.docx")
+        ascii_fallback = f"legal_memo_{draft_id}.docx"
+        encoded_utf8 = quote(dl_name, safe="")
+        return FileResponse(
+            path=file_path,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            headers={
+                "Content-Disposition": f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_utf8}",
+                "Cache-Control": "no-store, must-revalidate",
+            },
         )
 
     @app.get("/api/viewer/resolve")

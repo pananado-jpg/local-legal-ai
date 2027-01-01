@@ -28,7 +28,8 @@ _SYSTEM_PROMPT = (
     "2. 複数条文の並列（例:『125条・132条』『43条の2の2・43条の3』）は必ず1条ずつ別要素に展開せよ。\n"
     "3. 『条番号』は算用数字とハイフンで正規化せよ（例:『第四十三条の二の二』→『43-2-2』、『125条』→『125』）。項番号（第2項等）は含めない。\n"
     "4. 既存の法令名略称（金商法→金融商品取引法、金商業等府令→金融商品取引業等に関する内閣府令 等）は可能な限り正式名称で出力せよ。\n"
-    "5. 『3条分』『全5条』のような件数表現や条文以外の数字は抽出しないこと。"
+    "5. 『3条分』『全5条』のような件数表現や条文以外の数字は抽出しないこと。\n"
+    "6. 同一の (law_name, article) ペアが本文中に複数回登場する場合は重複出力せず1件にまとめよ（JSONを簡潔に保つこと）。"
 )
 
 
@@ -173,7 +174,7 @@ def extract_statute_mentions_via_local_llm(
         return None
     msg = choices[0].get("message") or {}
     content = str(msg.get("content") or "").strip()
-    if used_prefill and content and not content.startswith("{"):
+    if used_prefill and content and not content.startswith('{"mentions"'):
         content = prefix + content
     parsed = _extract_json_dict(content)
     if not parsed or not isinstance(parsed.get("mentions"), list):

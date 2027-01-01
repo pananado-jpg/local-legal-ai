@@ -1912,10 +1912,9 @@ function renderViewer(payload) {
           if (kind === "paragraph") {
             paraIdx += 1;
             if (hasMultiParas) {
-              const rawNum = (num || String(data.paragraph || paraIdx)).replace(/[０-９]/g, (c) =>
+              num = (num || String(data.paragraph || paraIdx)).replace(/[０-９]/g, (c) =>
                 String.fromCharCode(c.charCodeAt(0) - 0xfee0)
               );
-              num = `${rawNum}項`;
             } else {
               num = "";
             }

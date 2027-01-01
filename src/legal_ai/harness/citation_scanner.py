@@ -130,9 +130,10 @@ _NON_STATUTE_SUFFIXES = (
     "寸法",
 )
 _BOUNDARY_PREFIX_END_RE = re.compile(
-    r"(?:[、。・「」『』（）\(\)\[\]\|/,:;\sはがをにでとやもへ]|"
+    r"(?:[、。・「」『』（）\(\)\[\]\|/,:;\sはがをの にでとやもへ]|"
     r"したがって|すなわち|よって|なお|また|ただし|しかし|例えば|および|及び|並びに|または|又は|あるいは|"
-    r"において|について|における|による|により|に基づき|基づく|本件|当該|改正前|改正後|改正|現行|旧|新)$"
+    r"において|について|における|による|により|に基づき|基づく|に係る|に関する|を改正する|を規定する|に規定する|"
+    r"する|した|される|された|定める|定めた|本件|当該|改正前|改正後|改正|現行|旧|新)$".replace("をの に", "をのに")
 )
 _KANJI_ERA_OFFSETS = {
     "明治": 1867,
@@ -367,7 +368,7 @@ def _extract_law_mentions_in_span(
             parts = re.split(r"[はがをでとやもへ、。・「」『』（）\(\)\[\]\|/,:;\s]", raw)
             cand = (parts[-1] if parts else raw).strip()
             cand = re.sub(
-                r"^(?:なお|また|ただし|しかし|すなわち|したがって|よって|例えば|本件|当該|および|及び|並びに|または|又は|あるいは|において|について|における|による|により|に基づき|基づく|に|の|より|から|まで)+",
+                r"^(?:なお|また|ただし|しかし|すなわち|したがって|よって|例えば|本件|当該|現行の?|改正後の?|改正前の?|改正|旧|新|および|及び|並びに|または|又は|あるいは|において|について|における|による|により|に基づき|基づく|に係る|に関する|規定する|改正する|定める|定めた|される|された|する|した|に|の|より|から|まで)+",
                 "",
                 cand,
             )
@@ -592,22 +593,60 @@ def _scan_statute_article_citations(service: PublicLegalService, text: str) -> l
                         }
                     )
                     continue
-                parts = re.split(r"[はがをでとやもへ、。・「」『』（）\(\)\[\]\|/,:;\s]", raw_pref)
-                unres_label = (parts[-1] if parts else raw_pref).strip()
-                last_cited_law = None
-                last_unresolved_name = unres_label
-                results.append(
-                    {
-                        "status": "unresolved_law",
-                        "attribution": "direct",
-                        "law_id": None,
-                        "law_title": unres_label,
-                        "art_norm": art_norm,
-                        "art_disp": art_disp,
-                        "raw_span": f"{unres_label}{art_disp}",
-                    }
+                parts = re.split(
+                    r"[はがをにでとやもへ、。・「」『』（）\(\)\[\]\|/,:;\s]",
+                    raw_pref,
                 )
-                continue
+                unres_label = (parts[-1] if parts else raw_pref).strip()
+                unres_label = re.sub(
+                    r"^(?:なお|また|ただし|しかし|すなわち|したがって|よって|例えば|本件|当該|現行の?|改正後の?|改正前の?|改正|旧|新|および|及び|並びに|または|又は|あるいは|において|について|における|による|により|に基づき|基づく|に係る|に関する|規定する|改正する|定める|定めた|される|された|する|した|に|の|より|から|まで)+",
+                    "",
+                    unres_label,
+                )
+                if unres_label in {
+                    "",
+                    "法令",
+                    "法律",
+                    "政令",
+                    "省令",
+                    "府令",
+                    "内閣府令",
+                    "施行令",
+                    "施行規則",
+                    "規則",
+                    "条例",
+                    "命令",
+                    "法",
+                    "令",
+                }:
+                    # 「改正する政令第7条」「現行の施行令第7条」等は架空法令名ではなく文脈依存の一般語として扱う
+                    if unres_label in ("政令", "施行令", "令"):
+                        pronoun_hit = "令"
+                    elif unres_label in (
+                        "内閣府令",
+                        "府令",
+                        "省令",
+                        "施行規則",
+                        "規則",
+                    ):
+                        pronoun_hit = "規則"
+                    else:
+                        pronoun_hit = "法"
+                else:
+                    last_cited_law = None
+                    last_unresolved_name = unres_label
+                    results.append(
+                        {
+                            "status": "unresolved_law",
+                            "attribution": "direct",
+                            "law_id": None,
+                            "law_title": unres_label,
+                            "art_norm": art_norm,
+                            "art_disp": art_disp,
+                            "raw_span": f"{unres_label}{art_disp}",
+                        }
+                    )
+                    continue
 
         # 代名詞／単独略称は種別ごとに厳密帰属（該当種別の先行法令が無ければ unattributed）
         if pronoun_hit:

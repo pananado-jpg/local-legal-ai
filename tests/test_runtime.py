@@ -983,6 +983,52 @@ async def test_adversarial_round6_regressions_offline(sample_cfg: RuntimeConfig,
     assert "Legal Body" in _extract_html_text(b"<html><body><nav><p>Legal Body</p></body></html>", "text/html")
 
 
+@pytest.mark.asyncio
+async def test_legal_orchestrator_and_dynamic_replan_offline(sample_cfg: RuntimeConfig) -> None:
+    """Offline test for LegalOrchestrator AgentRegistry, next_override dynamic replanning, and chat safety net."""
+    from legal_ai.harness.agents.orchestrator import (
+        AgentRegistry,
+        AgentResult,
+        AgentSpec,
+        ExecutionPlan,
+        LegalOrchestrator,
+        SessionWorkspace,
+        chat_reply_needs_research_escalation,
+    )
+
+    assert chat_reply_needs_research_escalation("おはようございます！何かご用件でしょうか？") is False
+    assert chat_reply_needs_research_escalation("金融商品取引法第27条の2により必要です。") is True
+
+    trace: list[str] = []
+
+    async def _emit(_ev: str, _p: dict) -> None:
+        pass
+
+    async def _chat(ws: SessionWorkspace, emit) -> AgentResult:
+        trace.append("chat")
+        return AgentResult(agent="chat", status="retry_step", next_override=["research"])
+
+    async def _research(ws: SessionWorkspace, emit) -> AgentResult:
+        trace.append("research")
+        return AgentResult(agent="research", status="completed")
+
+    async def _write(ws: SessionWorkspace, emit) -> AgentResult:
+        trace.append("write")
+        return AgentResult(agent="write", status="completed")
+
+    reg = AgentRegistry()
+    reg.register(AgentSpec("chat", "自然対話", _chat))
+    reg.register(AgentSpec("research", "法務調査", _research))
+    reg.register(AgentSpec("write", "文書起案", _write))
+    orch = LegalOrchestrator(sample_cfg, reg)
+
+    ws = SessionWorkspace(
+        session_id="S-oss-o1", user_message="おはよう", messages=[], active_workflow={"stage": "init"}
+    )
+    await orch.run_turn(ws, _emit, plan_override=ExecutionPlan(steps=["chat"], method="fallback"))
+    assert trace == ["chat", "research"]
+
+
 @pytest.mark.live
 def test_egov_live_api(sample_cfg: RuntimeConfig) -> None:
     sample_cfg.egov.allow_network = True

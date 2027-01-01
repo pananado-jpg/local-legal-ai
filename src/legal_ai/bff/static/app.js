@@ -472,6 +472,9 @@ function updateGatePill(gateStatus) {
   if (gateStatus === "passed") {
     pill.className = "gate-pill passed";
     pill.innerHTML = `${ico("shield", "ico-xs")} 引用URI実在確認済`;
+  } else if (gateStatus === "chat") {
+    pill.className = "gate-pill info";
+    pill.innerHTML = `${ico("info", "ico-xs")} 対話`;
   } else if (gateStatus === "clarification") {
     pill.className = "gate-pill info";
     pill.innerHTML = `${ico("info", "ico-xs")} 確認質問`;
@@ -954,6 +957,11 @@ async function consumeSessionSse(streamSessionId, fetchPromise, run, originalQue
           run.autoCollapsed = false;
           if (isCurrent()) {
             const liveCard = document.querySelector("#chat-feed .msg-card.streaming");
+            const det = liveCard?.querySelector(".thinking-panel");
+            if (det) {
+              det.classList.remove("done");
+              det.open = true;
+            }
             const ab = liveCard?.querySelector(".live-answer-body");
             if (ab) ab.innerHTML = `<div class="muted-note">引用根拠を追加確認し、最終レポートを再構成しています...</div>`;
           }

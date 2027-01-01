@@ -50,6 +50,15 @@ from legal_ai.bff.models import (
 from legal_ai.bff.session_store import SessionStore
 from legal_ai.bff.writing_routes import register_writing_routes
 from legal_ai.config import RuntimeConfig, load_config
+from legal_ai.harness.agents.orchestrator import (
+    AgentRegistry,
+    AgentResult,
+    AgentSpec,
+    LegalOrchestrator,
+    SessionWorkspace,
+    _stream_local_chat_sync,
+    chat_reply_needs_research_escalation,
+)
 from legal_ai.harness.agents.writing_pipeline import LegalWriterApp
 from legal_ai.harness.model_factory import probe_local_openai_model
 from legal_ai.mcp_gateway.public_legal_service import PublicLegalService
@@ -497,12 +506,10 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
 
         async def _run_job() -> None:
             try:
-                has_prior_research = any(m.get("role") == "assistant" for m in prior_messages)
-                writing_intent = _detect_writing_intent(req.message, has_prior_research) if req.mode == "adk" else None
 
                 async def _auto_chain_write(
                     source_messages: list[dict[str, Any]],
-                ) -> None:
+                ) -> AgentResult:
                     writer_app, eff_llm = await _get_writer_app(use_llm=True)
                     bundle = DraftingBundle.from_session_messages(
                         source_messages,
@@ -564,14 +571,14 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         if draft_res.docx_path:
                             with contextlib.suppress(OSError):
                                 pathlib.Path(draft_res.docx_path).unlink(missing_ok=True)
-                        return
+                        return AgentResult(agent="write", status="blocked", skip_remaining=True)
                     res_dict = draft_res.model_dump()
                     has_file = bool(res_dict.pop("docx_path", None))
                     res_dict["download_url"] = f"/api/drafts/{draft_res.draft_id}/download" if has_file else None
                     res_dict["used_llm"] = used_llm
                     persisted = await asyncio.to_thread(store.persist_draft, draft_res.draft_id, session_id, res_dict)
                     if not persisted:
-                        return
+                        return AgentResult(agent="write", status="blocked", skip_remaining=True)
                     draft_msg = {
                         "role": "assistant",
                         "mode": "writing",
@@ -588,248 +595,433 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         await asyncio.to_thread(store.persist_session, rec)
                     await _emit("assistant_message", draft_msg)
                     await _emit("draft_ready", res_dict)
-
-                if writing_intent == "write_only":
-                    await _auto_chain_write(list(rec.messages))
-                    await _emit("done", {"ok": True})
-                    return
+                    return AgentResult(
+                        agent="write",
+                        status="completed",
+                        message=draft_msg,
+                        draft=res_dict,
+                        gate_status=str(res_dict.get("gate_status") or "passed"),
+                    )
 
                 if req.mode == "adk":
-                    adk_completed = False
-                    adk_gate_st = "unknown"
-                    adk_citations: list[dict[str, Any]] = []
-                    await _emit(
-                        "step_update",
-                        {
-                            "step": "orchestrator",
-                            "status": "running",
-                            "label": "Google ADK 起動中...",
-                        },
-                    )
-                    try:
-                        active_key = runtime_cfg.llm.model
-                        if runtime_cfg.llm.provider == "openai" and runtime_cfg.llm.model in ("auto", "openai/auto"):
-                            probed = await asyncio.to_thread(probe_local_openai_model, runtime_cfg.llm.api_base, 1.5)
-                            if not probed.get("online"):
-                                raise RuntimeError(f"ローカルLLM未起動 ({runtime_cfg.llm.api_base})")
-                            active_key = str(probed.get("model_id"))
-                        async with adk_init_lock:
-                            if adk_app_holder.get("model_key") != active_key or adk_app_holder["instance"] is None:
-                                from legal_ai.harness.app import LegalAiApp
+                    fallback_to_direct = False
 
-                                adk_app_holder["instance"] = LegalAiApp(runtime_cfg, service=svc)
-                                adk_app_holder["model_key"] = active_key
-                            adk_app = adk_app_holder["instance"]
-
-                        result: dict[str, Any] = {}
-                        thought_buf: list[str] = []
-                        text_buf: list[str] = []
-                        last_flush = asyncio.get_running_loop().time()
-
-                        async for ev in adk_app.ask_stream(
-                            req.message,
-                            session_id=session_id,
-                            prior_messages=prior_messages,
-                            allow_web_search=bool(req.web_search and runtime_cfg.web_search.enabled),
-                        ):
-                            if session_id in deleted_sessions:
-                                return
-                            now_t = asyncio.get_running_loop().time()
-                            ev_type = ev["type"]
-                            if ev_type == "thought_delta":
-                                thought_buf.append(ev["delta"])
-                                if len("".join(thought_buf)) >= 12 or (now_t - last_flush) >= 0.08:
-                                    await _emit(
-                                        "thought_delta",
-                                        {
-                                            "author": ev["author"],
-                                            "delta": "".join(thought_buf),
-                                        },
-                                    )
-                                    thought_buf.clear()
-                                    last_flush = now_t
-                            elif ev_type == "text_delta":
-                                if thought_buf:
-                                    await _emit(
-                                        "thought_delta",
-                                        {
-                                            "author": ev["author"],
-                                            "delta": "".join(thought_buf),
-                                        },
-                                    )
-                                    thought_buf.clear()
-                                text_buf.append(ev["delta"])
-                                if len("".join(text_buf)) >= 8 or (now_t - last_flush) >= 0.06:
-                                    await _emit(
-                                        "text_delta",
-                                        {
-                                            "author": ev["author"],
-                                            "delta": "".join(text_buf),
-                                        },
-                                    )
-                                    text_buf.clear()
-                                    last_flush = now_t
-                            elif ev_type == "step":
-                                if thought_buf:
-                                    await _emit(
-                                        "thought_delta",
-                                        {
-                                            "author": ev["step"],
-                                            "delta": "".join(thought_buf),
-                                        },
-                                    )
-                                    thought_buf.clear()
-                                if text_buf:
-                                    await _emit(
-                                        "text_delta",
-                                        {
-                                            "author": ev["step"],
-                                            "delta": "".join(text_buf),
-                                        },
-                                    )
-                                    text_buf.clear()
-                                await _emit(
-                                    "step_update",
-                                    {
-                                        "step": ev["step"],
-                                        "status": ev["status"],
-                                        "label": ev["label"],
-                                    },
-                                )
-                            elif ev_type == "answer_reset":
-                                text_buf.clear()
-                                await _emit("answer_reset", {})
-                            elif ev_type == "result":
-                                if thought_buf:
-                                    await _emit(
-                                        "thought_delta",
-                                        {
-                                            "author": "agent",
-                                            "delta": "".join(thought_buf),
-                                        },
-                                    )
-                                    thought_buf.clear()
-                                if text_buf:
-                                    await _emit(
-                                        "text_delta",
-                                        {"author": "agent", "delta": "".join(text_buf)},
-                                    )
-                                    text_buf.clear()
-                                result = ev["data"]
-
-                        if session_id in deleted_sessions:
-                            return
-                        pkt = result.get("research_packet") or {}
-                        citations = [
-                            {
-                                "uri": a["uri"],
-                                "title": a.get("title", a["uri"]),
-                                "source_type": a.get("source_type", "law"),
-                            }
-                            for a in (pkt.get("authorities") or [])
-                        ]
-                        gate_st = result.get("gate_status") or "unknown"
-                        gate_errors = [
-                            _humanize_gate_error(str(e))
-                            for e in (pkt.get("missing_or_uncertain") or [])
-                            if str(e).strip()
-                        ]
-                        step_st = "warning" if gate_st in ("escalated_to_human", "verification_unavailable") else "done"
-                        gate_label_map = {
-                            "passed": f"引用チェック完了（実在確認済 {len(citations)}件）",
-                            "clarification": "確認質問を出力",
-                            "no_hits": "該当資料なし（確認完了）",
-                            "verification_unavailable": "一部引用の照合通信エラー",
-                            "escalated_to_human": f"一部引用が未確認（要確認・確認済 {len(citations)}件）",
-                        }
-                        await _emit(
+                    async def _run_chat_agent(
+                        ws: SessionWorkspace,
+                        emit: Any,
+                    ) -> AgentResult:
+                        await emit(
                             "step_update",
                             {
-                                "step": "gate1",
-                                "status": step_st,
-                                "label": gate_label_map.get(
-                                    gate_st,
-                                    f"引用チェック: {gate_st}（確認済 {len(citations)}件）",
-                                ),
+                                "step": "chat_responder",
+                                "status": "running",
+                                "label": "応答を作成中...",
                             },
                         )
-                        assistant_msg = {
+                        try:
+                            reply_text, reasoning = await asyncio.to_thread(_stream_local_chat_sync, runtime_cfg, ws)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("Conversational chat fallback to research: %s", exc)
+                            return AgentResult(
+                                agent="chat",
+                                status="retry_step",
+                                next_override=["research"],
+                                note="chat_llm_error",
+                            )
+                        if session_id in deleted_sessions or job_state.get("cancelled"):
+                            return AgentResult(agent="chat", status="blocked", skip_remaining=True)
+                        # Single thin safety net: if chat accidentally cited statutes/cases from memory, escalate to verified research
+                        if chat_reply_needs_research_escalation(reply_text):
+                            await emit("answer_reset", {})
+                            await emit(
+                                "step_update",
+                                {
+                                    "step": "chat_escalate",
+                                    "status": "done",
+                                    "label": "法令・判例確認のため法務調査エージェントへ切替",
+                                },
+                            )
+                            return AgentResult(
+                                agent="chat",
+                                status="retry_step",
+                                next_override=["research"],
+                                note="escalated_statute_mention",
+                            )
+                        await emit("text_delta", {"author": "chat", "delta": reply_text})
+                        await emit(
+                            "step_update",
+                            {
+                                "step": "chat_responder",
+                                "status": "done",
+                                "label": "対話応答完了",
+                            },
+                        )
+                        chat_msg = {
                             "role": "assistant",
-                            "text": result.get("final_text") or "調査が完了しました。",
-                            "thought_text": result.get("thought_text") or "",
+                            "text": reply_text,
+                            "thought_text": reasoning,
                             "at": _now_iso(),
                             "mode": "adk",
-                            "citations": citations,
-                            "gate_status": gate_st,
-                            "gate_errors": gate_errors,
-                            "research_packet": pkt,
+                            "citations": [],
+                            "gate_status": "chat",
+                            "gate_errors": [],
                         }
                         if session_id not in deleted_sessions:
-                            rec.messages.append(assistant_msg)
+                            rec.messages.append(chat_msg)
+                            ws.messages = list(rec.messages)
                             rec.updated_at = _now_iso()
                             await asyncio.to_thread(store.persist_session, rec)
-                        await _emit("assistant_message", assistant_msg)
-                        adk_completed = True
-                        adk_gate_st = gate_st
-                        adk_citations = citations
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as e:  # noqa: BLE001
-                        await _emit(
-                            "step_update",
-                            {
-                                "step": "adk_fallback",
-                                "status": "warning",
-                                "label": f"ADK LLM接続不可のため高速実データ検索へ自動切替 ({type(e).__name__})",
-                            },
+                        await emit("assistant_message", chat_msg)
+                        return AgentResult(
+                            agent="chat",
+                            status="completed",
+                            message=chat_msg,
+                            gate_status="chat",
                         )
 
-                    # M5: 調査完了後の自動メモ起案は ADK 例外捕捉の外で独立実行し、起案失敗で「LLM接続不可」誤表示を防ぐ
-                    if adk_completed:
-                        if (
-                            writing_intent == "research_then_write"
-                            and adk_gate_st != "clarification"
-                            and session_id not in deleted_sessions
-                        ):
-                            # M7: 検証済み一次資料（非Web）が0件のまま未確定/未接続/該当なし/Webのみになった場合は文字数に関わらず自動起案をスキップ
-                            has_primary_cites = any(
-                                not str(c.get("uri") or "").startswith("web:") for c in adk_citations
+                    async def _run_research_agent(
+                        ws: SessionWorkspace,
+                        emit: Any,
+                    ) -> AgentResult:
+                        nonlocal fallback_to_direct
+                        await emit(
+                            "step_update",
+                            {
+                                "step": "orchestrator",
+                                "status": "running",
+                                "label": "法務調査エージェントを起動中...",
+                            },
+                        )
+                        try:
+                            active_key = runtime_cfg.llm.model
+                            if runtime_cfg.llm.provider == "openai" and runtime_cfg.llm.model in (
+                                "auto",
+                                "openai/auto",
+                            ):
+                                probed = await asyncio.to_thread(
+                                    probe_local_openai_model,
+                                    runtime_cfg.llm.api_base,
+                                    1.5,
+                                )
+                                if not probed.get("online"):
+                                    raise RuntimeError(f"ローカルLLM未起動 ({runtime_cfg.llm.api_base})")
+                                active_key = str(probed.get("model_id"))
+                            async with adk_init_lock:
+                                if adk_app_holder.get("model_key") != active_key or adk_app_holder["instance"] is None:
+                                    from legal_ai.harness.app import LegalAiApp
+
+                                    adk_app_holder["instance"] = LegalAiApp(runtime_cfg, service=svc)
+                                    adk_app_holder["model_key"] = active_key
+                                adk_app = adk_app_holder["instance"]
+
+                            result: dict[str, Any] = {}
+                            thought_buf: list[str] = []
+                            text_buf: list[str] = []
+                            last_flush = asyncio.get_running_loop().time()
+
+                            async for ev in adk_app.ask_stream(
+                                req.message,
+                                session_id=session_id,
+                                prior_messages=prior_messages,
+                                allow_web_search=bool(req.web_search and runtime_cfg.web_search.enabled),
+                            ):
+                                if session_id in deleted_sessions:
+                                    return AgentResult(
+                                        agent="research",
+                                        status="blocked",
+                                        skip_remaining=True,
+                                    )
+                                now_t = asyncio.get_running_loop().time()
+                                ev_type = ev["type"]
+                                if ev_type == "thought_delta":
+                                    thought_buf.append(ev["delta"])
+                                    if len("".join(thought_buf)) >= 12 or (now_t - last_flush) >= 0.08:
+                                        await emit(
+                                            "thought_delta",
+                                            {
+                                                "author": ev["author"],
+                                                "delta": "".join(thought_buf),
+                                            },
+                                        )
+                                        thought_buf.clear()
+                                        last_flush = now_t
+                                elif ev_type == "text_delta":
+                                    if thought_buf:
+                                        await emit(
+                                            "thought_delta",
+                                            {
+                                                "author": ev["author"],
+                                                "delta": "".join(thought_buf),
+                                            },
+                                        )
+                                        thought_buf.clear()
+                                    text_buf.append(ev["delta"])
+                                    if len("".join(text_buf)) >= 8 or (now_t - last_flush) >= 0.06:
+                                        await emit(
+                                            "text_delta",
+                                            {
+                                                "author": ev["author"],
+                                                "delta": "".join(text_buf),
+                                            },
+                                        )
+                                        text_buf.clear()
+                                        last_flush = now_t
+                                elif ev_type == "step":
+                                    if thought_buf:
+                                        await emit(
+                                            "thought_delta",
+                                            {
+                                                "author": ev["step"],
+                                                "delta": "".join(thought_buf),
+                                            },
+                                        )
+                                        thought_buf.clear()
+                                    if text_buf:
+                                        await emit(
+                                            "text_delta",
+                                            {
+                                                "author": ev["step"],
+                                                "delta": "".join(text_buf),
+                                            },
+                                        )
+                                        text_buf.clear()
+                                    await emit(
+                                        "step_update",
+                                        {
+                                            "step": ev["step"],
+                                            "status": ev["status"],
+                                            "label": ev["label"],
+                                        },
+                                    )
+                                elif ev_type == "answer_reset":
+                                    text_buf.clear()
+                                    await emit("answer_reset", {})
+                                elif ev_type == "result":
+                                    if thought_buf:
+                                        await emit(
+                                            "thought_delta",
+                                            {
+                                                "author": "agent",
+                                                "delta": "".join(thought_buf),
+                                            },
+                                        )
+                                        thought_buf.clear()
+                                    if text_buf:
+                                        await emit(
+                                            "text_delta",
+                                            {
+                                                "author": "agent",
+                                                "delta": "".join(text_buf),
+                                            },
+                                        )
+                                        text_buf.clear()
+                                    result = ev["data"]
+
+                            if session_id in deleted_sessions:
+                                return AgentResult(
+                                    agent="research",
+                                    status="blocked",
+                                    skip_remaining=True,
+                                )
+                            pkt = result.get("research_packet") or {}
+                            citations = [
+                                {
+                                    "uri": a["uri"],
+                                    "title": a.get("title", a["uri"]),
+                                    "source_type": a.get("source_type", "law"),
+                                }
+                                for a in (pkt.get("authorities") or [])
+                            ]
+                            gate_st = result.get("gate_status") or "unknown"
+                            gate_errors = [
+                                _humanize_gate_error(str(e))
+                                for e in (pkt.get("missing_or_uncertain") or [])
+                                if str(e).strip()
+                            ]
+                            step_st = (
+                                "warning"
+                                if gate_st
+                                in (
+                                    "escalated_to_human",
+                                    "verification_unavailable",
+                                    "web_only",
+                                )
+                                else "done"
                             )
-                            if not has_primary_cites and adk_gate_st in (
+                            gate_label_map = {
+                                "passed": f"引用チェック完了（実在確認済 {len(citations)}件）",
+                                "clarification": "確認質問を出力",
+                                "no_hits": "該当資料なし（確認完了）",
+                                "web_only": f"Web参考情報のみ確認（一次資料なし・{len(citations)}件）",
+                                "verification_unavailable": "一部引用の照合通信エラー",
+                                "escalated_to_human": f"一部引用が未確認（要確認・確認済 {len(citations)}件）",
+                            }
+                            await emit(
+                                "step_update",
+                                {
+                                    "step": "gate1",
+                                    "status": step_st,
+                                    "label": gate_label_map.get(
+                                        gate_st,
+                                        f"引用チェック: {gate_st}（確認済 {len(citations)}件）",
+                                    ),
+                                },
+                            )
+                            assistant_msg = {
+                                "role": "assistant",
+                                "text": result.get("final_text") or "調査が完了しました。",
+                                "thought_text": result.get("thought_text") or "",
+                                "at": _now_iso(),
+                                "mode": "adk",
+                                "citations": citations,
+                                "gate_status": gate_st,
+                                "gate_errors": gate_errors,
+                                "research_packet": pkt,
+                            }
+                            if session_id not in deleted_sessions:
+                                rec.messages.append(assistant_msg)
+                                ws.messages = list(rec.messages)
+                                rec.updated_at = _now_iso()
+                                await asyncio.to_thread(store.persist_session, rec)
+                            await emit("assistant_message", assistant_msg)
+
+                            # Halt downstream steps (e.g. `write`) if clarification is needed or zero primary sources were verified
+                            has_primary = any(not str(c.get("uri") or "").startswith("web:") for c in citations)
+                            if gate_st == "clarification":
+                                return AgentResult(
+                                    agent="research",
+                                    status="needs_input",
+                                    skip_remaining=True,
+                                    message=assistant_msg,
+                                    gate_status=gate_st,
+                                    citations=citations,
+                                )
+                            if not has_primary and gate_st in (
                                 "escalated_to_human",
                                 "verification_unavailable",
                                 "no_hits",
                                 "web_only",
                             ):
-                                await _emit(
-                                    "step_update",
-                                    {
-                                        "step": "writing_skipped",
-                                        "status": "warning",
-                                        "label": "上流調査の一次資料が取得できなかったため、自動Word起案をスキップしました",
-                                    },
+                                return AgentResult(
+                                    agent="research",
+                                    status="blocked",
+                                    skip_remaining=True,
+                                    message=assistant_msg,
+                                    gate_status=gate_st,
+                                    citations=citations,
+                                    note="no_primary_citations",
                                 )
-                            else:
-                                try:
-                                    await _auto_chain_write(list(rec.messages))
-                                except asyncio.CancelledError:
-                                    raise
-                                except Exception as w_exc:
-                                    logger.exception("Auto-chained Word drafting failed")
-                                    w_err = (
-                                        f"Wordメモの自動起案に失敗しました ({type(w_exc).__name__}: {str(w_exc)[:180]})"
-                                    )
-                                    await _emit(
-                                        "step_update",
-                                        {
-                                            "step": "writing_error",
-                                            "status": "warning",
-                                            "label": w_err,
-                                        },
-                                    )
-                                    await _emit("error", {"message": w_err})
-                        elif adk_citations:
-                            await _emit("viewer_suggest", {"uri": adk_citations[0]["uri"]})
+                            return AgentResult(
+                                agent="research",
+                                status="completed",
+                                message=assistant_msg,
+                                gate_status=gate_st,
+                                citations=citations,
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as e:  # noqa: BLE001
+                            fallback_to_direct = True
+                            await emit(
+                                "step_update",
+                                {
+                                    "step": "adk_fallback",
+                                    "status": "warning",
+                                    "label": f"ADK LLM接続不可のため高速実データ検索へ自動切替 ({type(e).__name__})",
+                                },
+                            )
+                            return AgentResult(
+                                agent="research",
+                                status="failed",
+                                skip_remaining=True,
+                                note=f"adk_unavailable:{type(e).__name__}",
+                            )
+
+                    async def _run_write_agent(
+                        ws: SessionWorkspace,
+                        emit: Any,
+                    ) -> AgentResult:
+                        if session_id in deleted_sessions:
+                            return AgentResult(agent="write", status="blocked", skip_remaining=True)
+                        try:
+                            return await _auto_chain_write(list(rec.messages))
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as w_exc:
+                            logger.exception("Auto-chained Word drafting failed")
+                            w_err = f"Wordメモの自動起案に失敗しました ({type(w_exc).__name__}: {str(w_exc)[:180]})"
+                            await emit(
+                                "step_update",
+                                {
+                                    "step": "writing_error",
+                                    "status": "warning",
+                                    "label": w_err,
+                                },
+                            )
+                            await emit("error", {"message": w_err})
+                            return AgentResult(
+                                agent="write",
+                                status="failed",
+                                skip_remaining=True,
+                                note=w_err,
+                            )
+
+                    registry = AgentRegistry()
+                    registry.register(
+                        AgentSpec(
+                            name="chat",
+                            description="挨拶・お礼・雑談・進め方の相談・前提整理など、一次資料調査を伴わない自然な対話応答",
+                            runner=_run_chat_agent,
+                        )
+                    )
+                    registry.register(
+                        AgentSpec(
+                            name="research",
+                            description="法令・改正新旧対照・監督指針・公式Q&A・パブコメ・当局新着・判例・Web検索を用いた厳格な法務調査と引用検証",
+                            runner=_run_research_agent,
+                        )
+                    )
+                    registry.register(
+                        AgentSpec(
+                            name="write",
+                            description="セッション内の調査結果や提供素材から DraftingBundle を組み立て、構造化起案・レビューを経て Word (.docx) を生成",
+                            runner=_run_write_agent,
+                        )
+                    )
+
+                    ws = SessionWorkspace(
+                        session_id=session_id,
+                        user_message=req.message,
+                        messages=list(prior_messages),
+                        matter_id=rec.matter_id,
+                        allow_web_search=bool(req.web_search and runtime_cfg.web_search.enabled),
+                    )
+                    orchestrator = LegalOrchestrator(runtime_cfg, registry)
+                    plan = await orchestrator.plan(ws)
+                    step_results = await orchestrator.run_turn(ws, _emit, plan_override=plan)
+
+                    if not fallback_to_direct:
+                        # Notify if downstream `write` was intentionally skipped because research found no primary sources
+                        if (
+                            "write" in plan.steps
+                            and step_results
+                            and step_results[-1].agent == "research"
+                            and step_results[-1].note == "no_primary_citations"
+                        ):
+                            await _emit(
+                                "step_update",
+                                {
+                                    "step": "writing_skipped",
+                                    "status": "warning",
+                                    "label": "上流調査の一次資料が取得できなかったため、自動Word起案をスキップしました",
+                                },
+                            )
+                        # Suggest first citation in right viewer when research ran without write
+                        elif step_results and step_results[-1].agent == "research" and step_results[-1].citations:
+                            await _emit(
+                                "viewer_suggest",
+                                {"uri": step_results[-1].citations[0]["uri"]},
+                            )
                         await _emit("done", {"ok": True})
                         return
 

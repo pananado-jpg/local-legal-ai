@@ -2384,7 +2384,7 @@ function renderDraftViewer(draft) {
     : "";
   const criticHtml = (draft.critic_notes || []).length
     ? `<div class="viewer-card">
-         <div class="viewer-card-label"><span>敵対的レビュー経過（${Number(draft.critic_rounds || 0)}ラウンド）</span></div>
+         <div class="viewer-card-label"><span>レビュー経過（${Number(draft.critic_rounds || 0)}回）</span></div>
          <div class="viewer-text">${escapeHtml((draft.critic_notes || []).join("\n"))}</div>
        </div>`
     : "";
@@ -2417,7 +2417,7 @@ function renderDraftViewer(draft) {
       <span class="chip ${gsClass}">${escapeHtml(gsLabel)}</span>
       <span class="badge">ＭＳ Ｐ明朝</span>
       <span class="badge">脚注 ${Number((draft.footnotes || []).length)}件</span>
-      ${draft.used_llm ? `<span class="badge">Critic ${Number(draft.critic_rounds || 0)}周</span>` : `<span class="badge">決定論生成</span>`}
+      ${draft.used_llm ? `<span class="badge">レビュー ${Number(draft.critic_rounds || 0)}回</span>` : `<span class="badge">高速生成</span>`}
     </div>
     <div class="viewer-links">${dlBtn}</div>
     ${warnHtml}
@@ -2464,8 +2464,8 @@ async function submitSessionDraft(e) {
           step: "writing_prep",
           status: "running",
           label: payload.use_llm
-            ? "Legal Memorandum の起案・敵対的チェックを開始しました..."
-            : "Legal Memorandum (.docx) を決定論生成中...",
+            ? "文書起案を開始しました..."
+            : "Word (.docx) を生成中...",
         },
       ],
     ]),

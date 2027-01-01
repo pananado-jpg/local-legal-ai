@@ -1392,10 +1392,7 @@ class AnswerCitationGateAgent(BaseAgent):
             else answer_text
         )
         label = "要確認" if attempt >= self._max_iterations else "追加確認・再執筆"
-        msg = (
-            f"引用チェック（{label} {attempt}/{self._max_iterations}）: "
-            + " / ".join(all_errs)
-        )
+        msg = f"（{label} {attempt}/{self._max_iterations}）" + " / ".join(all_errs)
         pkt_fallback = _build_packet_dict(
             query_summary=query_summary,
             gate_status=status,

@@ -526,9 +526,9 @@ class WritingGateAgent(BaseAgent):
         ):
             final_status = "escalated_to_human" if upstream_warnings else "passed"
             msg = (
-                f"構造化チェック＆敵対的レビュー合格（Round {attempt}/{self._max_iterations}）。Word(.docx)生成へ進みます。"
+                f"構成・引用検証完了（{attempt}/{self._max_iterations}）"
                 if final_status == "passed"
-                else "構造化チェック完了（上流調査に未確定警告あり・要人手確認）。Word(.docx)生成へ進みます。"
+                else "構成・引用検証完了（上流調査に要確認事項あり）"
             )
             yield Event(
                 author=self.name,
@@ -592,7 +592,7 @@ class WritingGateAgent(BaseAgent):
         # Round 1 -> Round 2 差し戻し
         feedback_lines = gate_errors + blocking_critic_issues
         feedback_text = "\n".join(f"- {x}" for x in feedback_lines)
-        msg = f"敵対的レビュー差し戻し（Round {attempt}/{self._max_iterations}・指摘 {len(feedback_lines)}件）→ 構造化JSONを改訂します。"
+        msg = f"レビュー指摘を反映して改訂（{attempt}/{self._max_iterations}・{len(feedback_lines)}件）"
         delta: dict[str, Any] = {
             "writing:attempt": attempt,
             "writing:critic_rounds": attempt,
@@ -1054,25 +1054,13 @@ class LegalWriterApp:
             await on_step(
                 "writing_prep",
                 "running",
-                f"テンプレート「{tpl.name}」と素材を準備中...",
+                f"テンプレート「{tpl.name}」・素材を準備中...",
             )
         step_map = {
-            "DraftPrep": (
-                "writing_prep",
-                "done",
-                "素材・検証済み一次資料の準備完了 → 構造化起案へ",
-            ),
-            "MemoStructurer": (
-                "writing_draft",
-                "done",
-                "構造化起案ドラフトを作成 → 敵対的チェックへ",
-            ),
-            "AdversarialCritic": (
-                "writing_critic",
-                "done",
-                "敵対的レビュー完了 → 項目建て・引用検証へ",
-            ),
-            "WritingGate": ("writing_gate", "done", "項目建て・引用検証完了"),
+            "DraftPrep": ("writing_prep", "done", "素材準備完了"),
+            "MemoStructurer": ("writing_draft", "done", "起案ドラフト作成完了"),
+            "AdversarialCritic": ("writing_critic", "done", "内容レビュー完了"),
+            "WritingGate": ("writing_gate", "done", "構成・引用検証完了"),
             "DeterministicDocxRender": (
                 "writing_render",
                 "done",
@@ -1080,21 +1068,9 @@ class LegalWriterApp:
             ),
         }
         next_running = {
-            "DraftPrep": (
-                "writing_draft",
-                "running",
-                "AI構造化起案（Legal Memorandum）を執筆中...",
-            ),
-            "MemoStructurer": (
-                "writing_critic",
-                "running",
-                "シニアパートナー視点で敵対的レビュー中...",
-            ),
-            "AdversarialCritic": (
-                "writing_gate",
-                "running",
-                "項目建て・引用URIを機械検証中...",
-            ),
+            "DraftPrep": ("writing_draft", "running", "文書を構成・起案中..."),
+            "MemoStructurer": ("writing_critic", "running", "内容をレビュー中..."),
+            "AdversarialCritic": ("writing_gate", "running", "構成・引用を検証中..."),
         }
         try:
             run_cfg = (
@@ -1138,18 +1114,17 @@ class LegalWriterApp:
                         n_id, n_st, n_lbl = next_running[ev.author]
                         await on_step(n_id, n_st, n_lbl)
                     elif ev.author == "WritingGate":
-                        # Check if looping or rendering next
-                        if "差し戻し" in ev_txt:
+                        if "改訂" in ev_txt or "差し戻し" in ev_txt:
                             await on_step(
                                 "writing_draft",
                                 "running",
-                                "敵対的レビュー指摘を反映して改訂起案中...",
+                                "レビュー指摘を反映して改訂中...",
                             )
                         else:
                             await on_step(
                                 "writing_render",
                                 "running",
-                                "決定論レンダラーで Word (.docx) を生成中...",
+                                "Word (.docx) を生成中...",
                             )
             updated = await self._session_service.get_session(
                 app_name="legal-ai-writer", user_id=user_id, session_id=run_sid

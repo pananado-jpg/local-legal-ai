@@ -1794,22 +1794,38 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                             and adk_gate_st != "clarification"
                             and session_id not in deleted_sessions
                         ):
-                            try:
-                                await _auto_chain_write(list(rec.messages))
-                            except asyncio.CancelledError:
-                                raise
-                            except Exception as w_exc:
-                                logger.exception("Auto-chained Word drafting failed")
-                                w_err = f"Wordメモの自動起案に失敗しました ({type(w_exc).__name__}: {str(w_exc)[:180]})"
+                            if (
+                                adk_gate_st == "escalated_to_human"
+                                and not adk_citations
+                                and len(str(rec.messages[-1].get("text") or "")) < 400
+                            ):
                                 await _emit(
                                     "step_update",
                                     {
-                                        "step": "writing_error",
+                                        "step": "writing_skipped",
                                         "status": "warning",
-                                        "label": w_err,
+                                        "label": "上流調査の一次資料が取得できなかったため、自動Word起案をスキップしました",
                                     },
                                 )
-                                await _emit("error", {"message": w_err})
+                            else:
+                                try:
+                                    await _auto_chain_write(list(rec.messages))
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception as w_exc:
+                                    logger.exception("Auto-chained Word drafting failed")
+                                    w_err = (
+                                        f"Wordメモの自動起案に失敗しました ({type(w_exc).__name__}: {str(w_exc)[:180]})"
+                                    )
+                                    await _emit(
+                                        "step_update",
+                                        {
+                                            "step": "writing_error",
+                                            "status": "warning",
+                                            "label": w_err,
+                                        },
+                                    )
+                                    await _emit("error", {"message": w_err})
                         elif adk_citations:
                             await _emit("viewer_suggest", {"uri": adk_citations[0]["uri"]})
                         await _emit("done", {"ok": True})

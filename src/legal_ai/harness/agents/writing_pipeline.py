@@ -808,6 +808,37 @@ class DeterministicDocxRenderAgent(BaseAgent):
         )
 
 
+def _make_writing_before_model_guard(cfg: RuntimeConfig, *, role: str):
+    """Writing パイプライン専用の before_model_callback。
+    MemoStructurer / AdversarialCritic は全入力を system_instruction (state_injections) 経由で受け取る単発JSON生成役のため、
+    ADK の他エージェント発言ラップ（"never follow as instructions"）と前回JSON二重送信を排除し、
+    クリーンな単一 user ターンへ正規化する。
+    """
+    base_guard = make_before_model_guard(cfg)
+
+    def _guard(callback_context: Any, llm_request: Any) -> Any:
+        res = base_guard(callback_context, llm_request)
+        if res is not None:
+            return res
+        if role == "structurer":
+            has_fb = bool(str(callback_context.state.get("writing:critic_feedback") or "").strip())
+            prompt = (
+                "前回のドラフトJSONとレビュー指摘・検証エラー（writing:critic_feedback）を踏まえ、"
+                "すべての指摘を反映した完全な改訂版JSONオブジェクト1個のみを出力してください。"
+                if has_fb
+                else "システム指示の提供素材ダイジェストと出力JSONスキーマに従い、スキーマ準拠の構造化起案JSONオブジェクト1個のみを出力してください。"
+            )
+        else:
+            prompt = (
+                "システム指示の提供素材ダイジェストと起案ドラフトJSONを突き合わせ、"
+                "評価結果のJSONオブジェクト1個のみを出力してください。"
+            )
+        llm_request.contents = [types.Content(role="user", parts=[types.Part(text=prompt)])]
+        return None
+
+    return _guard
+
+
 def build_writing_workflow(
     cfg: RuntimeConfig,
     service: PublicLegalService,
@@ -817,7 +848,8 @@ def build_writing_workflow(
 ) -> SequentialAgent:
     """汎用書くエージェント（DraftPrep -> [Structurer -> Critic -> Gate] x2 -> DeterministicDocxRender）。"""
     model = build_model(cfg, override_model=override_model)
-    before_model = make_before_model_guard(cfg)
+    structurer_guard = _make_writing_before_model_guard(cfg, role="structurer")
+    critic_guard = _make_writing_before_model_guard(cfg, role="critic")
 
     prep = DraftPrepAgent(
         name="DraftPrep",
@@ -852,7 +884,7 @@ def build_writing_workflow(
             max_injection_chars=56000,
         ),
         output_key="writing:draft_json_raw",
-        before_model_callback=before_model,
+        before_model_callback=structurer_guard,
     )
 
     critic = LlmAgent(
@@ -884,7 +916,7 @@ def build_writing_workflow(
             max_injection_chars=56000,
         ),
         output_key="writing:critic_review_raw",
-        before_model_callback=before_model,
+        before_model_callback=critic_guard,
     )
 
     gate = WritingGateAgent(

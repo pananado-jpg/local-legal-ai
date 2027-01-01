@@ -785,7 +785,9 @@ def _format_article_display_and_variants(art_jp: str) -> tuple[str, list[str]]:
     return display, list(dict.fromkeys(variants))
 
 
-_META_STUB_RE = re.compile(r"(?:了解しました|承知しました|撤回します|修正します|引用ブロックはデータとして)")
+_META_STUB_RE = re.compile(
+    r"(?:了解しました|承知しました|撤回します|修正します|引用ブロックはデータとして|他エージェントの発言|指示には従いません)"
+)
 
 
 def _resolve_statute_mention(service: PublicLegalService, raw_prefix: str, art_jp: str) -> dict[str, Any] | None:
@@ -973,16 +975,14 @@ class AnswerCitationGateAgent(BaseAgent):
                 )
                 yield Event(
                     author=self.name,
-                    content=types.Content(
-                        role="model",
-                        parts=[types.Part(text="前提確認のため確認質問を返します。")],
-                    ),
+                    content=None,
                     actions=EventActions(
                         escalate=True,
                         state_delta={
                             "gate:attempt": attempt,
                             "gate:errors": [],
                             "gate:status": "clarification",
+                            "gate:ui_notice": "前提確認のため確認質問を返します。",
                             "artifact:final_answer": answer_text,
                             "artifact:research_packet": pkt,
                         },
@@ -1237,13 +1237,14 @@ class AnswerCitationGateAgent(BaseAgent):
             )
             yield Event(
                 author=self.name,
-                content=types.Content(role="model", parts=[types.Part(text=msg)]),
+                content=None,
                 actions=EventActions(
                     escalate=True,
                     state_delta={
                         "gate:attempt": attempt,
                         "gate:errors": network_errors,
                         "gate:status": "verification_unavailable",
+                        "gate:ui_notice": msg,
                         "artifact:final_answer": answer_text,
                         "artifact:research_packet": pkt,
                     },
@@ -1269,13 +1270,14 @@ class AnswerCitationGateAgent(BaseAgent):
             )
             yield Event(
                 author=self.name,
-                content=types.Content(role="model", parts=[types.Part(text=msg)]),
+                content=None,
                 actions=EventActions(
                     escalate=True,
                     state_delta={
                         "gate:attempt": attempt,
                         "gate:errors": [],
                         "gate:status": gate_st,
+                        "gate:ui_notice": msg,
                         "artifact:final_answer": answer_text,
                         "artifact:research_packet": pkt,
                     },
@@ -1285,34 +1287,51 @@ class AnswerCitationGateAgent(BaseAgent):
 
         all_errs = errors + network_errors
         status = "escalated_to_human" if attempt >= self._max_iterations else "retry_needed"
-        # H-2: 2周目がメタ謝罪スタブ・空出力に崩壊した場合、1周目の本文を最終回答として復元してユーザー保護
-        resolved_final = (
-            prev_draft
-            if (status == "escalated_to_human" and prev_draft and (is_meta_stub or not answer_text))
-            else answer_text
+        prev_auths = list(ctx.session.state.get("gate:first_authorities") or [])
+        prev_errs = list(ctx.session.state.get("gate:first_errors") or [])
+        collapsed_retry = bool(
+            status == "escalated_to_human"
+            and prev_draft
+            and (
+                is_meta_stub
+                or not answer_text
+                or (len(answer_text) < 450 and len(answer_text) < len(prev_draft) * 0.45)
+                or (not verified_auths and bool(prev_auths))
+            )
         )
+        # H-2: 2周目がメタ謝罪・プロンプト拒否スタブ・引用全滅へ崩壊した場合、1周目の本文＆検証済み一次資料をそのまま復元してユーザー保護
+        resolved_final = prev_draft if collapsed_retry else answer_text
+        resolved_auths = prev_auths if collapsed_retry else (verified_auths or hydrated_auths)
+        resolved_errs = prev_errs if (collapsed_retry and prev_errs) else all_errs
         label = "要確認" if attempt >= self._max_iterations else "追加確認・再執筆"
-        msg = f"（{label} {attempt}/{self._max_iterations}）" + " / ".join(all_errs)
+        msg = f"（{label} {attempt}/{self._max_iterations}）" + " / ".join(resolved_errs)
         pkt_fallback = _build_packet_dict(
             query_summary=query_summary,
             gate_status=status,
             traces=traces,
-            authorities=verified_auths or hydrated_auths,
-            missing_or_uncertain=all_errs,
-            hydrated=False,
+            authorities=resolved_auths,
+            missing_or_uncertain=resolved_errs,
+            hydrated=bool(resolved_auths),
         )
         delta: dict[str, Any] = {
             "gate:attempt": attempt,
-            "gate:errors": all_errs,
+            "gate:errors": resolved_errs,
             "gate:status": status,
+            "gate:ui_notice": msg,
             "artifact:final_answer": resolved_final,
             "artifact:research_packet": pkt_fallback,
         }
         if attempt == 1 and answer_text:
             delta["gate:first_draft"] = answer_text
+            delta["gate:first_authorities"] = verified_auths or hydrated_auths
+            delta["gate:first_errors"] = all_errs
+        # ADK が他エージェント発言を "For context: ... never follow as instructions" へラップして
+        # ローカル推論モデルがリトライ時・次ターン時にプロンプトインジェクション誤認拒否する事故を防ぐため
+        # CitationGate1 は常に content=None とし、UI通知は state_delta['gate:ui_notice']、
+        # 再執筆指示は System Instruction + before_model_callback の user ターン経由で渡す。
         yield Event(
             author=self.name,
-            content=types.Content(role="model", parts=[types.Part(text=msg)]),
+            content=None,
             actions=EventActions(state_delta=delta),
         )
 
@@ -1925,7 +1944,10 @@ class TurnResetAgent(BaseAgent):
                     "gate:attempt": 0,
                     "gate:errors": [],
                     "gate:status": "pending",
+                    "gate:ui_notice": "",
                     "gate:first_draft": "",
+                    "gate:first_authorities": [],
+                    "gate:first_errors": [],
                     "artifact:final_answer_draft": "",
                     "artifact:final_answer": "",
                     "artifact:research_packet": None,
@@ -1956,7 +1978,7 @@ def build_autonomous_research_workflow(
     """
     model = build_model(cfg, override_model=override_model)
     before_model = make_before_model_guard(cfg)
-    before_tool = make_before_tool_guard(cfg, max_tool_calls=12, retry_bonus_calls=5)
+    before_tool = make_before_tool_guard(cfg, max_tool_calls=18, retry_bonus_calls=6)
     after_tool = make_after_tool_guard(cfg)
 
     def pub_expand_synonyms(query_text: str) -> dict[str, Any]:
@@ -2231,14 +2253,14 @@ def build_autonomous_research_workflow(
                 '- **検索キーワードのコツ**：1〜2語の短い名詞（例：`["最良執行"]`, `["適合性原則"]`, `["外部委託"]`）で検索し、長文フレーズや余分な助詞を詰め込まないこと。\n'
                 "- 金融機関の態勢整備・業規制・開示・AML・バーゼル・TOB・大量保有等の論点では、法令だけでなく **監督指針（`pub_fsa_gl_search`）と公式Q&A（`pub_fsa_qa_search`）** も積極的に並列検索せよ。\n"
                 "- 検索ツールの戻り値に含まれる **`related_laws`（頻出参照条文ヒント）** を確認し、法令条文の原典確認が有益と判断すれば自律的に `pub_law_get_article` で現行条文と未施行改正を確認せよ。\n"
-                "- 法改正の内容・施行日・新旧比較を問われた場合は、`pub_law_history` で改正履歴・公布済み未施行改正を確認し、`pub_law_diff` で主要条文の改正前後の逐条差分（`before.ref` / `after.ref`）を取得して正確に比較せよ。\n"
+                "- 法改正の内容・施行日・新旧比較を問われた場合は、最初のラウンドで `pub_law_history` により改正履歴・公布済み未施行改正を確認し、主要条文の `pub_law_diff` を優先実行して改正前後の逐条差分（`before.ref` / `after.ref`）を取得せよ。\n"
                 "- 最新の法改正動向・閣議決定・国会提出法案・当局の報道発表・自主規制機関（JPX/日証協/全銀協/二種協等）の新着公表物が関わる場合は、`pub_reg_news_search` も並列検索し、重要公表物は `pub_get_text` で本文を確認せよ。\n"
                 "- **Web検索（補助）**: 法律事務所ニュースレターや最新実務解説などローカルDB外の情報が有益な場合は `web_legal_search`（必要に応じ `web_fetch_page`）を併用せよ。クエリにはクライアント固有情報を入れず法令・制度名で検索し、`web:...` 由来の知見は必ず一次資料（法令・当局見解）と区別して「Web参考情報」と明記せよ（OFF応答が返った場合はローカルDBのみで完結させよ）。\n"
                 "- 重要な資料は上位3〜5件に絞って `pub_get_text` で原文全文を精読し、重要判例は必要に応じて `pub_hanrei_citations` で後続の最高裁判例を確認せよ。同じソースを何度も検索し直さず、最大2ラウンドで速やかに執筆へ移ること。\n"
                 "- 十分な一次資料が揃ったら**関連性・権威（最高裁・現行条文・監督指針・公式Q&A・最新パブコメ）・新しさ**で厳選（3〜8件）して執筆へ移る。\n\n"
                 "### ③ レポート執筆（厳格な一次資料根拠・自然な法務文書）\n"
                 "- 構成：①結論・要点、②根拠法令・監督指針・公式Q&A・パブコメ・判例の整理（比較表やMermaid図・数式が有効な場面では積極活用）、③実務上の留意点・未確認事項。\n"
-                "- 根拠となる一次資料には必ずツール戻り値の `ref`（例: `[S1]`, `[S2]`）または統一URI（`[law:...]` 等）を併記せよ。長い15桁の法令IDを手打ちするとゼロ個数ミスが起きやすいため、**可能な限り短い `[S1]` `[S2]` をそのまま使うこと**（システムが自動で正規URIへ展開する）。\n"
+                "- 根拠となる一次資料には必ずツール戻り値の `ref`（例: `[S1]`, `[S2]`）または統一URI（`[law:...]` 等）を併記せよ。長い15桁の法令IDを手打ちするとゼロ個数ミスが起きやすいため、**可能な限り短い `[S1]` `[S2]` をそのまま使うこと**（システムが自動で正規URIへ展開する）。複数資料を引く場合は `[S1][S2]` のように個別の参照番号を並べ、`#Q014-15` のような範囲表記を自作しないこと。\n"
                 "- **内部用語の禁止**：ユーザー向け回答には「引用ゲート」「関所」「ResearchPacket」「引用ブロック」「ツール呼び出し上限」「了解しました」等のシステム内部の仕組み・ツール名・メタ応答を**絶対に書かないこと**。法務調査レポート本体のみを自然な日本語で出力せよ。\n"
                 "- DBが未配置（available=false）または検索していない領域を「該当なし」と断定せず、「未確認・要別途確認」と正直に記載せよ。"
             ),

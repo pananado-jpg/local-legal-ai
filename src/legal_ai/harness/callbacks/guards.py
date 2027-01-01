@@ -10,16 +10,34 @@ from google.adk.models.llm_request import LlmRequest
 from google.adk.models.llm_response import LlmResponse
 from google.adk.tools.base_tool import BaseTool
 from google.adk.tools.tool_context import ToolContext
+from google.genai import types
 
 from legal_ai.config import RuntimeConfig
 from legal_ai.harness.model_factory import assert_local_only_if_required
 
+_RETRY_USER_PROMPT = (
+    "前回の調査ドラフトに対する引用確認の指摘事項（システム指示の『引用検証からの再執筆指示』）をすべて解消してください。"
+    "不足条文や根拠資料がある場合は追加のツール呼び出しで取得し、前回の調査内容を活かした完全な最終法務調査レポート全文を最初から最後まで清書して出力してください。"
+)
+
 
 def make_before_model_guard(cfg: RuntimeConfig):
-    """本番ローカルモードで外部LLM通信が設定ミスで発生しないよう呼び出し直前に物理検査する。"""
+    """本番ローカルモードで外部LLM通信が設定ミスで発生しないよう呼び出し直前に物理検査する。
+    あわせて、引用チェック差し戻し（retry_needed）時に ADK 他エージェント発言の抗インジェクション柵を回避しつつ
+    Mistral/vLLM 互換の user 末尾ターンを明示付与する。
+    """
 
     def _before_model(callback_context: CallbackContext, llm_request: LlmRequest) -> LlmResponse | None:
         assert_local_only_if_required(cfg)
+        if callback_context.state.get("gate:status") == "retry_needed":
+            contents = llm_request.contents
+            if not contents or contents[-1].role != "user":
+                contents.append(
+                    types.Content(
+                        role="user",
+                        parts=[types.Part(text=_RETRY_USER_PROMPT)],
+                    )
+                )
         return None
 
     return _before_model
@@ -187,6 +205,10 @@ def _record_tool_evidence(
     ):
         traces: list[dict[str, Any]] = list(tool_context.state.get("research:search_traces") or [])
         q_list = [str(v) for k, v in (args or {}).items() if k in ("keywords", "law_id", "article") and v]
+        if tool.name == "web_legal_search":
+            sq = str(resp.get("screened_query") or "").strip()
+            if sq:
+                q_list = [sq]
         hits_total = int(resp.get("total", 1 if resp.get("found") else 0))
         traces.append(
             {

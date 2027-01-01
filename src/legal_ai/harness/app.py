@@ -278,6 +278,25 @@ class LegalAiApp:
                 }
                 if author == "CitationGate1" and "再執筆" in short_note:
                     yield {"type": "answer_reset"}
+            elif author == "CitationGate1":
+                s_delta = getattr(getattr(event, "actions", None), "state_delta", None) or {}
+                ui_notice = str(s_delta.get("gate:ui_notice") or "").strip()
+                if ui_notice:
+                    events_trace.append({"author": author, "text": ui_notice[:300]})
+                    short_note = ui_notice.splitlines()[0][:90]
+                    step_status = (
+                        "warning"
+                        if ("再執筆" in short_note or "要確認" in short_note or "通信エラー" in short_note)
+                        else "done"
+                    )
+                    yield {
+                        "type": "step",
+                        "step": f"{author}_{tool_round}",
+                        "status": step_status,
+                        "label": f"{base_label}：{short_note}",
+                    }
+                    if "再執筆" in short_note:
+                        yield {"type": "answer_reset"}
 
         updated = await self.session_service.get_session(
             app_name="legal-ai-runtime", user_id=user_id, session_id=session_id

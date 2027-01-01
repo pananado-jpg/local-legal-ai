@@ -109,7 +109,9 @@ class HanreiAdapter:
             filter_where.append('(c.level = ? OR instr(replace(c.name, " ", ""), ?))')
             filter_args.extend([clean_court, squash(clean_court)])
         if collection:
-            filter_where.append("d.hanrei_id IN (SELECT hanrei_id FROM collection WHERE name = ?)")
+            filter_where.append(
+                "d.hanrei_id IN (SELECT hanrei_id FROM collection WHERE name = ?)"
+            )
             filter_args.append(sanitize_text_input(collection))
         if law_id:
             clean_lid = sanitize_text_input(law_id)
@@ -120,7 +122,9 @@ class HanreiAdapter:
                 )
                 filter_args.extend([clean_lid, art_jp, f"{art_jp}の%"])
             else:
-                filter_where.append("d.hanrei_id IN (SELECT hanrei_id FROM statute_ref WHERE law_id = ?)")
+                filter_where.append(
+                    "d.hanrei_id IN (SELECT hanrei_id FROM statute_ref WHERE law_id = ?)"
+                )
                 filter_args.append(clean_lid)
         if date_from:
             filter_where.append("d.decided_on >= ?")
@@ -132,7 +136,11 @@ class HanreiAdapter:
         order_sql = (
             "d.decided_on ASC"
             if sort == "oldest"
-            else ("d.decided_on DESC" if sort == "newest" else '(c.level = "最高裁") DESC, d.decided_on DESC')
+            else (
+                "d.decided_on DESC"
+                if sort == "newest"
+                else '(c.level = "最高裁") DESC, d.decided_on DESC'
+            )
         )
         match_mode = "and"
         with self._connect() as con:
@@ -150,14 +158,19 @@ class HanreiAdapter:
 
             where = list(kw_clauses) + filter_where
             args: list[Any] = list(kw_args) + filter_args
-            q_from = " FROM decision d JOIN court c USING (court_id) WHERE " + (" AND ".join(where) or "1")
+            q_from = " FROM decision d JOIN court c USING (court_id) WHERE " + (
+                " AND ".join(where) or "1"
+            )
 
             sel_extra = ", d.division, d.case_type" if has_v03 else ""
             total = con.execute("SELECT count(*)" + q_from, args).fetchone()[0]
             if total == 0 and len(kw_clauses) >= 2:
                 where_or = ["(" + " OR ".join(kw_clauses) + ")"] + filter_where
                 args_or = list(kw_args) + filter_args
-                q_from_or = " FROM decision d JOIN court c USING (court_id) WHERE " + " AND ".join(where_or)
+                q_from_or = (
+                    " FROM decision d JOIN court c USING (court_id) WHERE "
+                    + " AND ".join(where_or)
+                )
                 t_or = con.execute("SELECT count(*)" + q_from_or, args_or).fetchone()[0]
                 if t_or > 0:
                     q_from = q_from_or
@@ -194,8 +207,12 @@ class HanreiAdapter:
                         (hid,),
                     ).fetchone()
 
-                best_uri = f"hanrei:{hid}#{best_para['seq']}" if best_para else f"hanrei:{hid}"
-                snippet = (hn["text"][:180] if hn else "") or (best_para["text"][:180] if best_para else "")
+                best_uri = (
+                    f"hanrei:{hid}#{best_para['seq']}" if best_para else f"hanrei:{hid}"
+                )
+                snippet = (hn["text"][:180] if hn else "") or (
+                    best_para["text"][:180] if best_para else ""
+                )
                 div_code = r["division"] if has_v03 else None
                 items.append(
                     {
@@ -205,11 +222,15 @@ class HanreiAdapter:
                         "source_type": "hanrei",
                         "title": f"{r['short_name']} {r['title'] or ''}".strip(),
                         "court_level": r["level"],
-                        "division": DIVISION_LABELS.get(div_code, div_code) if div_code else None,
+                        "division": DIVISION_LABELS.get(div_code, div_code)
+                        if div_code
+                        else None,
                         "case_type": r["case_type"] if has_v03 else None,
                         "date": r["decided_on"],
                         "result": r["result"],
-                        "page_ref": f"p{best_para['page_from']}" if best_para and best_para["page_from"] else None,
+                        "page_ref": f"p{best_para['page_from']}"
+                        if best_para and best_para["page_from"]
+                        else None,
                         "snippet": snippet,
                     }
                 )
@@ -251,7 +272,9 @@ class HanreiAdapter:
                 "coverage_note": cov_note,
             }
 
-    def _get_doc_meta(self, con: sqlite3.Connection, hanrei_id: str, page_from: int | None = None) -> dict[str, Any]:
+    def _get_doc_meta(
+        self, con: sqlite3.Connection, hanrei_id: str, page_from: int | None = None
+    ) -> dict[str, Any]:
         meta: dict[str, Any] = {}
         try:
             sf = con.execute(
@@ -297,7 +320,9 @@ class HanreiAdapter:
             pass
         return meta
 
-    def get_text(self, hanrei_id: str, para_seq: int | None = None, window: int = 1) -> dict[str, Any]:
+    def get_text(
+        self, hanrei_id: str, para_seq: int | None = None, window: int = 1
+    ) -> dict[str, Any]:
         if not self.available:
             return {
                 "found": False,
@@ -320,7 +345,9 @@ class HanreiAdapter:
                     "error_kind": "not_found",
                 }
 
-            div_label = DIVISION_LABELS.get(d["division"], d["division"]) if has_v03 else None
+            div_label = (
+                DIVISION_LABELS.get(d["division"], d["division"]) if has_v03 else None
+            )
             base_meta = {
                 "court_name": d["court_name"],
                 "court_level": d["level"],
@@ -342,7 +369,11 @@ class HanreiAdapter:
                     (hanrei_id,),
                 ).fetchall()
                 body = "\n\n".join(
-                    hns + [f"[¶{p['seq']} {p['section']} p{p['page_from']}]\n{p['text']}" for p in paras]
+                    hns
+                    + [
+                        f"[¶{p['seq']} {p['section']} p{p['page_from']}]\n{p['text']}"
+                        for p in paras
+                    ]
                 )
                 return {
                     "found": True,
@@ -361,7 +392,9 @@ class HanreiAdapter:
                 (hanrei_id, para_seq),
             ).fetchone()
             if not target:
-                mx = con.execute("SELECT max(seq) FROM paragraph WHERE hanrei_id = ?", (hanrei_id,)).fetchone()[0]
+                mx = con.execute(
+                    "SELECT max(seq) FROM paragraph WHERE hanrei_id = ?", (hanrei_id,)
+                ).fetchone()[0]
                 return {
                     "found": False,
                     "error": f"paragraph_{para_seq}_not_found (max_seq={mx})",
@@ -371,9 +404,14 @@ class HanreiAdapter:
                 "SELECT seq, section, page_from, text FROM paragraph WHERE hanrei_id = ? AND seq BETWEEN ? AND ? ORDER BY seq",
                 (hanrei_id, max(1, para_seq - window), para_seq + window),
             ).fetchall()
-            full_text = "\n\n".join(f"[¶{p['seq']} {p['section']} p{p['page_from']}]\n{p['text']}" for p in ctx)
+            full_text = "\n\n".join(
+                f"[¶{p['seq']} {p['section']} p{p['page_from']}]\n{p['text']}"
+                for p in ctx
+            )
             p_ref = f"p{target['page_from']}" + (
-                f"-{target['page_to']}" if target["page_to"] and target["page_to"] != target["page_from"] else ""
+                f"-{target['page_to']}"
+                if target["page_to"] and target["page_to"] != target["page_from"]
+                else ""
             )
             return {
                 "found": True,
@@ -410,7 +448,9 @@ class HanreiAdapter:
                     (hanrei_id, max_items),
                 )
             ]
-            lower = con.execute("SELECT * FROM lower_decision WHERE hanrei_id = ?", (hanrei_id,)).fetchone()
+            lower = con.execute(
+                "SELECT * FROM lower_decision WHERE hanrei_id = ?", (hanrei_id,)
+            ).fetchone()
             upper = [
                 dict(r)
                 for r in con.execute(

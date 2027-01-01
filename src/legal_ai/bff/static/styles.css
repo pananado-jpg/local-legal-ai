@@ -778,6 +778,9 @@ html, body {
   column-gap: 8px;
   align-items: baseline;
 }
+.law-blk.law-kind-paragraph.has-num {
+  grid-template-columns: minmax(2.5em, auto) 1fr;
+}
 .law-blk.law-kind-paragraph {
   margin-top: 12px;
 }

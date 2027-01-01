@@ -30,7 +30,9 @@ class SkillLoader:
         path = self.skills_dir / f"{skill_id}.md"
         if not path.exists():
             if required:
-                raise FileNotFoundError(f"Required skill file missing: {path} (skills_dir={self.skills_dir})")
+                raise FileNotFoundError(
+                    f"Required skill file missing: {path} (skills_dir={self.skills_dir})"
+                )
             return {}, ""
         parsed = _split_frontmatter(path.read_text(encoding="utf-8"))
         self._cache[skill_id] = parsed
@@ -84,10 +86,16 @@ class SkillLoader:
             for label, key in state_injections or []:
                 val = ctx.state.get(key)
                 if val is not None and val != "" and val != []:
-                    rendered = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False, indent=2)
+                    rendered = (
+                        val
+                        if isinstance(val, str)
+                        else json.dumps(val, ensure_ascii=False, indent=2)
+                    )
                     if len(rendered) > 14000:
                         rendered = rendered[:14000] + "\n... (truncated)"
-                    extra_blocks.append(f"## {label} (`state['{key}']`)\n```json\n{rendered}\n```")
+                    extra_blocks.append(
+                        f"## {label} (`state['{key}']`)\n```json\n{rendered}\n```"
+                    )
             appendix = role_appendix
             if extra_blocks:
                 appendix = (appendix + "\n\n" + "\n\n".join(extra_blocks)).strip()

@@ -84,9 +84,15 @@ def normalize_article_filter(article: str | None) -> str | None:
     return "の".join(parts) if parts else None
 
 
-def expand_word_variants(word: str, synonyms: Any | None = None, use_synonyms: bool = True) -> list[str]:
+def expand_word_variants(
+    word: str, synonyms: Any | None = None, use_synonyms: bool = True
+) -> list[str]:
     """Expand a single keyword via synonyms + 「の」 particle variation."""
-    ex = synonyms.expand_term(word)["expanded"] if (use_synonyms and synonyms is not None) else [word]
+    ex = (
+        synonyms.expand_term(word)["expanded"]
+        if (use_synonyms and synonyms is not None)
+        else [word]
+    )
     variants: list[str] = []
     for x in ex:
         sq = squash(x)
@@ -102,7 +108,12 @@ def expand_word_variants(word: str, synonyms: Any | None = None, use_synonyms: b
 
 def escape_like(s: str) -> str:
     """Escape SQLite LIKE wildcards (%, _, \\) for use with ESCAPE '\\'."""
-    return sanitize_text_input(s).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return (
+        sanitize_text_input(s)
+        .replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
 
 
 def safe_external_url(url: str | None) -> str | None:

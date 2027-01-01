@@ -1894,18 +1894,32 @@ function renderViewer(payload) {
          </div>`
       : "";
     const blocks = Array.isArray(data.structured_blocks) ? data.structured_blocks : [];
+    const totalParas = Number(data.paragraph_count || blocks.filter((b) => b.kind === "paragraph").length || 0);
+    const hasMultiParas = totalParas >= 2;
     let lawBodyHtml = "";
     if (blocks.length) {
       const headParts = [];
       if (data.caption) headParts.push(`<span class="law-caption">${escapeHtml(data.caption)}</span>`);
       if (data.title) headParts.push(`<span class="law-art-num">${escapeHtml(data.title)}</span>`);
       const headHtml = headParts.length ? `<div class="law-art-head">${headParts.join(" ")}</div>` : "";
+      let paraIdx = 0;
       const rowsHtml = blocks
         .map((blk) => {
           const depth = Math.min(Math.max(Number(blk.depth || 0), 0), 5);
           const kind = String(blk.kind || "paragraph").replace(/[^a-z0-9_-]/gi, "");
-          const num = String(blk.num || "").trim();
+          let num = String(blk.num || "").trim();
           const txt = String(blk.text || "");
+          if (kind === "paragraph") {
+            paraIdx += 1;
+            if (hasMultiParas) {
+              const rawNum = (num || String(data.paragraph || paraIdx)).replace(/[０-９]/g, (c) =>
+                String.fromCharCode(c.charCodeAt(0) - 0xfee0)
+              );
+              num = `${rawNum}項`;
+            } else {
+              num = "";
+            }
+          }
           if (kind === "table") {
             return `<div class="law-blk law-kind-table law-d-${depth}"><pre class="law-table-pre">${escapeHtml(txt)}</pre></div>`;
           }

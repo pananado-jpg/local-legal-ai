@@ -787,6 +787,7 @@ class EgovLawClient:
             "caption": art["caption"],
             "title": art["title"],
             "full_text": text,
+            "paragraph_count": len(art.get("paragraphs") or {}),
             "structured_blocks": structured_blocks,
             "upcoming_amendments": upcoming if include_unenforced else [],
         }

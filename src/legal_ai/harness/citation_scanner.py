@@ -351,6 +351,44 @@ def _resolve_law_name_boundary_safe(service: PublicLegalService, raw_prefix: str
     return None
 
 
+_GENERIC_STATUTE_CLASS_NOUNS = frozenset(
+    {
+        "",
+        "法令",
+        "法律",
+        "政令",
+        "省令",
+        "府令",
+        "内閣府令",
+        "施行令",
+        "施行規則",
+        "規則",
+        "条例",
+        "命令",
+        "法",
+        "令",
+        "旧法",
+        "新法",
+        "改正法",
+        "現行法",
+        "関係法令",
+        "関連法令",
+    }
+)
+
+
+def _strip_statute_clause_modifiers(raw_label: str) -> str:
+    """Strip leading Japanese clause/verb/hiragana modifiers (e.g. 'して政令' -> '政令', '現行の施行令' -> '施行令')."""
+    s = re.sub(
+        r"^(?:なお|また|ただし|しかし|すなわち|したがって|よって|例えば|本件|当該|現行の?|改正後の?|改正前の?|改正|旧|新|および|及び|並びに|または|又は|あるいは|において|について|における|による|により|に基づき|基づく|に係る|に関する|規定する|改正する|定める|定めた|される|された|する|した|に|の|より|から|まで)+",
+        "",
+        (raw_label or "").strip(),
+    )
+    # Leading hiragana fragments (e.g. 'して政令', 'となる内閣府令') are grammatical particles/verbs, never part of a fake statute name
+    s = re.sub(r"^[ぁ-ん]+", "", s)
+    return s.strip()
+
+
 def _extract_law_mentions_in_span(
     service: PublicLegalService, span_text: str
 ) -> list[tuple[int, dict[str, Any] | None, str]]:
@@ -365,13 +403,8 @@ def _extract_law_mentions_in_span(
             found.append((m.end(), res, str(res.get("title") or raw)))
         else:
             # 境界分割した末尾の候補語が未登録法令名（例: 架空金融統制法 / デジタル資産管理法施行規則 / ドイツ民法）か判定
-            parts = re.split(r"[はがをでとやもへ、。・「」『』（）\(\)\[\]\|/,:;\s]", raw)
-            cand = (parts[-1] if parts else raw).strip()
-            cand = re.sub(
-                r"^(?:なお|また|ただし|しかし|すなわち|したがって|よって|例えば|本件|当該|現行の?|改正後の?|改正前の?|改正|旧|新|および|及び|並びに|または|又は|あるいは|において|について|における|による|により|に基づき|基づく|に係る|に関する|規定する|改正する|定める|定めた|される|された|する|した|に|の|より|から|まで)+",
-                "",
-                cand,
-            )
+            parts = re.split(r"[はがをにでとやもへ、。・「」『』（）\(\)\[\]\|/,:;\s]", raw)
+            cand = _strip_statute_clause_modifiers(parts[-1] if parts else raw)
             if (
                 cand
                 and len(cand) >= 3
@@ -379,26 +412,7 @@ def _extract_law_mentions_in_span(
                 and not _SUBORDINATE_PRONOUN_RE.search(cand)
                 and not cand.endswith(_NON_STATUTE_SUFFIXES)
                 and not any(cand.endswith(w) for w in _NON_STATUTE_DOC_WORDS)
-                and cand
-                not in {
-                    "法令",
-                    "法律",
-                    "政令",
-                    "省令",
-                    "府令",
-                    "内閣府令",
-                    "施行令",
-                    "施行規則",
-                    "規則",
-                    "条例",
-                    "命令",
-                    "旧法",
-                    "新法",
-                    "改正法",
-                    "現行法",
-                    "関係法令",
-                    "関連法令",
-                }
+                and cand not in _GENERIC_STATUTE_CLASS_NOUNS
             ):
                 found.append((m.end(), None, cand))
     return found
@@ -597,28 +611,8 @@ def _scan_statute_article_citations(service: PublicLegalService, text: str) -> l
                     r"[はがをにでとやもへ、。・「」『』（）\(\)\[\]\|/,:;\s]",
                     raw_pref,
                 )
-                unres_label = (parts[-1] if parts else raw_pref).strip()
-                unres_label = re.sub(
-                    r"^(?:なお|また|ただし|しかし|すなわち|したがって|よって|例えば|本件|当該|現行の?|改正後の?|改正前の?|改正|旧|新|および|及び|並びに|または|又は|あるいは|において|について|における|による|により|に基づき|基づく|に係る|に関する|規定する|改正する|定める|定めた|される|された|する|した|に|の|より|から|まで)+",
-                    "",
-                    unres_label,
-                )
-                if unres_label in {
-                    "",
-                    "法令",
-                    "法律",
-                    "政令",
-                    "省令",
-                    "府令",
-                    "内閣府令",
-                    "施行令",
-                    "施行規則",
-                    "規則",
-                    "条例",
-                    "命令",
-                    "法",
-                    "令",
-                }:
+                unres_label = _strip_statute_clause_modifiers(parts[-1] if parts else raw_pref)
+                if unres_label in _GENERIC_STATUTE_CLASS_NOUNS:
                     # 「改正する政令第7条」「現行の施行令第7条」等は架空法令名ではなく文脈依存の一般語として扱う
                     if unres_label in ("政令", "施行令", "令"):
                         pronoun_hit = "令"

@@ -783,9 +783,11 @@ function appendMessageElement(msg, opts = {}) {
     const roleLabelHtml =
       msg.mode === "writing"
         ? `${ico("doc", "ico-xs")}<span>文書起案</span>`
-        : msg.mode === "adk"
-          ? `${ico("agent", "ico-xs")}<span>AI調査</span>`
-          : `${ico("flash", "ico-xs")}<span>高速調査</span>`;
+        : msg.mode === "adk" && msg.gate_status === "chat"
+          ? `${ico("agent", "ico-xs")}<span>AI対話</span>`
+          : msg.mode === "adk"
+            ? `${ico("agent", "ico-xs")}<span>AI調査</span>`
+            : `${ico("flash", "ico-xs")}<span>高速調査</span>`;
     let draftCardHtml = "";
     if (msg.draft) {
       const d = msg.draft;

@@ -19,6 +19,7 @@ from legal_ai.harness.citation_scanner import (
     _ANY_ARTICLE_RE,
     _COURT_CASE_RE,
     _FSA_CLAIM_RE,
+    _GENERIC_STATUTE_CLASS_NOUNS,
     _IGNORED_SCHEMES,
     _META_STUB_RE,
     _STATUTE_ARTICLE_RE,
@@ -33,6 +34,7 @@ from legal_ai.harness.citation_scanner import (
     _normalize_for_legal_scan,
     _resolve_law_name_boundary_safe,
     _scan_statute_article_citations,
+    _strip_statute_clause_modifiers,
 )
 from legal_ai.harness.statute_extractor import extract_statute_mentions_via_local_llm
 from legal_ai.mcp_gateway.egov_client import normalize_article_key
@@ -338,16 +340,29 @@ class AnswerCitationGateAgent(BaseAgent):
                                 }
                             )
                         else:
-                            items_to_verify.append(
-                                {
-                                    "status": "unresolved_law",
-                                    "law_id": None,
-                                    "law_title": raw_ln,
-                                    "art_norm": art_norm,
-                                    "art_disp": art_disp,
-                                    "raw_span": raw_span,
-                                }
-                            )
+                            norm_ln = _strip_statute_clause_modifiers(raw_ln)
+                            if norm_ln in _GENERIC_STATUTE_CLASS_NOUNS:
+                                items_to_verify.append(
+                                    {
+                                        "status": "unattributed",
+                                        "law_id": None,
+                                        "law_title": norm_ln,
+                                        "art_norm": art_norm,
+                                        "art_disp": art_disp,
+                                        "raw_span": raw_span,
+                                    }
+                                )
+                            else:
+                                items_to_verify.append(
+                                    {
+                                        "status": "unresolved_law",
+                                        "law_id": None,
+                                        "law_title": raw_ln,
+                                        "art_norm": art_norm,
+                                        "art_disp": art_disp,
+                                        "raw_span": raw_span,
+                                    }
+                                )
                     # H1: LLM抽出が空([])や一部取りこぼしを返しても、決定論スキャンが見つけた条文は絶対に素通ししない
                     for ci in context_items:
                         if ci["art_norm"] not in llm_covered_arts:
@@ -355,6 +370,57 @@ class AnswerCitationGateAgent(BaseAgent):
 
             if not used_llm_extractor:
                 items_to_verify.extend(context_items)
+
+            # Build verified law_id -> title map for statutory-class matching (e.g. '政令第7条' -> verified 金融商品取引法施行令#7)
+            verified_law_titles: dict[str, str] = {}
+            for lid in verified_law_ids:
+                r_law = self._service.egov.resolve(lid)
+                if r_law.get("found") and r_law.get("title"):
+                    verified_law_titles[lid] = str(r_law["title"])
+
+            def _matches_verified_law_class(lt: str, art_n: str) -> bool:
+                cands: list[str] = []
+                if not lt:
+                    if len(verified_law_ids) == 1:
+                        cands = list(verified_law_ids)
+                elif lt in ("政令", "施行令", "令", "同令", "本令"):
+                    cands = [lid for lid, t in verified_law_titles.items() if t.endswith(("施行令", "政令"))]
+                elif lt in (
+                    "内閣府令",
+                    "府令",
+                    "省令",
+                    "施行規則",
+                    "規則",
+                    "同府令",
+                    "本府令",
+                    "同規則",
+                    "本規則",
+                ):
+                    cands = [
+                        lid
+                        for lid, t in verified_law_titles.items()
+                        if t.endswith(("施行規則", "内閣府令", "府令", "省令", "規則", "施行細則"))
+                    ]
+                elif lt in ("法律", "法令", "法", "同法", "本法", "当該法"):
+                    cands = [
+                        lid
+                        for lid, t in verified_law_titles.items()
+                        if t.endswith(("法", "法律"))
+                        and not t.endswith(
+                            (
+                                "施行令",
+                                "政令",
+                                "施行規則",
+                                "内閣府令",
+                                "府令",
+                                "省令",
+                                "規則",
+                            )
+                        )
+                    ]
+                return len(cands) == 1 and (
+                    (cands[0], art_n) in verified_law_articles or (cands[0], art_n) in network_law_pairs
+                )
 
             checked_mentions: set[tuple[str, str, str]] = set()
             for item in items_to_verify:
@@ -389,15 +455,13 @@ class AnswerCitationGateAgent(BaseAgent):
                         f"未確認法令引用: 「{law_title}{art_disp}」は法令名簿および取得済み一次資料のいずれでも確認できません。実在する法令・取得済み一次資料のみ記載してください。"
                     )
                 else:
-                    # 帰属先不明の単独「第X条」／先行法令なしの「同法第X条」「同法施行規則第X条」 (R2-1, R2-2, R3-#1)
+                    # 帰属先不明の単独「第X条」／先行法令なしの「同法第X条」「政令第X条」等 (R2-1, R2-2, R3-#1)
                     key = ("unattributed", law_title, art_norm)
                     if key in checked_mentions:
                         continue
                     checked_mentions.add(key)
-                    if not law_title and len(verified_law_ids) == 1:
-                        only_lid = next(iter(verified_law_ids))
-                        if (only_lid, art_norm) in verified_law_articles:
-                            continue
+                    if _matches_verified_law_class(law_title, art_norm):
+                        continue
                     errors.append(
                         f"帰属先不明の条文引用: 「{law_title}{art_disp}」は該当法令が特定・検証できません。法令名と取得済み一次資料URIを明記してください。"
                     )

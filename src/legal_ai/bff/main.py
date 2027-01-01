@@ -45,7 +45,9 @@ _CSP_HEADER = (
 
 class QuickSearchRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=4000)
-    sources: list[str] = Field(default_factory=lambda: ["law", "fsa_gl", "fsa_qa", "fsa_pc", "hanrei"])
+    sources: list[str] = Field(
+        default_factory=lambda: ["law", "fsa_gl", "fsa_qa", "fsa_pc", "hanrei"]
+    )
     category: str | None = None
     outcome_tag: str | None = None
     date_from: str | None = None
@@ -104,7 +106,9 @@ def _is_same_origin(origin: str, host: str) -> bool:
     return o_host in loopbacks and h_host in loopbacks and o_port == h_port
 
 
-def _extract_law_candidates_from_query(query: str, service: PublicLegalService) -> list[dict[str, Any]]:
+def _extract_law_candidates_from_query(
+    query: str, service: PublicLegalService
+) -> list[dict[str, Any]]:
     """相談文の中から法令名・条番号候補（例: 金商法38条, 銀行法12条の2, 民法709条）を自動検出する。"""
     found: list[dict[str, Any]] = []
     seen: set[tuple[str, str | None]] = set()
@@ -131,7 +135,9 @@ def _extract_law_candidates_from_query(query: str, service: PublicLegalService) 
     return found[:4]
 
 
-def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | None = None) -> FastAPI:
+def create_app(
+    cfg: RuntimeConfig | None = None, service: PublicLegalService | None = None
+) -> FastAPI:
     runtime_cfg = cfg or load_config()
     svc = service or PublicLegalService(runtime_cfg)
     sessions: dict[str, SessionRecord] = {}
@@ -142,7 +148,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
     adk_app_holder: dict[str, Any] = {"instance": None, "model_key": None}
     adk_init_lock = asyncio.Lock()
 
-    allowed_hosts = {h.strip().lower() for h in runtime_cfg.server.allowed_hosts if h.strip()}
+    allowed_hosts = {
+        h.strip().lower() for h in runtime_cfg.server.allowed_hosts if h.strip()
+    }
     api_token = runtime_cfg.server.api_token
 
     session_db_path = runtime_cfg.resolve_path(runtime_cfg.paths.session_db)
@@ -224,7 +232,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             deleted_sessions.add(session_id)
             sessions.pop(session_id, None)
             with _connect_session_db() as con:
-                con.execute("DELETE FROM ui_sessions WHERE session_id = ?", (session_id,))
+                con.execute(
+                    "DELETE FROM ui_sessions WHERE session_id = ?", (session_id,)
+                )
                 con.commit()
                 con.execute("PRAGMA wal_checkpoint(TRUNCATE);")
             svc.purge_session_audit(session_id)
@@ -241,7 +251,11 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         # N-1: Strict Host allowlist blocks DNS rebinding on ALL HTTP methods
         host_header = request.headers.get("host", "")
         host_only = _extract_host_only(host_header)
-        if allowed_hosts and "*" not in allowed_hosts and host_only not in allowed_hosts:
+        if (
+            allowed_hosts
+            and "*" not in allowed_hosts
+            and host_only not in allowed_hosts
+        ):
             return JSONResponse({"detail": "untrusted_host"}, status_code=403)
 
         # Optional Bearer/Header/HttpOnly-Cookie token guard when exposed beyond localhost (H-D)
@@ -263,10 +277,16 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
 
         # C-5: Block cross-origin mutating requests
         origin = request.headers.get("origin")
-        if origin and request.method in _MUTATING_METHODS and not _is_same_origin(origin, host_header):
+        if (
+            origin
+            and request.method in _MUTATING_METHODS
+            and not _is_same_origin(origin, host_header)
+        ):
             return JSONResponse({"detail": "cross_origin_forbidden"}, status_code=403)
 
         response = await call_next(request)
+        if request.url.path == "/" or request.url.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store, must-revalidate")
         response.headers.setdefault("Content-Security-Policy", _CSP_HEADER)
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
@@ -274,7 +294,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         return response
 
     def _now_iso() -> str:
-        return dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).isoformat(timespec="seconds")
+        return dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).isoformat(
+            timespec="seconds"
+        )
 
     async def _run_quick_search(
         *,
@@ -295,7 +317,13 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         law_refs = _extract_law_candidates_from_query(raw_q, svc)
 
         # HIGH-5: 1文字クエリ（「株」等）や記号・ワイルドカードのみのクエリで全件走査 (WHERE 1) になる事故を防止
-        raw_tokens = [t for t in re.split(r"[\s　、。,.?？!！/・%_＊*「」『』()（）\[\]【】\"'`]+", raw_q) if t]
+        raw_tokens = [
+            t
+            for t in re.split(
+                r"[\s　、。,.?？!！/・%_＊*「」『』()（）\[\]【】\"'`]+", raw_q
+            )
+            if t
+        ]
         long_tokens = [t for t in raw_tokens if len(t) >= 2]
         tokens = long_tokens if long_tokens else raw_tokens
         if len(tokens) == 1 and len(tokens[0]) > 14 and syn_res["hits"]:
@@ -426,7 +454,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         include_unenforced=True,
                     )
                 except Exception as exc:  # noqa: BLE001
-                    egov_errs.append(f"e-Gov取得エラー: {lr.get('title') or lr['law_id']} ({type(exc).__name__})")
+                    egov_errs.append(
+                        f"e-Gov取得エラー: {lr.get('title') or lr['law_id']} ({type(exc).__name__})"
+                    )
                     continue
                 if res.get("found"):
                     out.append(
@@ -436,7 +466,10 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                             "title": f"{res.get('law_title')} {res.get('title') or ''}".strip(),
                             "as_of": res.get("as_of"),
                             "upcoming_count": len(res.get("upcoming_amendments") or []),
-                            "snippet": (res.get("full_text") or f"収録条数: {res.get('article_count')}条")[:200],
+                            "snippet": (
+                                res.get("full_text")
+                                or f"収録条数: {res.get('article_count')}条"
+                            )[:200],
                         }
                     )
                 elif res.get("error_kind") in ("network", "offline"):
@@ -572,7 +605,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             _safe_cov(svc.hanrei.coverage, "hanrei"),
         )
         llm_probe = (
-            await asyncio.to_thread(probe_local_openai_model, runtime_cfg.llm.api_base, 0.8)
+            await asyncio.to_thread(
+                probe_local_openai_model, runtime_cfg.llm.api_base, 0.8
+            )
             if runtime_cfg.llm.provider == "openai" and runtime_cfg.llm.api_base
             else {
                 "online": True,
@@ -704,7 +739,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 for st in snap_steps:
                     yield _pack("step_update", st)
                 if snap_thought:
-                    yield _pack("thought_delta", {"author": "agent", "delta": snap_thought})
+                    yield _pack(
+                        "thought_delta", {"author": "agent", "delta": snap_thought}
+                    )
                 if snap_answer:
                     yield _pack("text_delta", {"author": "agent", "delta": snap_answer})
                 while True:
@@ -786,13 +823,17 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         data = await asyncio.to_thread(svc.get_text, uri, context_window)
         if not data.get("found"):
             status_code = 502 if data.get("error_kind") == "network" else 404
-            raise HTTPException(status_code=status_code, detail=data.get("error", "uri_not_found"))
+            raise HTTPException(
+                status_code=status_code, detail=data.get("error", "uri_not_found")
+            )
 
         viewer_kind = data.get("source_type") or uri.split(":", 1)[0]
         extra: dict[str, Any] = {}
         if viewer_kind == "hanrei" and ":" in uri:
             hid = uri.split(":", 1)[1].split("#", 1)[0]
-            extra["citations"] = await asyncio.to_thread(svc.hanrei.get_citations, hid, 10)
+            extra["citations"] = await asyncio.to_thread(
+                svc.hanrei.get_citations, hid, 10
+            )
         return {
             "uri": data.get("uri", uri),
             "viewer_kind": viewer_kind,
@@ -881,16 +922,28 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     )
                     try:
                         active_key = runtime_cfg.llm.model
-                        if runtime_cfg.llm.provider == "openai" and runtime_cfg.llm.model in ("auto", "openai/auto"):
-                            probed = await asyncio.to_thread(probe_local_openai_model, runtime_cfg.llm.api_base, 1.5)
+                        if (
+                            runtime_cfg.llm.provider == "openai"
+                            and runtime_cfg.llm.model in ("auto", "openai/auto")
+                        ):
+                            probed = await asyncio.to_thread(
+                                probe_local_openai_model, runtime_cfg.llm.api_base, 1.5
+                            )
                             if not probed.get("online"):
-                                raise RuntimeError(f"ローカルLLM未起動 ({runtime_cfg.llm.api_base})")
+                                raise RuntimeError(
+                                    f"ローカルLLM未起動 ({runtime_cfg.llm.api_base})"
+                                )
                             active_key = str(probed.get("model_id"))
                         async with adk_init_lock:
-                            if adk_app_holder.get("model_key") != active_key or adk_app_holder["instance"] is None:
+                            if (
+                                adk_app_holder.get("model_key") != active_key
+                                or adk_app_holder["instance"] is None
+                            ):
                                 from legal_ai.harness.app import LegalAiApp
 
-                                adk_app_holder["instance"] = LegalAiApp(runtime_cfg, service=svc)
+                                adk_app_holder["instance"] = LegalAiApp(
+                                    runtime_cfg, service=svc
+                                )
                                 adk_app_holder["model_key"] = active_key
                             adk_app = adk_app_holder["instance"]
 
@@ -910,7 +963,10 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                             ev_type = ev["type"]
                             if ev_type == "thought_delta":
                                 thought_buf.append(ev["delta"])
-                                if len("".join(thought_buf)) >= 12 or (now_t - last_flush) >= 0.08:
+                                if (
+                                    len("".join(thought_buf)) >= 12
+                                    or (now_t - last_flush) >= 0.08
+                                ):
                                     await _emit(
                                         "thought_delta",
                                         {
@@ -931,7 +987,10 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                                     )
                                     thought_buf.clear()
                                 text_buf.append(ev["delta"])
-                                if len("".join(text_buf)) >= 8 or (now_t - last_flush) >= 0.06:
+                                if (
+                                    len("".join(text_buf)) >= 8
+                                    or (now_t - last_flush) >= 0.06
+                                ):
                                     await _emit(
                                         "text_delta",
                                         {
@@ -1002,7 +1061,12 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         ]
                         gate_st = result.get("gate_status") or "unknown"
                         gate_errors = pkt.get("missing_or_uncertain") or []
-                        step_st = "warning" if gate_st in ("escalated_to_human", "verification_unavailable") else "done"
+                        step_st = (
+                            "warning"
+                            if gate_st
+                            in ("escalated_to_human", "verification_unavailable")
+                            else "done"
+                        )
                         gate_label_map = {
                             "passed": f"引用チェック完了（実在確認済 {len(citations)}件）",
                             "clarification": "確認質問を出力",
@@ -1062,7 +1126,11 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         "label": "Step 1: シソーラス展開 & 法令ID解決...",
                     },
                 )
-                active_sort = req.sort if req.sort in ("relevance", "newest", "oldest") else "relevance"
+                active_sort = (
+                    req.sort
+                    if req.sort in ("relevance", "newest", "oldest")
+                    else "relevance"
+                )
                 q_res = await _run_quick_search(
                     query=req.message,
                     sources=["law", "fsa_gl", "fsa_qa", "fsa_pc", "hanrei"],
@@ -1080,16 +1148,24 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 plan_detail = []
                 if syn_hits:
                     plan_detail.append(
-                        "シソーラス展開: " + ", ".join(f"{h['matched_in_query']}→{h['canonical']}" for h in syn_hits)
+                        "シソーラス展開: "
+                        + ", ".join(
+                            f"{h['matched_in_query']}→{h['canonical']}"
+                            for h in syn_hits
+                        )
                     )
                 if law_refs:
-                    plan_detail.append("法令解決: " + ", ".join(f"{r['title']}({r['law_id']})" for r in law_refs))
+                    plan_detail.append(
+                        "法令解決: "
+                        + ", ".join(f"{r['title']}({r['law_id']})" for r in law_refs)
+                    )
                 await _emit(
                     "step_update",
                     {
                         "step": "query_plan",
                         "status": "done",
-                        "label": "Step 1 完了" + (f"（{' / '.join(plan_detail)}）" if plan_detail else ""),
+                        "label": "Step 1 完了"
+                        + (f"（{' / '.join(plan_detail)}）" if plan_detail else ""),
                     },
                 )
 
@@ -1125,7 +1201,10 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 if syn_hits:
                     lines.append(
                         "- **シソーラス自動展開**: "
-                        + " / ".join(f"`{h['matched_in_query']}` → **{h['canonical']}**" for h in syn_hits)
+                        + " / ".join(
+                            f"`{h['matched_in_query']}` → **{h['canonical']}**"
+                            for h in syn_hits
+                        )
                     )
 
                 if law_items:
@@ -1138,8 +1217,14 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                                 "source_type": "law",
                             }
                         )
-                        up = f" ※未施行改正 {it['upcoming_count']}件あり" if it.get("upcoming_count") else ""
-                        lines.append(f"- **{it['title']}**（施行日: {it.get('as_of') or '?'}{up}） `[{it['uri']}]`")
+                        up = (
+                            f" ※未施行改正 {it['upcoming_count']}件あり"
+                            if it.get("upcoming_count")
+                            else ""
+                        )
+                        lines.append(
+                            f"- **{it['title']}**（施行日: {it.get('as_of') or '?'}{up}） `[{it['uri']}]`"
+                        )
                 elif egov_errors:
                     lines.append("\n#### 1. 関連法令（e-Gov 法令API v2）")
                 for egov_err in egov_errors:
@@ -1162,7 +1247,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                                 "source_type": "fsa_gl",
                             }
                         )
-                        lines.append(f"- **{idx}. {it['title']}** `[{it['uri']}]`\n  > {it['snippet'][:180]}…")
+                        lines.append(
+                            f"- **{idx}. {it['title']}** `[{it['uri']}]`\n  > {it['snippet'][:180]}…"
+                        )
 
                 fsa_qa_shown = (fsa_qa_res.get("items") or [])[:15]
                 if not fsa_qa_avail:
@@ -1181,7 +1268,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                                 "source_type": "fsa_qa",
                             }
                         )
-                        lines.append(f"- **{idx}. {it['title']}** `[{it['uri']}]`\n  > {it['snippet'][:180]}…")
+                        lines.append(
+                            f"- **{idx}. {it['title']}** `[{it['uri']}]`\n  > {it['snippet'][:180]}…"
+                        )
 
                 fsa_items_shown = (fsa_res.get("items") or [])[:15]
                 if not fsa_avail:
@@ -1210,7 +1299,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
 
                 hanrei_items_shown = (hanrei_res.get("items") or [])[:15]
                 if not hanrei_avail:
-                    lines.append(f"\n#### 5. 判例DB\n- データベース未接続（{hanrei_res.get('note', '未配置')}）")
+                    lines.append(
+                        f"\n#### 5. 判例DB\n- データベース未接続（{hanrei_res.get('note', '未配置')}）"
+                    )
                 elif hanrei_items_shown:
                     lines.append(
                         f"\n#### 5. 関連判例（全 {hanrei_res['total']} 件ヒット / 1〜{len(hanrei_items_shown)} 件表示）"
@@ -1223,7 +1314,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                                 "source_type": "hanrei",
                             }
                         )
-                        lines.append(f"- **{idx}. {it['title']}** `[{it['uri']}]`\n  > {it['snippet']}…")
+                        lines.append(
+                            f"- **{idx}. {it['title']}** `[{it['uri']}]`\n  > {it['snippet']}…"
+                        )
 
                 # HIGH-6 & H-A: DB障害・未接続ソース・未検索を誠実に集計し、未接続があるのに no_hits/passed と誤認させない
                 query_too_short = bool(q_res.get("query_too_short"))
@@ -1242,11 +1335,17 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     ("判例DB", hanrei_res, hanrei_avail),
                 ):
                     if bucket.get("error"):
-                        source_errors.append(f"{label_jp}: {bucket.get('note') or bucket.get('error')}")
+                        source_errors.append(
+                            f"{label_jp}: {bucket.get('note') or bucket.get('error')}"
+                        )
                     elif not avail:
-                        unavailable_notes.append(f"{label_jp}: 未接続（{bucket.get('note') or '未配置'}）")
+                        unavailable_notes.append(
+                            f"{label_jp}: 未接続（{bucket.get('note') or '未配置'}）"
+                        )
 
-                any_local_avail = any((fsa_gl_avail, fsa_qa_avail, fsa_avail, hanrei_avail))
+                any_local_avail = any(
+                    (fsa_gl_avail, fsa_qa_avail, fsa_avail, hanrei_avail)
+                )
                 if query_too_short:
                     direct_gate_status = "query_too_short"
                 elif source_errors or (not any_local_avail and not citations):
@@ -1272,7 +1371,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     "step_update",
                     {
                         "step": "gate1",
-                        "status": "warning" if (all_direct_warnings or query_too_short) else "done",
+                        "status": "warning"
+                        if (all_direct_warnings or query_too_short)
+                        else "done",
                         "label": step_gate_label,
                     },
                 )
@@ -1343,7 +1444,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
-                err_text = f"内部エラーが発生しました ({type(exc).__name__}): {str(exc)[:200]}"
+                err_text = (
+                    f"内部エラーが発生しました ({type(exc).__name__}): {str(exc)[:200]}"
+                )
                 if session_id not in deleted_sessions:
                     err_msg = {
                         "role": "assistant",
@@ -1456,7 +1559,9 @@ def main() -> None:
 
     import uvicorn
 
-    parser = argparse.ArgumentParser(description="Run local-legal-ai 3-Pane WebApp/PWA server")
+    parser = argparse.ArgumentParser(
+        description="Run local-legal-ai 3-Pane WebApp/PWA server"
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8088)
     args = parser.parse_args()

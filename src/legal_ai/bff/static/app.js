@@ -1698,7 +1698,7 @@ async function openViewer(uri) {
   switchMobilePane("pane-right");
 
   try {
-    const res = await apiFetch(`/api/viewer/resolve?uri=${encodeURIComponent(uri)}`);
+    const res = await apiFetch(`/api/viewer/resolve?uri=${encodeURIComponent(uri)}`, { cache: "no-store" });
     if (state.viewerGen !== myViewerGen) return;
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));

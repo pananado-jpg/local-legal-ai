@@ -130,10 +130,7 @@ _NON_STATUTE_SUFFIXES = (
     "寸法",
 )
 _BOUNDARY_PREFIX_END_RE = re.compile(
-    r"(?:[、。・「」『』（）\(\)\[\]\|/,:;\sはがをの にでとやもへ]|"
-    r"したがって|すなわち|よって|なお|また|ただし|しかし|例えば|および|及び|並びに|または|又は|あるいは|"
-    r"において|について|における|による|により|に基づき|基づく|に係る|に関する|を改正する|を規定する|に規定する|"
-    r"する|した|される|された|定める|定めた|本件|当該|改正前|改正後|改正|現行|旧|新)$".replace("をの に", "をのに")
+    r"(?:[、。・「」『』（）\(\)\[\]\|/,:;\sぁ-ん]|本件|当該|改正前|改正後|改正|現行|旧|新)$"
 )
 _KANJI_ERA_OFFSETS = {
     "明治": 1867,
@@ -378,15 +375,13 @@ _GENERIC_STATUTE_CLASS_NOUNS = frozenset(
 
 
 def _strip_statute_clause_modifiers(raw_label: str) -> str:
-    """Strip leading Japanese clause/verb/hiragana modifiers (e.g. 'して政令' -> '政令', '現行の施行令' -> '施行令')."""
+    """Strip leading hiragana grammatical fragments and generic temporal modifiers (現行/改正/旧/新)."""
     s = re.sub(
-        r"^(?:なお|また|ただし|しかし|すなわち|したがって|よって|例えば|本件|当該|現行の?|改正後の?|改正前の?|改正|旧|新|および|及び|並びに|または|又は|あるいは|において|について|における|による|により|に基づき|基づく|に係る|に関する|規定する|改正する|定める|定めた|される|された|する|した|に|の|より|から|まで)+",
+        r"^(?:現行|改正前|改正後|改正|本件|当該|旧|新|および|及び|並びに)+",
         "",
         (raw_label or "").strip(),
     )
-    # Leading hiragana fragments (e.g. 'して政令', 'となる内閣府令') are grammatical particles/verbs, never part of a fake statute name
-    s = re.sub(r"^[ぁ-ん]+", "", s)
-    return s.strip()
+    return re.sub(r"^[ぁ-ん]+", "", s).strip()
 
 
 def _extract_law_mentions_in_span(

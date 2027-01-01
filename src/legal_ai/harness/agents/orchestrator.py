@@ -16,7 +16,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import urllib.error
 import urllib.request
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -36,6 +35,7 @@ from legal_ai.harness.citation_scanner import (
     _STATUTE_ARTICLE_RE,
     _normalize_for_legal_scan,
 )
+from legal_ai.harness.local_json_client import _NO_PROXY_OPENER, call_local_llm_json
 from legal_ai.harness.model_factory import build_model, probe_local_openai_model
 from legal_ai.harness.skill_loader import SkillLoader
 from legal_ai.mcp_gateway.public_legal_service import PublicLegalService
@@ -152,48 +152,6 @@ _PLANNER_SYSTEM_PROMPT = (
 )
 
 
-def _extract_json_dict(raw: str) -> dict[str, Any] | None:
-    s = (raw or "").strip()
-    if not s:
-        return None
-    try:
-        obj = json.loads(s)
-        if isinstance(obj, dict):
-            return obj
-    except json.JSONDecodeError:
-        pass
-    start = s.find("{")
-    if start == -1:
-        return None
-    depth = 0
-    in_str = False
-    esc = False
-    for i in range(start, len(s)):
-        ch = s[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-        else:
-            if ch == '"':
-                in_str = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    try:
-                        obj = json.loads(s[start : i + 1])
-                        if isinstance(obj, dict):
-                            return obj
-                    except json.JSONDecodeError:
-                        return None
-    return None
-
-
 def _summarize_workspace_for_planner(ws: SessionWorkspace) -> str:
     lines = [
         f"- 既存メッセージ数: {len(ws.messages)}件（AI調査結果あり: {'はい' if ws.has_prior_assistant else 'いいえ'} / 検証済一次資料あり: {'はい' if ws.has_verified_primary_citations else 'いいえ'}）"
@@ -240,74 +198,39 @@ def plan_execution(
     if not available:
         raise ValueError("AgentRegistry has no registered agents")
 
-    if cfg.llm.provider == "openai" and cfg.llm.api_base:
-        probed = probe_local_openai_model(cfg.llm.api_base, timeout_sec=1.0)
-        if probed.get("online"):
-            model_id = str(probed.get("model_id") or cfg.llm.model).removeprefix("openai/")
-            url = cfg.llm.api_base.rstrip("/") + "/chat/completions"
-            headers = {
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {cfg.llm.api_key or 'local-unused'}",
-            }
-            user_prompt = (
-                f"## 利用可能なエージェント\n{registry.catalog_prompt()}\n\n"
-                f"## 現在のセッション状況\n{_summarize_workspace_for_planner(ws)}\n\n"
-                f"## 今回のユーザー発言\n{ws.user_message[:800]}"
+    user_prompt = (
+        f"## 利用可能なエージェント\n{registry.catalog_prompt()}\n\n"
+        f"## 現在のセッション状況\n{_summarize_workspace_for_planner(ws)}\n\n"
+        f"## 今回のユーザー発言\n{ws.user_message[:800]}"
+    )
+    parsed = call_local_llm_json(
+        cfg,
+        system_prompt=_PLANNER_SYSTEM_PROMPT,
+        user_prompt=user_prompt,
+        prefill='{"steps": ["',
+        max_tokens=160,
+        timeout_sec=timeout_sec,
+    )
+    if isinstance(parsed, dict) and isinstance(parsed.get("steps"), list):
+        valid_steps: list[str] = []
+        for s in parsed["steps"]:
+            name = str(s).strip()
+            if name in available and (not valid_steps or valid_steps[-1] != name):
+                valid_steps.append(name)
+        # Never run `write` alone if the session has zero prior materials/messages
+        if (
+            valid_steps == ["write"]
+            and not ws.has_prior_assistant
+            and len(ws.messages) <= 1
+            and "research" in available
+        ):
+            valid_steps = ["research", "write"]
+        if valid_steps:
+            return ExecutionPlan(
+                steps=valid_steps[:4],
+                reason=str(parsed.get("reason") or "")[:160],
+                method="local_llm",
             )
-            prefix = '{"steps": ["'
-            payload: dict[str, Any] = {
-                "model": model_id,
-                "temperature": 0.0,
-                "max_tokens": 160,
-                "messages": [
-                    {"role": "system", "content": _PLANNER_SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt},
-                    {"role": "assistant", "content": prefix},
-                ],
-                "continue_final_message": True,
-                "add_generation_prompt": False,
-            }
-            try:
-                req = urllib.request.Request(
-                    url,
-                    data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                    headers=headers,
-                    method="POST",
-                )
-                with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-                    body = json.loads(resp.read().decode("utf-8"))
-                msg = ((body.get("choices") or [{}])[0]).get("message") or {}
-                content = str(msg.get("content") or "")
-                if content and not content.lstrip().startswith("{"):
-                    content = prefix + content
-                parsed = _extract_json_dict(content)
-                if isinstance(parsed, dict) and isinstance(parsed.get("steps"), list):
-                    valid_steps: list[str] = []
-                    for s in parsed["steps"]:
-                        name = str(s).strip()
-                        if name in available and (not valid_steps or valid_steps[-1] != name):
-                            valid_steps.append(name)
-                    # Never run `write` alone if the session has zero prior materials/messages
-                    if (
-                        valid_steps == ["write"]
-                        and not ws.has_prior_assistant
-                        and len(ws.messages) <= 1
-                        and "research" in available
-                    ):
-                        valid_steps = ["research", "write"]
-                    if valid_steps:
-                        return ExecutionPlan(
-                            steps=valid_steps[:4],
-                            reason=str(parsed.get("reason") or "")[:160],
-                            method="local_llm",
-                        )
-            except (
-                urllib.error.URLError,
-                TimeoutError,
-                json.JSONDecodeError,
-                OSError,
-            ) as exc:
-                logger.debug("Orchestrator planner fallback: %s", exc)
 
     return _fallback_plan(ws, available)
 
@@ -372,7 +295,7 @@ def _stream_local_chat_sync(
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+    with _NO_PROXY_OPENER.open(req, timeout=timeout_sec) as resp:
         body = json.loads(resp.read().decode("utf-8"))
     msg = ((body.get("choices") or [{}])[0]).get("message") or {}
     content = str(msg.get("content") or "").strip()

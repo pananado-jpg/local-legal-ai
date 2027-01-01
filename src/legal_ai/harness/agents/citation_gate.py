@@ -19,24 +19,19 @@ from legal_ai.harness.citation_scanner import (
     _ANY_ARTICLE_RE,
     _COURT_CASE_RE,
     _FSA_CLAIM_RE,
-    _GENERIC_STATUTE_CLASS_NOUNS,
     _IGNORED_SCHEMES,
     _META_STUB_RE,
     _STATUTE_ARTICLE_RE,
     _build_packet_dict,
     _expand_citation_handles,
     _extract_verified_law_articles,
-    _format_article_display_and_variants,
     _has_legal_conclusion,
     _is_case_verified,
     _is_pure_clarification,
     _is_uri_seen,
     _normalize_for_legal_scan,
-    _resolve_law_name_boundary_safe,
-    _scan_statute_article_citations,
-    _strip_statute_clause_modifiers,
 )
-from legal_ai.harness.statute_extractor import extract_statute_mentions_via_local_llm
+from legal_ai.harness.statute_extractor import verify_statute_mentions
 from legal_ai.mcp_gateway.egov_client import normalize_article_key
 from legal_ai.mcp_gateway.public_legal_service import PublicLegalService
 from legal_ai.mcp_gateway.uri import extract_uri_candidates, parse_unified_uri
@@ -258,7 +253,6 @@ class AnswerCitationGateAgent(BaseAgent):
         # R2-1..R2-4 & R2-8 & C2: 条文・判例の裏付け検証は非Web一次資料(primary_auths)のみで行う（Web記事による架空条文のロンダリングを完全防止）
         if verified_auths or network_errors:
             verified_law_articles = _extract_verified_law_articles(self._service, primary_auths, supported_schemes)
-            verified_law_ids = {lid for lid, _ in verified_law_articles}
             verified_text_blob = _normalize_for_legal_scan(
                 "\n".join(str(a.get("full_text") or "") for a in primary_auths)
             )
@@ -271,200 +265,20 @@ class AnswerCitationGateAgent(BaseAgent):
                         ak = normalize_article_key(str(pu["article"])) or str(pu["article"])
                         network_law_pairs.add((str(pu["law_id"]), ak.replace("_", "-")))
 
-            scanned_items = _scan_statute_article_citations(self._service, answer_text)
-            direct_items = [it for it in scanned_items if it.get("attribution") == "direct"]
-            context_items = [it for it in scanned_items if it.get("attribution") != "direct"]
-
-            # Neuro-Symbolic: 文脈依存の条文言及がある場合のみ、軽量構造化抽出(LLM)で帰属を確定 → 決定論照合
-            items_to_verify: list[dict[str, Any]] = list(direct_items)
-            used_llm_extractor = False
-            if context_items and (self._statute_extractor_fn is not None or self._cfg is not None):
-                candidate_law_titles: list[str] = []
-                for a in verified_auths:
-                    if a.get("source_type") == "law":
-                        t = str(a.get("law_title") or a.get("title") or "").strip()
-                        if t:
-                            candidate_law_titles.append(t)
-                for lid in verified_law_ids:
-                    r_law = self._service.egov.resolve(lid)
-                    if r_law.get("found") and r_law.get("title"):
-                        candidate_law_titles.append(str(r_law["title"]))
-
-                extracted: list[dict[str, Any]] | None = None
-                if self._statute_extractor_fn is not None:
-                    extracted = self._statute_extractor_fn(answer_text, candidate_law_titles)
-                elif self._cfg is not None:
-                    extracted = await asyncio.to_thread(
-                        extract_statute_mentions_via_local_llm,
-                        self._cfg,
-                        answer_text,
-                        candidate_law_titles,
-                    )
-
-                if extracted is not None:
-                    used_llm_extractor = True
-                    llm_covered_arts: set[str] = set()
-                    for ex in extracted:
-                        art_key = normalize_article_key(str(ex.get("article") or ""))
-                        if not art_key:
-                            continue
-                        art_norm = art_key.replace("_", "-")
-                        llm_covered_arts.add(art_norm)
-                        art_disp, _ = _format_article_display_and_variants(
-                            art_key.replace("_", "の").replace("-", "の")
-                        )
-                        raw_ln = str(ex.get("law_name") or "").strip()
-                        raw_span = str(ex.get("span") or "").strip() or f"{raw_ln}{art_disp}"
-                        if not raw_ln:
-                            items_to_verify.append(
-                                {
-                                    "status": "unattributed",
-                                    "law_id": None,
-                                    "law_title": "",
-                                    "art_norm": art_norm,
-                                    "art_disp": art_disp,
-                                    "raw_span": raw_span,
-                                }
-                            )
-                            continue
-                        lres = _resolve_law_name_boundary_safe(self._service, raw_ln)
-                        if lres and lres.get("law_id"):
-                            items_to_verify.append(
-                                {
-                                    "status": "resolved",
-                                    "law_id": str(lres["law_id"]),
-                                    "law_title": str(lres.get("title") or raw_ln),
-                                    "art_norm": art_norm,
-                                    "art_disp": art_disp,
-                                    "raw_span": raw_span,
-                                }
-                            )
-                        else:
-                            norm_ln = _strip_statute_clause_modifiers(raw_ln)
-                            if norm_ln in _GENERIC_STATUTE_CLASS_NOUNS:
-                                items_to_verify.append(
-                                    {
-                                        "status": "unattributed",
-                                        "law_id": None,
-                                        "law_title": norm_ln,
-                                        "art_norm": art_norm,
-                                        "art_disp": art_disp,
-                                        "raw_span": raw_span,
-                                    }
-                                )
-                            else:
-                                items_to_verify.append(
-                                    {
-                                        "status": "unresolved_law",
-                                        "law_id": None,
-                                        "law_title": raw_ln,
-                                        "art_norm": art_norm,
-                                        "art_disp": art_disp,
-                                        "raw_span": raw_span,
-                                    }
-                                )
-                    # H1: LLM抽出が空([])や一部取りこぼしを返しても、決定論スキャンが見つけた条文は絶対に素通ししない
-                    for ci in context_items:
-                        if ci["art_norm"] not in llm_covered_arts:
-                            items_to_verify.append(ci)
-
-            if not used_llm_extractor:
-                items_to_verify.extend(context_items)
-
-            # Build verified law_id -> title map for statutory-class matching (e.g. '政令第7条' -> verified 金融商品取引法施行令#7)
-            verified_law_titles: dict[str, str] = {}
-            for lid in verified_law_ids:
-                r_law = self._service.egov.resolve(lid)
-                if r_law.get("found") and r_law.get("title"):
-                    verified_law_titles[lid] = str(r_law["title"])
-
-            def _matches_verified_law_class(lt: str, art_n: str) -> bool:
-                cands: list[str] = []
-                if not lt:
-                    if len(verified_law_ids) == 1:
-                        cands = list(verified_law_ids)
-                elif lt in ("政令", "施行令", "令", "同令", "本令"):
-                    cands = [lid for lid, t in verified_law_titles.items() if t.endswith(("施行令", "政令"))]
-                elif lt in (
-                    "内閣府令",
-                    "府令",
-                    "省令",
-                    "施行規則",
-                    "規則",
-                    "同府令",
-                    "本府令",
-                    "同規則",
-                    "本規則",
-                ):
-                    cands = [
-                        lid
-                        for lid, t in verified_law_titles.items()
-                        if t.endswith(("施行規則", "内閣府令", "府令", "省令", "規則", "施行細則"))
-                    ]
-                elif lt in ("法律", "法令", "法", "同法", "本法", "当該法"):
-                    cands = [
-                        lid
-                        for lid, t in verified_law_titles.items()
-                        if t.endswith(("法", "法律"))
-                        and not t.endswith(
-                            (
-                                "施行令",
-                                "政令",
-                                "施行規則",
-                                "内閣府令",
-                                "府令",
-                                "省令",
-                                "規則",
-                            )
-                        )
-                    ]
-                return len(cands) == 1 and (
-                    (cands[0], art_n) in verified_law_articles or (cands[0], art_n) in network_law_pairs
+            # Neuro-Symbolic（LLM構造化抽出＋純粋な決定論照合）を Research/Writing 共通エンジンへ委譲
+            errors.extend(
+                await asyncio.to_thread(
+                    verify_statute_mentions,
+                    self._service,
+                    answer_text,
+                    verified_law_articles=verified_law_articles,
+                    verified_text_blob=verified_text_blob,
+                    network_law_pairs=network_law_pairs,
+                    primary_auths=primary_auths,
+                    cfg=self._cfg,
+                    statute_extractor_fn=self._statute_extractor_fn,
                 )
-
-            checked_mentions: set[tuple[str, str, str]] = set()
-            for item in items_to_verify:
-                st_kind = item["status"]
-                art_norm = item["art_norm"]
-                art_disp = item["art_disp"]
-                law_title = item["law_title"]
-                lid = item["law_id"]
-
-                if st_kind == "resolved" and lid:
-                    key = ("resolved", lid, art_norm)
-                    if key in checked_mentions:
-                        continue
-                    checked_mentions.add(key)
-                    if (lid, art_norm) in verified_law_articles or (
-                        lid,
-                        art_norm,
-                    ) in network_law_pairs:
-                        continue
-                    errors.append(
-                        f"条文根拠未確認: 「{law_title}{art_disp}」に言及していますが、"
-                        f"該当条文URI (`[law:{lid}#{art_norm}]`) または該当法令・条文を含む一次資料が検証されていません。`pub_law_get_article` で実条文を取得して引用してください。"
-                    )
-                elif st_kind == "unresolved_law":
-                    key = ("unresolved", law_title, art_norm)
-                    if key in checked_mentions:
-                        continue
-                    checked_mentions.add(key)
-                    if item["raw_span"] in verified_text_blob:
-                        continue
-                    errors.append(
-                        f"未確認法令引用: 「{law_title}{art_disp}」は法令名簿および取得済み一次資料のいずれでも確認できません。実在する法令・取得済み一次資料のみ記載してください。"
-                    )
-                else:
-                    # 帰属先不明の単独「第X条」／先行法令なしの「同法第X条」「政令第X条」等 (R2-1, R2-2, R3-#1)
-                    key = ("unattributed", law_title, art_norm)
-                    if key in checked_mentions:
-                        continue
-                    checked_mentions.add(key)
-                    if _matches_verified_law_class(law_title, art_norm):
-                        continue
-                    errors.append(
-                        f"帰属先不明の条文引用: 「{law_title}{art_disp}」は該当法令が特定・検証できません。法令名と取得済み一次資料URIを明記してください。"
-                    )
+            )
 
             # R2-4: 判例言及は1件ずつ裁判所・年月日で厳格検証（他判例引用による一括免除を廃止）
             seen_case_refs: set[str] = set()

@@ -31,8 +31,12 @@ from pydantic import PrivateAttr, ValidationError
 
 from legal_ai.config import RuntimeConfig
 from legal_ai.harness.callbacks.guards import make_before_model_guard
+from legal_ai.harness.local_json_client import (
+    extract_json_dict as extract_json_object,
+)
 from legal_ai.harness.model_factory import build_model
 from legal_ai.harness.skill_loader import SkillLoader
+from legal_ai.harness.statute_extractor import verify_statute_mentions
 from legal_ai.mcp_gateway.public_legal_service import PublicLegalService
 from legal_ai.mcp_gateway.uri import extract_uri_candidates
 from legal_ai.schemas.writing import (
@@ -44,63 +48,7 @@ from legal_ai.schemas.writing import (
 from legal_ai.writing.registry import TemplateRegistry
 
 logger = logging.getLogger(__name__)
-_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _IGNORED_SCHEMES = frozenset({"http", "https", "mailto", "tel", "ftp", "data"})
-
-
-def extract_json_object(raw: Any) -> dict[str, Any] | None:
-    """LLM出力（素のJSON / ```json ... ``` / 前置き付きJSON）から最外JSONオブジェクトを頑健に抽出する。"""
-    if isinstance(raw, dict):
-        return raw
-    s = str(raw or "").strip()
-    if not s:
-        return None
-    # 1. 直接パース
-    try:
-        obj = json.loads(s)
-        if isinstance(obj, dict):
-            return obj
-    except json.JSONDecodeError:
-        pass
-    # 2. コードフェンス内を試行
-    for m in _FENCED_JSON_RE.finditer(s):
-        try:
-            obj = json.loads(m.group(1).strip())
-            if isinstance(obj, dict):
-                return obj
-        except json.JSONDecodeError:
-            continue
-    # 3. 最初の '{' から対応する '}' までをバランススキャン
-    start = s.find("{")
-    if start == -1:
-        return None
-    depth = 0
-    in_str = False
-    esc = False
-    for i in range(start, len(s)):
-        ch = s[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-        else:
-            if ch == '"':
-                in_str = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    try:
-                        obj = json.loads(s[start : i + 1])
-                        if isinstance(obj, dict):
-                            return obj
-                    except json.JSONDecodeError:
-                        return None
-    return None
 
 
 def _walk_json_citations_and_strings(
@@ -196,6 +144,8 @@ def verify_draft_citations(
     doc_json: dict[str, Any],
     allowed_uris: set[str] | None,
     service: PublicLegalService,
+    *,
+    cfg: RuntimeConfig | None = None,
 ) -> tuple[list[str], list[str]]:
     """Template-agnostic citation verification across ALL strings & structured citations in doc_json (H4).
     Checks:
@@ -343,39 +293,19 @@ def verify_draft_citations(
 
     memo_prose = "\n".join(s for s in all_strings if s and s.strip())
     if memo_prose:
-        checked_statutes: set[tuple[str, str, str]] = set()
-        for item in _scan_statute_article_citations(service, memo_prose):
-            # Check all direct law+article citations and explicit unresolved laws across headings/body/tables
-            if item.get("attribution") != "direct" and item["status"] != "unresolved_law":
-                continue
-            st_kind = item["status"]
-            art_norm = item["art_norm"]
-            art_disp = item["art_disp"]
-            law_title = item["law_title"]
-            lid = item["law_id"]
-            if st_kind == "resolved" and lid:
-                key = ("resolved", lid, art_norm)
-                if key in checked_statutes:
-                    continue
-                checked_statutes.add(key)
-                if (lid, art_norm) in verified_law_articles or (
-                    lid,
-                    art_norm,
-                ) in network_law_pairs:
-                    continue
-                gate_errors.append(
-                    f"条文根拠未確認: メモ本文・見出し・表に「{law_title}{art_disp}」の記載がありますが、該当条文の裏付けとなる一次資料が検証されていません。"
-                )
-            elif st_kind == "unresolved_law":
-                key = ("unresolved", law_title, art_norm)
-                if key in checked_statutes:
-                    continue
-                checked_statutes.add(key)
-                if item["raw_span"] in verified_text_blob:
-                    continue
-                gate_errors.append(
-                    f"未確認法令引用: 「{law_title}{art_disp}」は法令名簿および提供一次資料で確認できません。"
-                )
+        gate_errors.extend(
+            verify_statute_mentions(
+                service,
+                memo_prose,
+                verified_law_articles=verified_law_articles,
+                verified_text_blob=verified_text_blob,
+                network_law_pairs=network_law_pairs,
+                primary_auths=verified_auths,
+                cfg=cfg,
+                direct_only_regex=True,
+                context_label="メモ本文・見出し・表",
+            )
+        )
 
         norm_prose = _normalize_for_legal_scan(memo_prose)
         checked_cases: set[str] = set()
@@ -608,6 +538,7 @@ class WritingGateAgent(BaseAgent):
     _service: PublicLegalService = PrivateAttr()
     _registry: TemplateRegistry = PrivateAttr()
     _max_iterations: int = PrivateAttr(default=2)
+    _cfg: RuntimeConfig | None = PrivateAttr(default=None)
 
     def __init__(
         self,
@@ -615,6 +546,7 @@ class WritingGateAgent(BaseAgent):
         service: PublicLegalService,
         registry: TemplateRegistry,
         max_iterations: int = 2,
+        cfg: RuntimeConfig | None = None,
     ) -> None:
         super().__init__(
             name=name,
@@ -623,6 +555,7 @@ class WritingGateAgent(BaseAgent):
         self._service = service
         self._registry = registry
         self._max_iterations = max_iterations
+        self._cfg = cfg
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         attempt = int(ctx.session.state.get("writing:attempt") or 0) + 1
@@ -651,7 +584,11 @@ class WritingGateAgent(BaseAgent):
 
         if validated_dict is not None:
             c_errs, n_errs = await asyncio.to_thread(
-                verify_draft_citations, validated_dict, allowed_uris, self._service
+                verify_draft_citations,
+                validated_dict,
+                allowed_uris,
+                self._service,
+                cfg=self._cfg,
             )
             gate_errors.extend(c_errs)
             network_errors.extend(n_errs)
@@ -1001,6 +938,7 @@ def build_writing_workflow(
         service=service,
         registry=registry,
         max_iterations=2,
+        cfg=cfg,
     )
 
     critic_loop = LoopAgent(

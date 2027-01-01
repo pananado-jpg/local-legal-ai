@@ -76,7 +76,7 @@ def build_sample_data(out_dir: pathlib.Path) -> pathlib.Path:
                 "2026-04-01",
                 now_iso,
                 json.dumps(arts_bank, ensure_ascii=False),
-                "v2_main_provision",
+                "v3_structured_indent",
             ),
         )
 

@@ -743,6 +743,100 @@ html, body {
 .viewer-text { white-space: pre-wrap; font-size: 13px; line-height: 1.7; }
 .viewer-title { margin: 0 0 8px 0; font-size: 14.5px; line-height: 1.45; }
 
+/* Structured Law Article Viewer (Hanging Indents for 項・号・イロハ・(1)) */
+.law-article-body {
+  font-size: 13px;
+  line-height: 1.78;
+  color: var(--fg);
+  word-break: break-word;
+}
+.law-art-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+.law-caption {
+  font-size: 12.5px;
+  color: var(--muted);
+  font-weight: 600;
+}
+.law-art-num {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--fg);
+}
+.law-blk {
+  margin-top: 6px;
+}
+.law-blk.has-num {
+  display: grid;
+  grid-template-columns: minmax(1.9em, auto) 1fr;
+  column-gap: 8px;
+  align-items: baseline;
+}
+.law-blk.law-kind-paragraph {
+  margin-top: 12px;
+}
+.law-blk.law-kind-paragraph:first-of-type {
+  margin-top: 2px;
+}
+.law-blk.law-kind-paragraph .law-num {
+  color: var(--law-fg);
+  font-weight: 700;
+}
+.law-blk.law-kind-item .law-num {
+  color: var(--fg);
+  font-weight: 700;
+}
+.law-blk.law-kind-subitem1 .law-num,
+.law-blk.law-kind-subitem2 .law-num,
+.law-blk.law-kind-subitem3 .law-num,
+.law-blk.law-kind-subitem4 .law-num {
+  color: var(--muted);
+  font-weight: 700;
+}
+.law-num {
+  white-space: nowrap;
+  user-select: text;
+}
+.law-txt {
+  white-space: pre-wrap;
+  min-width: 0;
+}
+.law-d-0 { margin-left: 0; }
+.law-d-1 {
+  margin-left: 1.25rem;
+  padding-left: 0.65rem;
+  border-left: 1px solid rgba(139, 148, 158, 0.22);
+}
+.law-d-2 {
+  margin-left: 2.55rem;
+  padding-left: 0.65rem;
+  border-left: 1px solid rgba(139, 148, 158, 0.18);
+}
+.law-d-3 {
+  margin-left: 3.75rem;
+  padding-left: 0.6rem;
+  border-left: 1px solid rgba(139, 148, 158, 0.14);
+}
+.law-d-4 { margin-left: 4.85rem; }
+.law-d-5 { margin-left: 5.75rem; }
+.law-table-pre {
+  margin: 4px 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
+
 /* Mobile Responsive (Android PWA) */
 .label-short { display: none; }
 .mobile-tabs { display: none; }
@@ -780,4 +874,9 @@ html, body {
     padding: 8px 4px;
   }
   .mobile-tab.active { color: var(--primary); border-top: 2px solid var(--primary); }
+  .law-d-1 { margin-left: 0.75rem; padding-left: 0.5rem; }
+  .law-d-2 { margin-left: 1.65rem; padding-left: 0.5rem; }
+  .law-d-3 { margin-left: 2.45rem; padding-left: 0.45rem; }
+  .law-d-4 { margin-left: 3.1rem; }
+  .law-d-5 { margin-left: 3.65rem; }
 }

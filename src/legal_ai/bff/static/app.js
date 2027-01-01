@@ -1893,6 +1893,32 @@ function renderViewer(payload) {
              .join("")}
          </div>`
       : "";
+    const blocks = Array.isArray(data.structured_blocks) ? data.structured_blocks : [];
+    let lawBodyHtml = "";
+    if (blocks.length) {
+      const headParts = [];
+      if (data.caption) headParts.push(`<span class="law-caption">${escapeHtml(data.caption)}</span>`);
+      if (data.title) headParts.push(`<span class="law-art-num">${escapeHtml(data.title)}</span>`);
+      const headHtml = headParts.length ? `<div class="law-art-head">${headParts.join(" ")}</div>` : "";
+      const rowsHtml = blocks
+        .map((blk) => {
+          const depth = Math.min(Math.max(Number(blk.depth || 0), 0), 5);
+          const kind = String(blk.kind || "paragraph").replace(/[^a-z0-9_-]/gi, "");
+          const num = String(blk.num || "").trim();
+          const txt = String(blk.text || "");
+          if (kind === "table") {
+            return `<div class="law-blk law-kind-table law-d-${depth}"><pre class="law-table-pre">${escapeHtml(txt)}</pre></div>`;
+          }
+          if (num) {
+            return `<div class="law-blk law-kind-${kind} law-d-${depth} has-num"><span class="law-num">${escapeHtml(num)}</span><span class="law-txt">${escapeHtml(txt)}</span></div>`;
+          }
+          return `<div class="law-blk law-kind-${kind} law-d-${depth}"><span class="law-txt">${escapeHtml(txt)}</span></div>`;
+        })
+        .join("");
+      lawBodyHtml = `<div class="law-article-body">${headHtml}${rowsHtml}</div>`;
+    } else {
+      lawBodyHtml = `<div class="viewer-text">${escapeHtml(data.full_text || JSON.stringify(data, null, 2))}</div>`;
+    }
     body.innerHTML = `
       <h3 class="viewer-title">${escapeHtml(data.law_title)} ${escapeHtml(data.title || "")} ${escapeHtml(data.caption || "")}</h3>
       <div class="viewer-meta-grid">
@@ -1903,7 +1929,7 @@ function renderViewer(payload) {
       ${lawLinksHtml}
       <div class="viewer-card highlight">
         <div class="viewer-card-label"><span>条文原文</span><span>${escapeHtml(lawVersionLabel)}</span></div>
-        <div class="viewer-text">${escapeHtml(data.full_text || JSON.stringify(data, null, 2))}</div>
+        ${lawBodyHtml}
       </div>
       ${upHtml}
     `;

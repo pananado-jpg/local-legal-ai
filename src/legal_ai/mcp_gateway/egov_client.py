@@ -20,8 +20,8 @@ import httpx
 
 from .uri import format_law_uri
 
-# Cache parser version: bump whenever MainProvision/SupplProvision parsing changes
-PARSER_VERSION = "v2_main_provision"
+# Cache parser version: bump whenever MainProvision/SupplProvision/indent parsing changes
+PARSER_VERSION = "v3_structured_indent"
 
 # 金融インハウス実務で頻出する法令略称（法令名簿の略称と衝突・不足するものを補強）
 FSA_LAW_ALIASES: dict[str, str] = {
@@ -99,29 +99,199 @@ def normalize_article_key(article: str | None) -> str | None:
     return "_".join(out) if out else None
 
 
-def _extract_text_from_egov_node(node: Any) -> str:
-    """e-Gov API v2 JSON tree -> clean Japanese text (excluding ruby <Rt>)."""
+def _extract_inline_text(node: Any) -> str:
+    """e-Gov API v2 JSON inline node (Sentence / Column / Title) -> clean single-line text without ruby <Rt>."""
     if isinstance(node, str):
         return node
     if isinstance(node, list):
-        return "".join(_extract_text_from_egov_node(x) for x in node)
+        return "".join(_extract_inline_text(x) for x in node)
     if isinstance(node, dict):
         tag = node.get("tag", "")
         if tag in ("Rt", "Rp"):
             return ""
         children = node.get("children") or []
-        text = "".join(_extract_text_from_egov_node(c) for c in children)
+        if tag == "Column":
+            return "".join(_extract_inline_text(c) for c in children).strip()
         if tag in (
-            "Paragraph",
-            "Item",
-            "Subitem1",
-            "Subitem2",
-            "ArticleTitle",
-            "ArticleCaption",
+            "ParagraphSentence",
+            "ItemSentence",
+            "Subitem1Sentence",
+            "Subitem2Sentence",
+            "Subitem3Sentence",
+            "Subitem4Sentence",
+            "ListSentence",
         ):
-            return text + "\n"
-        return text
+            # Column が複数ある条文（例: 定義表・読替規定）は全角スペースで区切る
+            col_parts = [
+                _extract_inline_text(c).strip() for c in children if isinstance(c, dict) and c.get("tag") == "Column"
+            ]
+            if col_parts:
+                return "　".join(p for p in col_parts if p)
+            return "".join(_extract_inline_text(c) for c in children).strip()
+        return "".join(_extract_inline_text(c) for c in children)
     return ""
+
+
+_SUB_TAG_META: dict[str, tuple[str, str, str, int]] = {
+    "Item": ("item", "ItemTitle", "ItemSentence", 1),
+    "Subitem1": ("subitem1", "Subitem1Title", "Subitem1Sentence", 2),
+    "Subitem2": ("subitem2", "Subitem2Title", "Subitem2Sentence", 3),
+    "Subitem3": ("subitem3", "Subitem3Title", "Subitem3Sentence", 4),
+    "Subitem4": ("subitem4", "Subitem4Title", "Subitem4Sentence", 5),
+}
+
+
+def _collect_structured_blocks(node: dict[str, Any], out: list[dict[str, Any]], parent_depth: int = 0) -> None:
+    """e-Gov JSON の Paragraph / Item / Subitem1..4 / List / TableStruct を階層構造ブロック列へ変換する。"""
+    tag = node.get("tag", "")
+    children = node.get("children") or []
+
+    if tag == "Paragraph":
+        num_txt = ""
+        sent_parts: list[str] = []
+        sub_nodes: list[dict[str, Any]] = []
+        for c in children:
+            if not isinstance(c, dict):
+                continue
+            ct = c.get("tag", "")
+            if ct == "ParagraphNum":
+                num_txt = _extract_inline_text(c).strip()
+            elif ct == "ParagraphSentence":
+                st = _extract_inline_text(c).strip()
+                if st:
+                    sent_parts.append(st)
+            else:
+                sub_nodes.append(c)
+        out.append(
+            {
+                "kind": "paragraph",
+                "depth": 0,
+                "num": num_txt,
+                "text": "".join(sent_parts),
+            }
+        )
+        for sn in sub_nodes:
+            _collect_structured_blocks(sn, out, parent_depth=0)
+        return
+
+    if tag in _SUB_TAG_META:
+        kind, title_tag, sent_tag, depth = _SUB_TAG_META[tag]
+        num_txt = ""
+        sent_parts = []
+        sub_nodes = []
+        for c in children:
+            if not isinstance(c, dict):
+                continue
+            ct = c.get("tag", "")
+            if ct == title_tag:
+                num_txt = _extract_inline_text(c).strip()
+            elif ct == sent_tag:
+                st = _extract_inline_text(c).strip()
+                if st:
+                    sent_parts.append(st)
+            else:
+                sub_nodes.append(c)
+        out.append(
+            {
+                "kind": kind,
+                "depth": depth,
+                "num": num_txt,
+                "text": "".join(sent_parts),
+            }
+        )
+        for sn in sub_nodes:
+            _collect_structured_blocks(sn, out, parent_depth=depth)
+        return
+
+    if tag == "List":
+        sent_parts = []
+        sub_nodes = []
+        for c in children:
+            if not isinstance(c, dict):
+                continue
+            if c.get("tag") == "ListSentence":
+                st = _extract_inline_text(c).strip()
+                if st:
+                    sent_parts.append(st)
+            else:
+                sub_nodes.append(c)
+        if sent_parts:
+            out.append(
+                {
+                    "kind": "list",
+                    "depth": min(parent_depth + 1, 5),
+                    "num": "",
+                    "text": "".join(sent_parts),
+                }
+            )
+        for sn in sub_nodes:
+            _collect_structured_blocks(sn, out, parent_depth=min(parent_depth + 1, 5))
+        return
+
+    if tag == "TableStruct":
+        rows: list[str] = []
+
+        def _walk_rows(tn: Any) -> None:
+            if isinstance(tn, list):
+                for x in tn:
+                    _walk_rows(x)
+            elif isinstance(tn, dict):
+                if tn.get("tag") == "TableRow":
+                    cells = [
+                        _extract_inline_text(cell).strip()
+                        for cell in (tn.get("children") or [])
+                        if isinstance(cell, dict) and cell.get("tag") == "TableColumn"
+                    ]
+                    if any(cells):
+                        rows.append(" | ".join(cells))
+                else:
+                    for ch in tn.get("children") or []:
+                        _walk_rows(ch)
+
+        _walk_rows(node)
+        if rows:
+            out.append(
+                {
+                    "kind": "table",
+                    "depth": min(parent_depth + 1, 5),
+                    "num": "",
+                    "text": "\n".join(rows),
+                }
+            )
+        return
+
+    for c in children:
+        if isinstance(c, dict):
+            _collect_structured_blocks(c, out, parent_depth=parent_depth)
+
+
+def _format_blocks_as_text(blocks: list[dict[str, Any]]) -> str:
+    """構造化条文ブロック列を全角インデント付きの読みやすいプレーンテキストへ整形する。"""
+    lines: list[str] = []
+    for blk in blocks:
+        depth = int(blk.get("depth") or 0)
+        indent = "　" * depth
+        num = str(blk.get("num") or "").strip()
+        txt = str(blk.get("text") or "").strip()
+        if blk.get("kind") == "table":
+            for rline in txt.splitlines():
+                lines.append(f"{indent}{rline}")
+        elif num and txt:
+            lines.append(f"{indent}{num}　{txt}")
+        elif txt:
+            lines.append(f"{indent}{txt}")
+        elif num:
+            lines.append(f"{indent}{num}")
+    return "\n".join(lines).strip()
+
+
+def _extract_text_from_egov_node(node: Any) -> str:
+    """e-Gov API v2 JSON tree -> clean Japanese text (excluding ruby <Rt>)."""
+    if isinstance(node, dict) and node.get("tag") == "Paragraph":
+        blks: list[dict[str, Any]] = []
+        _collect_structured_blocks(node, blks)
+        return _format_blocks_as_text(blks)
+    return _extract_inline_text(node).strip()
 
 
 def _walk_articles(
@@ -155,23 +325,31 @@ def _walk_articles(
                 caption = ""
                 title = ""
                 paragraphs: dict[str, str] = {}
+                structured_paragraphs: dict[str, list[dict[str, Any]]] = {}
                 for c in node.get("children") or []:
                     if not isinstance(c, dict):
                         continue
                     t = c.get("tag")
                     if t == "ArticleCaption":
-                        caption = _extract_text_from_egov_node(c).strip()
+                        caption = _extract_inline_text(c).strip()
                     elif t == "ArticleTitle":
-                        title = _extract_text_from_egov_node(c).strip()
+                        title = _extract_inline_text(c).strip()
                     elif t == "Paragraph":
                         pnum = str((c.get("attr") or {}).get("Num") or "1")
-                        paragraphs[pnum] = _extract_text_from_egov_node(c).strip()
-                full = "\n".join(x for x in [caption, title] + list(paragraphs.values()) if x).strip()
+                        p_blocks: list[dict[str, Any]] = []
+                        _collect_structured_blocks(c, p_blocks)
+                        structured_paragraphs[pnum] = p_blocks
+                        paragraphs[pnum] = _format_blocks_as_text(p_blocks)
+                header = "　".join(x for x in (caption, title) if x).strip()
+                body_parts = [header] if header else []
+                body_parts.extend(v for v in paragraphs.values() if v)
+                full = "\n".join(body_parts).strip()
                 rec = {
                     "num": num,
                     "caption": caption,
                     "title": title,
                     "paragraphs": paragraphs,
+                    "structured_paragraphs": structured_paragraphs,
                     "full_text": full,
                 }
                 if not in_suppl:
@@ -571,6 +749,8 @@ class EgovLawClient:
 
         p_clean: str | None = None
         text = art["full_text"]
+        struct_map: dict[str, list[dict[str, Any]]] = art.get("structured_paragraphs") or {}
+        structured_blocks: list[dict[str, Any]] = []
         if paragraph:
             p_clean = str(_knum(paragraph))
             p_text = (art.get("paragraphs") or {}).get(p_clean)
@@ -584,7 +764,12 @@ class EgovLawClient:
                     "error": f"paragraph_{p_clean}_not_found",
                     "error_kind": "not_found",
                 }
-            text = f"{art['caption']} {art['title']}\n{p_text}".strip()
+            header = "　".join(x for x in (art.get("caption") or "", art.get("title") or "") if x).strip()
+            text = f"{header}\n{p_text}".strip() if header else p_text
+            structured_blocks = list(struct_map.get(p_clean) or [])
+        else:
+            for p_blks in struct_map.values():
+                structured_blocks.extend(p_blks)
 
         uri = format_law_uri(law_id, article=art_key, paragraph=p_clean, as_of=as_of)
         return {
@@ -602,5 +787,6 @@ class EgovLawClient:
             "caption": art["caption"],
             "title": art["title"],
             "full_text": text,
+            "structured_blocks": structured_blocks,
             "upcoming_amendments": upcoming if include_unenforced else [],
         }

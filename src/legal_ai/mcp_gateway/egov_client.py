@@ -61,6 +61,36 @@ KANJI_DIGITS = {c: i for i, c in enumerate("〇一二三四五六七八九")}
 KANJI_DIGITS["○"] = 0
 
 
+def _validate_iso_date(raw: str | None) -> str | None:
+    """Strict YYYY-MM-DD calendar date validation (M2). Returns normalized ISO date or None."""
+    if not raw:
+        return None
+    s = raw.strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        return None
+    try:
+        dt.date.fromisoformat(s)
+        return s
+    except ValueError:
+        return None
+
+
+def _normalize_paragraph_key(paragraph: str | None) -> str | None:
+    """'第1項' / '２項' / '2' -> '1' / '2' safely without KeyError (M2)."""
+    if not paragraph:
+        return None
+    s = _squash(paragraph)
+    s = re.sub(r"^第", "", s)
+    s = re.sub(r"項$", "", s)
+    if not s:
+        return None
+    try:
+        n = _knum(s)
+        return str(n) if n > 0 else None
+    except (KeyError, ValueError):
+        return None
+
+
 def _rev_effective_date(rev: dict[str, Any]) -> str:
     return str(rev.get("amendment_enforcement_date") or rev.get("amendment_scheduled_enforcement_date") or "")
 
@@ -544,8 +574,20 @@ class EgovLawClient:
             ).fetchone()
             if row:
                 cached_payload = json.loads(row[1])
-                if not force_refresh and (self._is_fresh(row[0]) or not self.allow_network):
+                is_fresh = self._is_fresh(row[0])
+                if not force_refresh and is_fresh:
                     return cached_payload
+                if not self.allow_network:
+                    # M3: 期限切れオフラインキャッシュは stale=True を明示する
+                    return (
+                        cached_payload
+                        if is_fresh
+                        else {
+                            **cached_payload,
+                            "stale": True,
+                            "warning": "offline_cache_stale",
+                        }
+                    )
 
         if not self.allow_network:
             return {
@@ -651,6 +693,12 @@ class EgovLawClient:
 
         articles: dict[str, dict[str, Any]] = {}
         _walk_articles(data.get("law_full_text"), articles)
+        if not articles:
+            # M3: 空の条文マップはキャッシュ汚染を防ぐため永続化しない
+            return {}, {
+                "error": "egov_empty_articles_response",
+                "error_kind": "network",
+            }
 
         now_iso = dt.datetime.now(dt.UTC).isoformat()
         with contextlib.closing(sqlite3.connect(self.cache_db_path, timeout=5.0)) as con:
@@ -701,7 +749,18 @@ class EgovLawClient:
         ]
 
         chosen: dict[str, Any] | None = None
-        if as_of:
+        if as_of is not None:
+            as_of_valid = _validate_iso_date(as_of)
+            if not as_of_valid:
+                return {
+                    "found": False,
+                    "law_id": law_id,
+                    "law_title": self._by_id.get(law_id, {}).get("title", law_id),
+                    "requested_as_of": as_of,
+                    "error": f"invalid_as_of_date:{as_of}",
+                    "error_kind": "not_found",
+                }
+            as_of = as_of_valid
             enforced_before = [r for r in revisions if _rev_effective_date(r) and _rev_effective_date(r) <= as_of]
             if not enforced_before:
                 return {
@@ -766,7 +825,17 @@ class EgovLawClient:
         struct_map: dict[str, list[dict[str, Any]]] = art.get("structured_paragraphs") or {}
         structured_blocks: list[dict[str, Any]] = []
         if paragraph:
-            p_clean = str(_knum(paragraph))
+            p_clean = _normalize_paragraph_key(paragraph)
+            if not p_clean:
+                return {
+                    "found": False,
+                    "law_id": law_id,
+                    "law_title": law_title,
+                    "article": art_key,
+                    "paragraph": paragraph,
+                    "error": f"invalid_paragraph:{paragraph}",
+                    "error_kind": "not_found",
+                }
             p_text = (art.get("paragraphs") or {}).get(p_clean)
             if not p_text:
                 return {
@@ -879,6 +948,30 @@ class EgovLawClient:
 
         upcoming = [_format_revision_summary(r) for r in revisions if r.get("current_revision_status") == "UnEnforced"]
 
+        # M2: Strict YYYY-MM-DD validation for before_as_of / after_as_of
+        if after_as_of is not None:
+            v_after = _validate_iso_date(after_as_of)
+            if not v_after:
+                return {
+                    "found": False,
+                    "law_id": law_id,
+                    "article": art_key,
+                    "error": f"invalid_after_as_of_date:{after_as_of}",
+                    "error_kind": "not_found",
+                }
+            after_as_of = v_after
+        if before_as_of is not None:
+            v_before = _validate_iso_date(before_as_of)
+            if not v_before:
+                return {
+                    "found": False,
+                    "law_id": law_id,
+                    "article": art_key,
+                    "error": f"invalid_before_as_of_date:{before_as_of}",
+                    "error_kind": "not_found",
+                }
+            before_as_of = v_before
+
         # 1. Resolve after revision index
         after_idx: int | None = None
         if after_revision_id:
@@ -941,8 +1034,12 @@ class EgovLawClient:
         before_idx: int | None = None
         before_articles: dict[str, dict[str, Any]] = {}
         before_meta: dict[str, Any] = {}
-        intro_rev = after_rev
+        intro_rev: dict[str, Any] | None = None
         revisions_checked = 1
+        walkback_mode = not before_revision_id and not before_as_of
+        walkback_incomplete_error: str | None = None
+        walkback_incomplete_kind: str | None = None
+        walkback_found_change = False
 
         if before_revision_id:
             before_idx = next(
@@ -958,6 +1055,7 @@ class EgovLawClient:
                     "error": f"before_revision_not_found:{before_revision_id}",
                     "error_kind": "not_found",
                 }
+            intro_rev = after_rev
         elif before_as_of:
             before_idx = next(
                 (
@@ -976,9 +1074,23 @@ class EgovLawClient:
                     "error": f"no_revision_enforced_on_or_before_{before_as_of}",
                     "error_kind": "not_found",
                 }
+            intro_rev = after_rev
         else:
-            walk_end = min(len(revisions), after_idx + 1 + max(1, max_walkback))
-            for idx in range(after_idx + 1, walk_end):
+            # M1: 同日複数改正がある場合、各施行日の最終累積版（最初に出現する版）だけを比較対象にして URI 曖昧性を防ぐ
+            seen_eff_dates: set[str] = {after_eff} if after_eff else set()
+            distinct_candidates: list[int] = []
+            for idx in range(after_idx + 1, len(revisions)):
+                eff_d = _rev_effective_date(revisions[idx])
+                if eff_d and eff_d in seen_eff_dates:
+                    continue
+                if eff_d:
+                    seen_eff_dates.add(eff_d)
+                distinct_candidates.append(idx)
+                if len(distinct_candidates) >= max(1, max_walkback):
+                    break
+
+            prev_same_idx = after_idx
+            for idx in distinct_candidates:
                 cand_rev = revisions[idx]
                 cand_articles, cand_meta = self._get_articles_map(
                     law_id,
@@ -995,6 +1107,8 @@ class EgovLawClient:
                             "error": cand_meta["error"],
                             "error_kind": cand_meta.get("error_kind", "network"),
                         }
+                    walkback_incomplete_error = str(cand_meta["error"])
+                    walkback_incomplete_kind = str(cand_meta.get("error_kind") or "network")
                     break
                 revisions_checked += 1
                 cand_text = (cand_articles.get(art_key) or {}).get("full_text") or ""
@@ -1002,8 +1116,10 @@ class EgovLawClient:
                 before_articles = cand_articles
                 before_meta = cand_meta
                 if cand_text != after_text:
-                    intro_rev = revisions[idx - 1]
+                    intro_rev = revisions[prev_same_idx]
+                    walkback_found_change = True
                     break
+                prev_same_idx = idx
 
         if before_idx is None:
             return {
@@ -1044,8 +1160,20 @@ class EgovLawClient:
                 "error_kind": "not_found",
             }
 
+        # H6: 探索打ち切り・途中失敗時は「変更なし」と誤認させない
+        complete = True
+        status_note: str | None = None
         if before_text == after_text:
-            change_type = "unchanged"
+            if walkback_mode and walkback_incomplete_error:
+                change_type = "incomplete"
+                complete = False
+                status_note = f"過去版取得中断({walkback_incomplete_error})のため {before_eff or '?'}〜{after_eff or '?'} の範囲のみ確認済み。それ以前の改正は未確認。"
+            elif walkback_mode and not walkback_found_change and (before_idx + 1) < len(revisions):
+                change_type = "no_change_in_window"
+                complete = False
+                status_note = f"直近{revisions_checked}版（{before_eff or '?'}〜{after_eff or '?'}）では当該条文の変更なし。さらに古い改正を比較するには before_as_of を明示指定してください。"
+            else:
+                change_type = "unchanged"
         elif not before_text and after_text:
             change_type = "added"
         elif before_text and not after_text:
@@ -1104,7 +1232,11 @@ class EgovLawClient:
         )
 
         # Keep before/after compact when diff_unified already captures the full change (avoid double-counting tokens)
-        include_side_text = change_type == "unchanged" or (len(before_text) + len(after_text) <= 2400)
+        include_side_text = change_type in (
+            "unchanged",
+            "no_change_in_window",
+            "incomplete",
+        ) or (len(before_text) + len(after_text) <= 2400)
         is_stale = bool(rev_data.get("stale") or after_meta.get("stale") or before_meta.get("stale"))
         before_side: dict[str, Any] = {
             "uri": before_uri,
@@ -1134,9 +1266,17 @@ class EgovLawClient:
             "article": art_key,
             "caption": (after_art or before_art or {}).get("caption", ""),
             "title": (after_art or before_art or {}).get("title", ""),
-            "changed": change_type != "unchanged",
+            "changed": change_type in ("modified", "added", "repealed"),
             "change_type": change_type,
-            "amendment": _format_revision_summary(intro_rev),
+            "complete": complete,
+            "note": status_note,
+            "warning": walkback_incomplete_error,
+            "error_kind": walkback_incomplete_kind,
+            "amendment": (
+                _format_revision_summary(intro_rev)
+                if (intro_rev is not None and change_type in ("modified", "added", "repealed"))
+                else None
+            ),
             "before": before_side,
             "after": after_side,
             "changed_paragraphs": changed_paragraphs[:20],

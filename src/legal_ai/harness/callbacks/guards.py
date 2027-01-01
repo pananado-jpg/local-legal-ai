@@ -99,7 +99,9 @@ def _record_tool_evidence(
             added_any = True
         h = uri_to_handle.get(u)
         if not h and len(handle_to_uri) < 200:
-            h = f"S{len(handle_to_uri) + 1}"
+            next_num = int(tool_context.state.get("session:next_handle_num") or 1)
+            h = f"S{next_num}"
+            tool_context.state["session:next_handle_num"] = next_num + 1
             handle_to_uri[h] = u
             uri_to_handle[u] = h
             assigned_any = True
@@ -194,8 +196,12 @@ def _record_tool_evidence(
 
 
 def _truncate_response(resp: dict[str, Any], cap: int) -> dict[str, Any]:
-    """シリアライズ後文字数が必ず cap 以下になるよう決定論的にトリムする (H-8)。"""
+    """シリアライズ後文字数が必ず cap 以下になるよう決定論的にトリムする (H-8 / C1)。"""
     trimmed = dict(resp)
+    # C1: structured_blocks は右ペインUIビューア専用。LLMへ渡す前に必ず除去して巨大条文(金商法2条等)の膨張を防ぐ
+    trimmed.pop("structured_blocks", None)
+    if len(json.dumps(trimmed, ensure_ascii=False)) <= cap:
+        return trimmed
 
     # 1. comment_text + answer_text が揃っている場合、重複する full_text を先に落とす
     if trimmed.get("comment_text") and trimmed.get("answer_text") and isinstance(trimmed.get("full_text"), str):
@@ -236,8 +242,17 @@ def _truncate_response(resp: dict[str, Any], cap: int) -> dict[str, Any]:
         if len(json.dumps(trimmed, ensure_ascii=False)) <= cap:
             return trimmed
 
+    # 2b. 補助リスト（upcoming_amendments / revisions / changed_paragraphs 等）が大きければ先に縮める
+    for list_key in ("upcoming_amendments", "revisions", "changed_paragraphs"):
+        val_l = trimmed.get(list_key)
+        if isinstance(val_l, list) and len(val_l) > 3:
+            trimmed[list_key] = val_l[:3]
+            trimmed["truncated"] = True
+            if len(json.dumps(trimmed, ensure_ascii=False)) <= cap:
+                return trimmed
+
     # 3. 大きなテキストフィールドを安全に切り詰め
-    for field in ("full_text", "answer_text", "comment_text"):
+    for field in ("full_text", "answer_text", "comment_text", "diff_unified"):
         val = trimmed.get(field)
         if isinstance(val, str) and len(val) > 400:
             excess = len(json.dumps(trimmed, ensure_ascii=False)) - cap
@@ -247,26 +262,38 @@ def _truncate_response(resp: dict[str, Any], cap: int) -> dict[str, Any]:
             trimmed[field] = val[:keep] + "\n…（長さ上限により省略）"
             trimmed["truncated"] = True
 
-    # 4. 最終防波堤: それでも cap を超える場合は最大文字列フィールドを強制短縮
-    while len(json.dumps(trimmed, ensure_ascii=False)) > cap:
+    # 4. 最終防波堤: 必ず進捗を検証し無限ループを物理的に不可能にする (C1)
+    for _ in range(64):
+        cur_size = len(json.dumps(trimmed, ensure_ascii=False))
+        if cur_size <= cap:
+            break
         longest_k = max(
-            (k for k, v in trimmed.items() if isinstance(v, str)),
+            (k for k, v in trimmed.items() if isinstance(v, str) and len(v) > 64),
             key=lambda k: len(trimmed[k]),
             default=None,
         )
-        if longest_k is None or len(trimmed[longest_k]) <= 64:
-            if isinstance(trimmed.get("items"), list) and trimmed["items"]:
-                trimmed["items"].pop()
-                continue
+        if longest_k is not None:
+            new_len = max(63, len(trimmed[longest_k]) // 2)
+            trimmed[longest_k] = trimmed[longest_k][: min(new_len, 63)] + "…"
+            trimmed["truncated"] = True
+        else:
+            longest_list_k = max(
+                (k for k, v in trimmed.items() if isinstance(v, list) and len(v) > 0),
+                key=lambda k: len(json.dumps(trimmed[k], ensure_ascii=False)),
+                default=None,
+            )
+            if longest_list_k is None:
+                break
+            trimmed[longest_list_k] = trimmed[longest_list_k][:-1]
+            trimmed["truncated"] = True
+        if len(json.dumps(trimmed, ensure_ascii=False)) >= cur_size:
             break
-        trimmed[longest_k] = trimmed[longest_k][: max(64, len(trimmed[longest_k]) // 2)] + "…"
-        trimmed["truncated"] = True
 
     return trimmed
 
 
 def make_after_tool_guard(cfg: RuntimeConfig):
-    """ツール返却URIの証跡記録＋KVキャッシュ圧迫防止（max_tool_response_chars 厳格適用）。"""
+    """KVキャッシュ圧迫防止（先にトリム）→ 表示に残った一次資料URIのみ証跡記録 (C1 / M9)。"""
     cap = cfg.guards.max_tool_response_chars
 
     def _after_tool(
@@ -275,14 +302,34 @@ def make_after_tool_guard(cfg: RuntimeConfig):
         tool_context: ToolContext,
         tool_response: dict[str, Any],
     ) -> dict[str, Any] | None:
-        enriched = _record_tool_evidence(tool, args, tool_context, tool_response)
-        target = enriched if enriched is not None else tool_response
+        if not isinstance(tool_response, dict):
+            return None
+        working = dict(tool_response)
+        removed_blocks = working.pop("structured_blocks", None) is not None
+        was_truncated = removed_blocks
+        # "ref": "[S99]" 追記分の余裕を確保して先にトリム (M9: 表示されないアイテムにハンドルを発行しない)
+        n_items = len(working["items"]) if isinstance(working.get("items"), list) else 1
+        ref_headroom = min(cap // 3, max(40, n_items * 22))
+        trim_cap = max(256, cap - ref_headroom)
         try:
-            serialized = json.dumps(target, ensure_ascii=False)
+            serialized = json.dumps(working, ensure_ascii=False)
+            if len(serialized) > trim_cap:
+                working = _truncate_response(working, trim_cap)
+                was_truncated = True
         except TypeError:
+            pass
+        enriched = _record_tool_evidence(tool, args, tool_context, working)
+        final_obj = enriched if enriched is not None else working
+        # 最終確認: 万一 "ref" 付与後に cap を僅かに超えた場合も厳格に cap 以下へ収める
+        try:
+            if len(json.dumps(final_obj, ensure_ascii=False)) > cap:
+                final_obj = _truncate_response(final_obj, cap)
+                was_truncated = True
+                return final_obj
+        except TypeError:
+            pass
+        if enriched is not None:
             return enriched
-        if len(serialized) <= cap:
-            return enriched
-        return _truncate_response(target, cap)
+        return working if was_truncated else None
 
     return _after_tool

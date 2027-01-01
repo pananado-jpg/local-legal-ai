@@ -75,6 +75,24 @@ def _extract_json_dict(raw: str) -> dict[str, Any] | None:
     return None
 
 
+def _chunk_text_for_extraction(text: str, max_chunk_chars: int = 14000, max_chunks: int = 3) -> list[str]:
+    """H1: 長文回答（16,000字超）も段落境界で分割して取りこぼしなく抽出する。"""
+    if len(text) <= max_chunk_chars:
+        return [text]
+    chunks: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n and len(chunks) < max_chunks:
+        end = min(n, pos + max_chunk_chars)
+        if end < n:
+            nl = text.rfind("\n", pos + max_chunk_chars // 2, end)
+            if nl > pos:
+                end = nl + 1
+        chunks.append(text[pos:end])
+        pos = end
+    return chunks
+
+
 def extract_statute_mentions_via_local_llm(
     cfg: RuntimeConfig,
     answer_text: str,
@@ -97,9 +115,34 @@ def extract_statute_mentions_via_local_llm(
     if candidate_law_titles:
         uniq = list(dict.fromkeys(t for t in candidate_law_titles if t))[:12]
         cand_block = "参考（この調査で参照した法令正式名称候補）：\n" + "\n".join(f"- {t}" for t in uniq) + "\n\n"
-    user_prompt = (
-        f"{cand_block}以下の本文から言及されているすべての法令・条文をJSONで抽出せよ：\n\n{answer_text[:16000]}"
-    )
+
+    chunks = _chunk_text_for_extraction(answer_text)
+    merged: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    any_succeeded = False
+
+    for chunk in chunks:
+        chunk_res = _extract_single_chunk(cfg, model_id, cand_block, chunk, timeout_sec=timeout_sec)
+        if chunk_res is None:
+            continue
+        any_succeeded = True
+        for item in chunk_res:
+            key = (str(item.get("law_name") or ""), str(item.get("article") or ""))
+            if key not in seen_pairs:
+                seen_pairs.add(key)
+                merged.append(item)
+    return merged if any_succeeded else None
+
+
+def _extract_single_chunk(
+    cfg: RuntimeConfig,
+    model_id: str,
+    cand_block: str,
+    chunk_text: str,
+    *,
+    timeout_sec: float = 25.0,
+) -> list[dict[str, Any]] | None:
+    user_prompt = f"{cand_block}以下の本文から言及されているすべての法令・条文をJSONで抽出せよ：\n\n{chunk_text}"
 
     prefix = '{"mentions": ['
     prefill_payload: dict[str, Any] = {

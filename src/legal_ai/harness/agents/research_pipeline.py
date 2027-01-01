@@ -423,7 +423,10 @@ def _extract_law_mentions_in_span(
     return found
 
 
-_HANDLE_REF_RE = re.compile(r"(?:\[|【)\s*(S\d{1,3})\s*(?:\]|】)")
+# H3: 単一・複数列挙([S1, S2] / [S1・S2] / [S1/S2])および全角括弧(［S1］/【S1】)を網羅捕捉
+_HANDLE_GROUP_RE = re.compile(r"(?:\[|【|［)\s*(S\d{1,4}(?:\s*[,、・/／\s]\s*S\d{1,4})*)\s*(?:\]|】|］)")
+_SINGLE_HANDLE_TOKEN_RE = re.compile(r"\b(S\d{1,4})\b")
+_STRAY_BRACKET_HANDLE_RE = re.compile(r"(?:\[|【|［)[^\]】］]{0,40}\b(S\d{1,4})\b[^\]】］]{0,40}(?:\]|】|］)")
 _TRAILING_LAW_ASSIGN_RE = re.compile(
     r"^[、・および及び並びに\s0-9０-９一二三四五六七八九十百千条の]*は[、,\s]*"
     r"([一-龥ァ-ヶー]{2,30}?(?:に関する内閣府令|施行規則|施行細則|施行令|内閣府令|省令|府令|政令|規則|法))"
@@ -432,7 +435,7 @@ _TRAILING_LAW_ASSIGN_RE = re.compile(
 
 
 def _expand_citation_handles(text: str, handle_to_uri: dict[str, str]) -> tuple[str, list[str], list[str]]:
-    """Expand short session handles (`[S1]` -> `[law:...]`) deterministically.
+    """Expand short session handles (`[S1]`, `[S1, S2]`, `［S3］` -> `[law:...]`) deterministically (H3).
     Returns (expanded_text, expanded_uris, unknown_handles).
     """
     if not text:
@@ -441,17 +444,26 @@ def _expand_citation_handles(text: str, handle_to_uri: dict[str, str]) -> tuple[
     unknown_handles: list[str] = []
 
     def _repl(m: re.Match[str]) -> str:
+        ids = _SINGLE_HANDLE_TOKEN_RE.findall(m.group(1))
+        out_parts: list[str] = []
+        for hid in ids:
+            uri = handle_to_uri.get(hid)
+            if uri:
+                if uri not in expanded_uris:
+                    expanded_uris.append(uri)
+                out_parts.append(f"[{uri}]")
+            else:
+                if hid not in unknown_handles:
+                    unknown_handles.append(hid)
+                out_parts.append(f"[{hid}]")
+        return " ".join(out_parts)
+
+    new_text = _HANDLE_GROUP_RE.sub(_repl, text)
+    # Fail-closed: catch any remaining bracketed S\d+ (e.g., mixed text `[参照: S99]`)
+    for m in _STRAY_BRACKET_HANDLE_RE.finditer(new_text):
         hid = m.group(1)
-        uri = handle_to_uri.get(hid)
-        if uri:
-            if uri not in expanded_uris:
-                expanded_uris.append(uri)
-            return f"[{uri}]"
         if hid not in unknown_handles:
             unknown_handles.append(hid)
-        return m.group(0)
-
-    new_text = _HANDLE_REF_RE.sub(_repl, text)
     return new_text, expanded_uris, unknown_handles
 
 
@@ -1096,11 +1108,13 @@ class AnswerCitationGateAgent(BaseAgent):
 
                 if extracted is not None:
                     used_llm_extractor = True
+                    llm_covered_arts: set[str] = set()
                     for ex in extracted:
                         art_key = normalize_article_key(str(ex.get("article") or ""))
                         if not art_key:
                             continue
                         art_norm = art_key.replace("_", "-")
+                        llm_covered_arts.add(art_norm)
                         art_disp, _ = _format_article_display_and_variants(
                             art_key.replace("_", "の").replace("-", "の")
                         )
@@ -1141,6 +1155,10 @@ class AnswerCitationGateAgent(BaseAgent):
                                     "raw_span": raw_span,
                                 }
                             )
+                    # H1: LLM抽出が空([])や一部取りこぼしを返しても、決定論スキャンが見つけた条文は絶対に素通ししない
+                    for ci in context_items:
+                        if ci["art_norm"] not in llm_covered_arts:
+                            items_to_verify.append(ci)
 
             if not used_llm_extractor:
                 items_to_verify.extend(context_items)

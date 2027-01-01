@@ -1207,11 +1207,28 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         if not rec.messages:
             raise HTTPException(status_code=400, detail="session_has_no_messages")
 
-        writer_app, eff_llm = await _get_writer_app(use_llm=req.use_llm)
+        # M4: 最初の await より前に session_jobs を同期予約し、同セッションへの同時二重起案レースを防止する
+        queue: asyncio.Queue[dict[str, str] | None] = asyncio.Queue()
+        job_state: dict[str, Any] = {
+            "running": True,
+            "cancelled": False,
+            "steps": {},
+            "thought_text": "",
+            "answer_text": "",
+            "subscribers": {queue},
+        }
+        session_jobs[session_id] = job_state
+
         try:
-            writer_app.registry.get(req.template_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=400, detail=str(exc.args[0])) from exc
+            writer_app, eff_llm = await _get_writer_app(use_llm=req.use_llm)
+            try:
+                writer_app.registry.get(req.template_id)
+            except KeyError as exc:
+                raise HTTPException(status_code=400, detail=str(exc.args[0])) from exc
+        except Exception:
+            if session_jobs.get(session_id) is job_state:
+                session_jobs.pop(session_id, None)
+            raise
 
         extra_mats: list[MaterialItem] = []
         if req.extra_notes.strip():
@@ -1237,17 +1254,6 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             session_id=session_id,
             matter_id=rec.matter_id,
         )
-
-        queue: asyncio.Queue[dict[str, str] | None] = asyncio.Queue()
-        job_state: dict[str, Any] = {
-            "running": True,
-            "cancelled": False,
-            "steps": {},
-            "thought_text": "",
-            "answer_text": "",
-            "subscribers": {queue},
-        }
-        session_jobs[session_id] = job_state
 
         def _pack(event: str, payload: dict[str, Any]) -> dict[str, str]:
             return {"event": event, "data": json.dumps(payload, ensure_ascii=False)}
@@ -1304,7 +1310,11 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     else:
                         raise
 
-                if session_id in deleted_sessions:
+                if session_id in deleted_sessions or job_state.get("cancelled"):
+                    # H5: セッション削除・キャンセル済みならディスク上の孤児 .docx を即座に破棄
+                    if draft_res.docx_path:
+                        with contextlib.suppress(OSError):
+                            pathlib.Path(draft_res.docx_path).unlink(missing_ok=True)
                     return
                 res_dict = draft_res.model_dump()
                 has_file = bool(res_dict.pop("docx_path", None))
@@ -1548,7 +1558,11 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                         else:
                             raise
 
-                    if session_id in deleted_sessions:
+                    if session_id in deleted_sessions or job_state.get("cancelled"):
+                        # H5: セッション削除・キャンセル済みならディスク上の孤児 .docx を即座に破棄
+                        if draft_res.docx_path:
+                            with contextlib.suppress(OSError):
+                                pathlib.Path(draft_res.docx_path).unlink(missing_ok=True)
                         return
                     res_dict = draft_res.model_dump()
                     has_file = bool(res_dict.pop("docx_path", None))
@@ -1580,6 +1594,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     return
 
                 if req.mode == "adk":
+                    adk_completed = False
+                    adk_gate_st = "unknown"
+                    adk_citations: list[dict[str, Any]] = []
                     await _emit(
                         "step_update",
                         {
@@ -1750,16 +1767,9 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                             rec.updated_at = _now_iso()
                             await asyncio.to_thread(_persist_session, rec)
                         await _emit("assistant_message", assistant_msg)
-                        if (
-                            writing_intent == "research_then_write"
-                            and gate_st != "clarification"
-                            and session_id not in deleted_sessions
-                        ):
-                            await _auto_chain_write(list(rec.messages))
-                        elif citations:
-                            await _emit("viewer_suggest", {"uri": citations[0]["uri"]})
-                        await _emit("done", {"ok": True})
-                        return
+                        adk_completed = True
+                        adk_gate_st = gate_st
+                        adk_citations = citations
                     except asyncio.CancelledError:
                         raise
                     except Exception as e:  # noqa: BLE001
@@ -1771,6 +1781,34 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                                 "label": f"ADK LLM接続不可のため高速実データ検索へ自動切替 ({type(e).__name__})",
                             },
                         )
+
+                    # M5: 調査完了後の自動メモ起案は ADK 例外捕捉の外で独立実行し、起案失敗で「LLM接続不可」誤表示を防ぐ
+                    if adk_completed:
+                        if (
+                            writing_intent == "research_then_write"
+                            and adk_gate_st != "clarification"
+                            and session_id not in deleted_sessions
+                        ):
+                            try:
+                                await _auto_chain_write(list(rec.messages))
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception as w_exc:
+                                logger.exception("Auto-chained Word drafting failed")
+                                w_err = f"Wordメモの自動起案に失敗しました ({type(w_exc).__name__}: {str(w_exc)[:180]})"
+                                await _emit(
+                                    "step_update",
+                                    {
+                                        "step": "writing_error",
+                                        "status": "warning",
+                                        "label": w_err,
+                                    },
+                                )
+                                await _emit("error", {"message": w_err})
+                        elif adk_citations:
+                            await _emit("viewer_suggest", {"uri": adk_citations[0]["uri"]})
+                        await _emit("done", {"ok": True})
+                        return
 
                 # ---- Direct Real-Data Research Flow ----
                 await _emit(
@@ -1791,7 +1829,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     matter_id=req.matter_id,
                     session_id=session_id,
                 )
-                if session_id in deleted_sessions:
+                if session_id in deleted_sessions or job_state.get("cancelled"):
                     return
                 syn_hits = q_res["synonyms_expanded"]
                 law_refs = q_res["laws_resolved"]

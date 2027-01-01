@@ -156,14 +156,65 @@ def _check_outline_singletons(doc_json: dict[str, Any]) -> list[str]:
     return issues
 
 
+def _cleanup_docx_paths(out_path: pathlib.Path) -> None:
+    """H5: キャンセル・セッション削除時に生成中/生成直後の .docx/.tmp を確実に破棄する。"""
+    for p in (out_path, out_path.with_suffix(".docx.tmp")):
+        try:
+            if p.exists():
+                p.unlink()
+        except OSError:
+            pass
+
+
+async def _run_render_with_cancel_cleanup(
+    render_fn: Any,
+    doc_json: dict[str, Any],
+    template_path: pathlib.Path,
+    out_path: pathlib.Path,
+    authority_resolver: Any,
+) -> dict[str, Any]:
+    """H5: レンダースレッド実行中に CancelledError が起きても、スレッド完了直後に生成ファイルを必ず削除する。"""
+    loop = asyncio.get_running_loop()
+    fut = loop.run_in_executor(
+        None,
+        lambda: render_fn(
+            doc_json,
+            template_path,
+            out_path,
+            authority_resolver=authority_resolver,
+        ),
+    )
+    try:
+        return await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        fut.add_done_callback(lambda _f: _cleanup_docx_paths(out_path))
+        _cleanup_docx_paths(out_path)
+        raise
+
+
 def verify_draft_citations(
     doc_json: dict[str, Any],
     allowed_uris: set[str] | None,
     service: PublicLegalService,
 ) -> tuple[list[str], list[str]]:
-    """Template-agnostic citation verification across ALL strings & structured citations in doc_json.
+    """Template-agnostic citation verification across ALL strings & structured citations in doc_json (H4).
+    Checks:
+      1. Structured citation URIs & inline URIs against allowed_uris + live DB existence
+      2. Unexpanded internal short handles (`[S1]`, `[S2, S3]`, `［S7］`) in any prose/heading/table
+      3. Direct statute mentions (`会社法第999条` 等) and court case mentions (`最判...`) in all prose/headings/tables
     Returns (gate_errors, network_errors).
     """
+    from legal_ai.harness.agents.research_pipeline import (
+        _COURT_CASE_RE,
+        _HANDLE_GROUP_RE,
+        _STRAY_BRACKET_HANDLE_RE,
+        _is_case_verified,
+        _normalize_for_legal_scan,
+        _scan_statute_article_citations,
+    )
+    from legal_ai.mcp_gateway.egov_client import normalize_article_key
+    from legal_ai.mcp_gateway.uri import parse_unified_uri
+
     gate_errors: list[str] = []
     network_errors: list[str] = []
     supported_schemes = service.registry.schemes()
@@ -199,7 +250,17 @@ def verify_draft_citations(
             continue
         _queue_uri(raw_uri)
 
+    # H4: Stray internal `[S#]` handles must NEVER reach client-facing memos
+    stray_handles: list[str] = []
     for s in all_strings:
+        for hm in _HANDLE_GROUP_RE.finditer(s):
+            tok = hm.group(0).strip()
+            if tok not in stray_handles:
+                stray_handles.append(tok)
+        for sm in _STRAY_BRACKET_HANDLE_RE.finditer(s):
+            tok = f"[{sm.group(1)}]"
+            if tok not in stray_handles:
+                stray_handles.append(tok)
         for cand in extract_uri_candidates(s):
             if ":" not in cand:
                 continue
@@ -213,6 +274,29 @@ def verify_draft_citations(
                 continue
             _queue_uri(cand)
 
+    if stray_handles:
+        gate_errors.append(
+            f"未展開の内部参照ハンドル残存: {', '.join(stray_handles[:5])} はメモ本文に残さず、citations 配列へ正規URIで記載してください。"
+        )
+
+    verified_auths: list[dict[str, Any]] = []
+    verified_law_articles: set[tuple[str, str]] = set()
+    network_law_pairs: set[tuple[str, str]] = set()
+
+    def _index_verified_doc(uri: str, doc: dict[str, Any]) -> None:
+        verified_auths.append(doc)
+        parsed = parse_unified_uri(uri, allowed_schemes=supported_schemes)
+        if parsed.get("scheme") == "law" and parsed.get("law_id"):
+            lid = str(parsed["law_id"])
+            art = str(parsed.get("article") or "").replace("_", "-")
+            if art:
+                verified_law_articles.add((lid, art))
+        for sr in doc.get("statute_refs") or []:
+            if isinstance(sr, dict) and sr.get("law_id") and sr.get("article"):
+                ak = normalize_article_key(str(sr["article"]))
+                if ak:
+                    verified_law_articles.add((str(sr["law_id"]), ak.replace("_", "-")))
+
     for uri in uris_to_check:
         if allowed_uris is not None and uri not in allowed_uris:
             gate_errors.append(f"未提供URI引用: `{uri}` は提供された DraftingBundle の一次資料一覧にありません。")
@@ -223,8 +307,82 @@ def verify_draft_citations(
                 network_errors.append(
                     f"引用照合不能（通信/DB未接続）: `{uri}` ({doc.get('error', doc.get('error_kind'))})"
                 )
+                parsed = parse_unified_uri(uri, allowed_schemes=supported_schemes)
+                if parsed.get("scheme") == "law" and parsed.get("law_id") and parsed.get("article"):
+                    network_law_pairs.add(
+                        (
+                            str(parsed["law_id"]),
+                            str(parsed["article"]).replace("_", "-"),
+                        )
+                    )
             else:
                 gate_errors.append(f"URI不実在: `{uri}` は一次資料DBに存在しません。")
+        else:
+            _index_verified_doc(uri, doc)
+
+    # Also index any additional allowed_uris from the bundle for statute/case cross-check
+    if allowed_uris:
+        for au in sorted(allowed_uris):
+            if au in seen_u:
+                continue
+            doc = service.get_text(au, context_window=0)
+            if doc.get("found"):
+                _index_verified_doc(au, doc)
+
+    # H4: Check explicit statute mentions & court case mentions across all prose/headings/tables
+    verified_text_blob = _normalize_for_legal_scan(
+        "\n".join(f"{a.get('title', '')}\n{a.get('full_text', '')}" for a in verified_auths)
+    )
+    if verified_text_blob:
+        for scanned in _scan_statute_article_citations(service, verified_text_blob):
+            if scanned["status"] == "resolved" and scanned["law_id"]:
+                verified_law_articles.add((scanned["law_id"], scanned["art_norm"]))
+
+    memo_prose = "\n".join(s for s in all_strings if s and s.strip())
+    if memo_prose:
+        checked_statutes: set[tuple[str, str, str]] = set()
+        for item in _scan_statute_article_citations(service, memo_prose):
+            # Check all direct law+article citations and explicit unresolved laws across headings/body/tables
+            if item.get("attribution") != "direct" and item["status"] != "unresolved_law":
+                continue
+            st_kind = item["status"]
+            art_norm = item["art_norm"]
+            art_disp = item["art_disp"]
+            law_title = item["law_title"]
+            lid = item["law_id"]
+            if st_kind == "resolved" and lid:
+                key = ("resolved", lid, art_norm)
+                if key in checked_statutes:
+                    continue
+                checked_statutes.add(key)
+                if (lid, art_norm) in verified_law_articles or (
+                    lid,
+                    art_norm,
+                ) in network_law_pairs:
+                    continue
+                gate_errors.append(
+                    f"条文根拠未確認: メモ本文・見出し・表に「{law_title}{art_disp}」の記載がありますが、該当条文の裏付けとなる一次資料が検証されていません。"
+                )
+            elif st_kind == "unresolved_law":
+                key = ("unresolved", law_title, art_norm)
+                if key in checked_statutes:
+                    continue
+                checked_statutes.add(key)
+                if item["raw_span"] in verified_text_blob:
+                    continue
+                gate_errors.append(
+                    f"未確認法令引用: 「{law_title}{art_disp}」は法令名簿および提供一次資料で確認できません。"
+                )
+
+        norm_prose = _normalize_for_legal_scan(memo_prose)
+        checked_cases: set[str] = set()
+        for cm in _COURT_CASE_RE.finditer(norm_prose):
+            case_ref = cm.group(0)
+            if case_ref in checked_cases:
+                continue
+            checked_cases.add(case_ref)
+            if not _is_case_verified(case_ref, verified_auths, verified_text_blob):
+                gate_errors.append(f"判例根拠未確認: 「{case_ref}」に言及していますが、提供一次資料で確認できません。")
 
     return gate_errors, network_errors
 
@@ -614,7 +772,7 @@ class DeterministicDocxRenderAgent(BaseAgent):
         def _resolve_auth(uri: str) -> dict[str, Any]:
             return self._service.get_text(uri, context_window=0)
 
-        rendered = await asyncio.to_thread(
+        rendered = await _run_render_with_cancel_cleanup(
             render_fn,
             draft_json,
             tpl.docx_template_path,
@@ -1058,7 +1216,7 @@ class LegalWriterApp:
         def _resolve_auth(uri: str) -> dict[str, Any]:
             return self.service.get_text(uri, context_window=0)
 
-        rendered = await asyncio.to_thread(
+        rendered = await _run_render_with_cancel_cleanup(
             render_fn,
             validated_json,
             tpl.docx_template_path,

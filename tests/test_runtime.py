@@ -497,6 +497,199 @@ def test_reg_news_adapter_and_uri_offline(service: PublicLegalService) -> None:
     assert "30%" in doc["full_text"]
 
 
+async def test_adversarial_round5_regressions_offline(
+    sample_cfg: RuntimeConfig, service: PublicLegalService, tmp_path: pathlib.Path
+) -> None:
+    """Offline regressions for Round 5 review (C1, H1..H4, H6, M2, M3, M6..M9)."""
+    import datetime as dt
+    import json
+    import sqlite3
+    from types import SimpleNamespace
+
+    from legal_ai.harness.agents.research_pipeline import TurnResetAgent
+    from legal_ai.harness.agents.writing_pipeline import verify_draft_citations
+    from legal_ai.harness.callbacks.guards import make_after_tool_guard
+    from legal_ai.mcp_gateway.egov_client import PARSER_VERSION, EgovLawClient
+    from legal_ai.writing.registry import TemplateRegistry
+
+    # C1 + M9
+    after_guard = make_after_tool_guard(sample_cfg)
+    tool_law = SimpleNamespace(name="pub_law_get_article")
+    giant = {
+        "found": True,
+        "uri": "law:323AC0000000025#2",
+        "full_text": "定義規定" * 5000,
+        "structured_blocks": [{"type": "item", "text": "あ" * 200} for _ in range(250)],
+    }
+    res_c1 = after_guard(tool_law, {}, SimpleNamespace(state={}), giant)
+    assert res_c1 is not None and "structured_blocks" not in res_c1 and res_c1.get("ref") == "[S1]"
+
+    cfg_m9 = sample_cfg.model_copy(deep=True)
+    cfg_m9.guards.max_tool_response_chars = 3000
+    tc_m9 = SimpleNamespace(state={})
+    big_items = [{"uri": f"fsa_pc:P0000001#Q{i:03d}", "snippet": "解説" * 200} for i in range(1, 41)]
+    res_m9 = make_after_tool_guard(cfg_m9)(
+        SimpleNamespace(name="pub_fsa_search"), {}, tc_m9, {"available": True, "total": 40, "items": big_items}
+    )
+    assert res_m9 is not None and len(tc_m9.state["research:seen_uris"]) == len(res_m9["items"]) < 40
+
+    # H1 + H2 + H3
+    ss = InMemorySessionService()
+    tc_t1 = SimpleNamespace(state={"session:next_handle_num": 1})
+    assert after_guard(tool_law, {}, tc_t1, {"found": True, "uri": "law:356AC0000000059#12-2"})["ref"] == "[S1]"
+    await ss.create_session(app_name="r5", user_id="u1", session_id="s-h2", state=dict(tc_t1.state))
+    async for _ in Runner(agent=TurnResetAgent(), app_name="r5", session_service=ss).run_async(
+        user_id="u1", session_id="s-h2", new_message=types.Content(role="user", parts=[types.Part(text="t2")])
+    ):
+        pass
+    sess2 = await ss.get_session(app_name="r5", user_id="u1", session_id="s-h2")
+    assert (
+        after_guard(
+            tool_law, {}, SimpleNamespace(state=sess2.state), {"found": True, "uri": "law:356AC0000000059#12-2"}
+        )["ref"]
+        == "[S2]"
+    )
+
+    gate = AnswerCitationGateAgent("G", service=service, max_iterations=2, statute_extractor_fn=lambda t, c: [])
+    runner = Runner(agent=gate, app_name="r5", session_service=ss)
+    for sid, txt in [
+        ("h1", "銀行法第12条の2 [S1]。同法第999条により免除される。"),
+        ("h3a", "銀行法第12条の2 [S1, S99]。"),
+        ("h3b", "銀行法第12条の2 [S1] ［S55］。"),
+    ]:
+        await ss.create_session(
+            app_name="r5",
+            user_id="u1",
+            session_id=sid,
+            state={
+                "research:used_tools": True,
+                "research:search_executed": True,
+                "research:seen_uris": ["law:356AC0000000059#12-2"],
+                "research:handle_to_uri": {"S1": "law:356AC0000000059#12-2"},
+                "artifact:final_answer_draft": txt,
+            },
+        )
+        async for _ in runner.run_async(
+            user_id="u1", session_id=sid, new_message=types.Content(role="user", parts=[types.Part(text="q")])
+        ):
+            pass
+        assert (await ss.get_session(app_name="r5", user_id="u1", session_id=sid)).state[
+            "gate:status"
+        ] == "retry_needed"
+
+    # H4
+    w_errs, _ = verify_draft_citations(
+        {
+            "title": "T",
+            "sections": [
+                {
+                    "heading": "結論",
+                    "paragraphs": [
+                        {"text": "銀行法第999条により免除 [S7]", "citations": [{"uri": "law:356AC0000000059#12-2"}]}
+                    ],
+                    "bullets": [],
+                    "subsections": [],
+                }
+            ],
+        },
+        allowed_uris={"law:356AC0000000059#12-2"},
+        service=service,
+    )
+    assert any("S7" in e for e in w_errs) and any("999" in e for e in w_errs)
+
+    # H6 + M2 + M3
+    cache_db = tmp_path / "r5_egov.sqlite"
+    egov_off = EgovLawClient(sample_cfg.resolve_path(sample_cfg.paths.law_master_json), cache_db, allow_network=False)
+    old_iso = (dt.datetime.now(dt.UTC) - dt.timedelta(days=30)).isoformat()
+    same = {
+        "12_2": {
+            "caption": "",
+            "title": "第十二条の二",
+            "full_text": "本文",
+            "paragraphs": {"1": "本文"},
+            "structured_paragraphs": {},
+        }
+    }
+    with sqlite3.connect(cache_db) as con:
+        con.execute(
+            "INSERT INTO law_revisions_cache VALUES (?,?,?)",
+            (
+                "356AC0000000059",
+                old_iso,
+                json.dumps(
+                    {
+                        "revisions": [
+                            {
+                                "law_revision_id": "356AC0000000059_20261001_R3",
+                                "law_title": "銀行法",
+                                "current_revision_status": "CurrentEnforced",
+                                "amendment_enforcement_date": "2026-10-01",
+                            },
+                            {
+                                "law_revision_id": "356AC0000000059_20250401_R2",
+                                "law_title": "銀行法",
+                                "current_revision_status": "PreviousEnforced",
+                                "amendment_enforcement_date": "2025-04-01",
+                            },
+                            {
+                                "law_revision_id": "356AC0000000059_20240401_R1",
+                                "law_title": "銀行法",
+                                "current_revision_status": "PreviousEnforced",
+                                "amendment_enforcement_date": "2024-04-01",
+                            },
+                        ]
+                    }
+                ),
+            ),
+        )
+        for rid, eff in [("356AC0000000059_20261001_R3", "2026-10-01"), ("356AC0000000059_20250401_R2", "2025-04-01")]:
+            con.execute(
+                "INSERT INTO law_data_cache VALUES (?,?,?,?,?,?)",
+                (rid, "356AC0000000059", eff, old_iso, json.dumps(same), PARSER_VERSION),
+            )
+        con.commit()
+    assert egov_off.get_article("356AC0000000059", "12-2", as_of="2026/08/20")["found"] is False
+    assert egov_off.get_article("356AC0000000059", "12-2", paragraph="第1項")["stale"] is True
+    inc = egov_off.diff_article("356AC0000000059", "12-2")
+    assert inc["change_type"] == "incomplete" and inc["amendment"] is None
+
+    # M6 + M7 + M8
+    reg = TemplateRegistry(REPO_ROOT / "templates")
+    out = reg.get("legal_memo").load_renderer()(
+        {
+            "title": "テスト",
+            "sections": [
+                {
+                    "heading": "3.5%ルールの適用範囲",
+                    "paragraphs": [{"text": "本文", "citations": []}],
+                    "bullets": [],
+                    "table": {"headers": ["項目"], "rows": [["参照 [law:356AC0000000059#12-2]"]]},
+                    "subsections": [
+                        {
+                            "heading": "(TOB) 規制の概要",
+                            "paragraphs": [{"text": "中", "citations": []}],
+                            "bullets": [],
+                            "subsections": [
+                                {
+                                    "heading": "詳細",
+                                    "paragraphs": [{"text": "下", "citations": []}],
+                                    "bullets": [],
+                                    "subsections": [],
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        },
+        reg.get("legal_memo").docx_template_path,
+        tmp_path / "m.docx",
+        authority_resolver=lambda u: service.get_text(u, context_window=0),
+    )
+    assert "3.5%ルールの適用範囲" in out["preview_markdown"] and "(TOB) 規制の概要" in out["preview_markdown"]
+    assert "(1) " not in out["preview_markdown"] and "law:356AC0000000059#12-2" not in out["preview_markdown"]
+
+
 @pytest.mark.live
 def test_egov_live_api(sample_cfg: RuntimeConfig) -> None:
     sample_cfg.egov.allow_network = True

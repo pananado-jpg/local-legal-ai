@@ -51,8 +51,12 @@ _COMBINED_INLINE_URI_RE = re.compile(
     f"(?:{_INLINE_BRACKET_URI_RE.pattern})|(?:({_KNOWN_URI_BODY}))",
     re.IGNORECASE,
 )
+# M6: 小数点(3.5%ルール)や略語((TOB) 規制)を誤削除しない厳密な見出し番号除去パターン
 _LEADING_NUM_RE = re.compile(
-    r"^(?:[0-9０-９]+[\.\．、\)）]\s*|\([0-9a-zA-ZivxlcdmIVXLCDM]+\)\s*|（[0-9a-zA-ZivxlcdmIVXLCDM]+）\s*)"
+    r"^(?:"
+    r"[0-9０-９]+(?:\.(?!\d)|[．、\)）])\s*"
+    r"|[\(（](?:[0-9０-９]+|[ivx]{1,4}|[a-z])[\)）]\s*"
+    r")"
 )
 _INTERNAL_ID_SUFFIX_RE = re.compile(
     r"\s*[\(（](?:(?:P\d+#Q\d+)|(?:H\d+(?:#\d+)?)|(?:(?:law|fsa_gl|fsa_qa|fsa_pc|reg_news|hanrei):[^\)）]+))[\)）]\s*$",
@@ -362,6 +366,51 @@ def _format_footnote_text(
     return body_fn, meta
 
 
+def _render_inline_text_with_footnotes(
+    p: Any,
+    raw_text: str,
+    fn_mgr: FootnoteManager,
+    footnotes_log: list[dict[str, Any]],
+    authority_resolver: Callable[[str], dict[str, Any]] | None,
+    *,
+    size_pt: float = 10.5,
+    bold: bool = False,
+    color: RGBColor = INK,
+) -> str:
+    """M8: Render any string (table cell, caption, heading, missing_field) into paragraph `p`,
+    automatically converting inline `[scheme:...]` or bare known URIs into native OOXML footnotes.
+    Returns clean Markdown preview text with `[^N]` markers.
+    """
+    text = sanitize_xml_text(raw_text or "")
+    md_parts: list[str] = []
+    last_pos = 0
+    prev_was_fn = False
+    for m in _COMBINED_INLINE_URI_RE.finditer(text):
+        seg = text[last_pos : m.start()]
+        if seg:
+            _style_run(p.add_run(seg), size_pt=size_pt, bold=bold, color=color)
+            md_parts.append(seg)
+            prev_was_fn = False
+        uri_tok = (m.group(1) or m.group(2) or "").rstrip(".,、。の")
+        if uri_tok:
+            fn_txt, meta = _format_footnote_text(CitationRef(uri=uri_tok), authority_resolver)
+            fn_id = fn_mgr.add_reference(
+                p,
+                fn_txt,
+                url=meta.get("source_url"),
+                add_separator=prev_was_fn,
+            )
+            prev_was_fn = True
+            footnotes_log.append({"index": fn_id, **meta})
+            md_parts.append(f"[^{fn_id}]")
+        last_pos = m.end()
+    tail = text[last_pos:]
+    if tail:
+        _style_run(p.add_run(tail), size_pt=size_pt, bold=bold, color=color)
+        md_parts.append(tail)
+    return "".join(md_parts)
+
+
 def _render_paragraph_with_footnotes(
     doc: Document,
     fn_mgr: FootnoteManager,
@@ -572,13 +621,17 @@ def render_docx(
                 p_cap.paragraph_format.space_before = Pt(4)
                 p_cap.paragraph_format.space_after = Pt(2)
                 p_cap.paragraph_format.keep_with_next = True
-                _style_run(
-                    p_cap.add_run(sanitize_xml_text(sec.table.caption)),
+                cap_clean = _render_inline_text_with_footnotes(
+                    p_cap,
+                    sec.table.caption,
+                    fn_mgr,
+                    footnotes_log,
+                    authority_resolver,
                     size_pt=9.5,
                     bold=True,
                     color=NAVY,
                 )
-                md_lines.append(f"**{sec.table.caption}**")
+                md_lines.append(f"**{cap_clean}**")
 
             ncols = max(
                 len(sec.table.headers),
@@ -596,6 +649,7 @@ def render_docx(
                 )
                 r_ptr = 0
                 if sec.table.headers:
+                    h_md_vals: list[str] = []
                     for c_i in range(ncols):
                         cell = tbl.rows[0].cells[c_i]
                         _set_cell_margins(cell, top=70, bottom=70, left=90, right=90)
@@ -603,12 +657,23 @@ def render_docx(
                         pc = cell.paragraphs[0]
                         pc.paragraph_format.space_before = Pt(0)
                         pc.paragraph_format.space_after = Pt(0)
-                        h_txt = sanitize_xml_text(sec.table.headers[c_i]) if c_i < len(sec.table.headers) else ""
-                        _style_run(pc.add_run(h_txt), size_pt=9.5, bold=True, color=WHITE)
-                    md_lines.append("| " + " | ".join(sec.table.headers[:ncols]) + " |")
+                        h_raw = str(sec.table.headers[c_i]) if c_i < len(sec.table.headers) else ""
+                        h_clean = _render_inline_text_with_footnotes(
+                            pc,
+                            h_raw,
+                            fn_mgr,
+                            footnotes_log,
+                            authority_resolver,
+                            size_pt=9.5,
+                            bold=True,
+                            color=WHITE,
+                        )
+                        h_md_vals.append(h_clean)
+                    md_lines.append("| " + " | ".join(h_md_vals) + " |")
                     md_lines.append("| " + " | ".join(["---"] * ncols) + " |")
                     r_ptr = 1
                 for row_i, r_vals in enumerate(sec.table.rows):
+                    row_md_vals: list[str] = []
                     for c_i in range(ncols):
                         cell = tbl.rows[r_ptr + row_i].cells[c_i]
                         _set_cell_margins(cell, top=65, bottom=65, left=90, right=90)
@@ -618,15 +683,53 @@ def render_docx(
                         pc.paragraph_format.space_before = Pt(0)
                         pc.paragraph_format.space_after = Pt(0)
                         pc.paragraph_format.line_spacing = 1.25
-                        val_txt = sanitize_xml_text(str(r_vals[c_i])) if c_i < len(r_vals) else ""
-                        _style_run(pc.add_run(val_txt), size_pt=9.5, color=INK)
-                    md_lines.append(
-                        "| " + " | ".join(str(r_vals[c_i]) if c_i < len(r_vals) else "" for c_i in range(ncols)) + " |"
-                    )
+                        val_raw = str(r_vals[c_i]) if c_i < len(r_vals) else ""
+                        val_clean = _render_inline_text_with_footnotes(
+                            pc,
+                            val_raw,
+                            fn_mgr,
+                            footnotes_log,
+                            authority_resolver,
+                            size_pt=9.5,
+                            color=INK,
+                        )
+                        row_md_vals.append(val_clean)
+                    md_lines.append("| " + " | ".join(row_md_vals) + " |")
                 p_sp = doc.add_paragraph()
                 p_sp.paragraph_format.space_before = Pt(0)
                 p_sp.paragraph_format.space_after = Pt(4)
                 md_lines.append("")
+
+    def _render_child_subsections(subsections: list[MemoSection], depth: int, parent_b_left: float) -> None:
+        # M7: 再帰的に単独子セクション（A→B→C 等）を親へ畳み込み、孤立 (1)/(i)/(a) を全階層で根絶する
+        if not subsections:
+            return
+        if len(subsections) == 1:
+            lone = subsections[0]
+            lone_head = _strip_duplicate_prefix(lone.heading)
+            if lone_head:
+                p_lh = doc.add_paragraph()
+                p_lh.paragraph_format.left_indent = Pt(parent_b_left)
+                p_lh.paragraph_format.space_before = Pt(6)
+                p_lh.paragraph_format.space_after = Pt(2)
+                p_lh.paragraph_format.keep_with_next = True
+                lh_clean = _render_inline_text_with_footnotes(
+                    p_lh,
+                    lone_head,
+                    fn_mgr,
+                    footnotes_log,
+                    authority_resolver,
+                    size_pt=10.5,
+                    bold=True,
+                    color=INK,
+                )
+                md_lines.append(f"**{lh_clean}**")
+                md_lines.append("")
+            _render_section_body(lone, parent_b_left)
+            if lone.subsections:
+                _render_child_subsections(lone.subsections, depth, parent_b_left)
+        else:
+            _render_sections(subsections, depth=depth)
 
     def _render_sections(sections: list[MemoSection], depth: int = 0) -> None:
         st_idx = min(depth, len(level_styles) - 1)
@@ -635,7 +738,6 @@ def render_docx(
         for idx, sec in enumerate(sections, 1):
             marker = _level_marker(depth, idx)
             clean_head = _strip_duplicate_prefix(sec.heading)
-            full_heading = f"{marker} {clean_head}".strip()
 
             p_h = doc.add_paragraph()
             pf = p_h.paragraph_format
@@ -645,12 +747,17 @@ def render_docx(
             pf.space_after = Pt(4 if depth == 0 else 3)
             pf.keep_with_next = True
             _style_run(p_h.add_run(f"{marker} "), size_pt=f_sz, bold=True, color=h_color)
-            _style_run(
-                p_h.add_run(sanitize_xml_text(clean_head)),
+            head_clean = _render_inline_text_with_footnotes(
+                p_h,
+                clean_head,
+                fn_mgr,
+                footnotes_log,
+                authority_resolver,
                 size_pt=f_sz,
                 bold=True,
                 color=h_color,
             )
+            full_heading = f"{marker} {head_clean}".strip()
             if has_border:
                 _set_paragraph_bottom_border(p_h, color_hex="C5D1DF", size_eighths=6)
 
@@ -661,30 +768,7 @@ def render_docx(
             _render_section_body(sec, b_left)
 
             if sec.subsections:
-                if len(sec.subsections) == 1:
-                    # Safety net: NEVER emit a lonely (1) / (i) / (a) without a sibling.
-                    # Fold the single child into the parent as an unnumbered bold lead-in.
-                    lone = sec.subsections[0]
-                    lone_head = _strip_duplicate_prefix(lone.heading)
-                    if lone_head:
-                        p_lh = doc.add_paragraph()
-                        p_lh.paragraph_format.left_indent = Pt(b_left)
-                        p_lh.paragraph_format.space_before = Pt(6)
-                        p_lh.paragraph_format.space_after = Pt(2)
-                        p_lh.paragraph_format.keep_with_next = True
-                        _style_run(
-                            p_lh.add_run(sanitize_xml_text(lone_head)),
-                            size_pt=10.5,
-                            bold=True,
-                            color=INK,
-                        )
-                        md_lines.append(f"**{lone_head}**")
-                        md_lines.append("")
-                    _render_section_body(lone, b_left)
-                    if lone.subsections:
-                        _render_sections(lone.subsections, depth=depth + 1)
-                else:
-                    _render_sections(sec.subsections, depth=depth + 1)
+                _render_child_subsections(sec.subsections, depth + 1, b_left)
 
     _render_sections(memo.sections, depth=0)
 
@@ -707,8 +791,17 @@ def render_docx(
             p_m.paragraph_format.left_indent = Pt(18)
             p_m.paragraph_format.first_line_indent = Pt(-12)
             p_m.paragraph_format.space_after = Pt(3)
-            _style_run(p_m.add_run(f"・{sanitize_xml_text(item)}"), size_pt=9.5, color=MUTED)
-            md_lines.append(f"- {item}")
+            _style_run(p_m.add_run("・"), size_pt=9.5, color=MUTED)
+            item_clean = _render_inline_text_with_footnotes(
+                p_m,
+                item,
+                fn_mgr,
+                footnotes_log,
+                authority_resolver,
+                size_pt=9.5,
+                color=MUTED,
+            )
+            md_lines.append(f"- {item_clean}")
         md_lines.append("")
 
     if footnotes_log:

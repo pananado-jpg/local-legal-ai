@@ -234,6 +234,13 @@ def register_writing_routes(
                 session_jobs.pop(session_id, None)
             raise
 
+        # R7-L5: Re-check cancel/delete after await get_writer_app (matches main.py:505)
+        if job_state.get("cancelled") or session_id in deleted_sessions:
+            job_state["running"] = False
+            if session_jobs.get(session_id) is job_state:
+                session_jobs.pop(session_id, None)
+            raise HTTPException(status_code=409, detail="session_cancelled")
+
         extra_mats: list[MaterialItem] = []
         if req.extra_notes.strip():
             extra_mats.append(

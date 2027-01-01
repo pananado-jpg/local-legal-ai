@@ -135,7 +135,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 if auth_hdr.lower().startswith("bearer ")
                 else (tok_hdr.strip() or tok_cookie.strip())
             )
-            if not supplied or not hmac.compare_digest(supplied, api_token):
+            if not supplied or not hmac.compare_digest(supplied.encode("utf-8"), api_token.encode("utf-8")):
                 return JSONResponse({"detail": "unauthorized"}, status_code=401)
 
         # C-5: Block cross-origin mutating requests
@@ -220,7 +220,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
         if not api_token:
             return JSONResponse({"authenticated": True, "token_required": False})
         supplied = str((payload or {}).get("token") or "").strip()
-        if not supplied or not hmac.compare_digest(supplied, api_token):
+        if not supplied or not hmac.compare_digest(supplied.encode("utf-8"), api_token.encode("utf-8")):
             return JSONResponse({"detail": "invalid_token"}, status_code=401)
         resp = JSONResponse({"authenticated": True, "token_required": True})
         resp.set_cookie(
@@ -500,6 +500,10 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                 job_state["answer_text"] += payload.get("delta") or ""
             elif event == "answer_reset":
                 job_state["answer_text"] = ""
+            elif event == "assistant_message":
+                # R7-L6: Clear live streaming buffers once a finalized message is committed (avoids duplicate replay on reconnect during chained write)
+                job_state["answer_text"] = ""
+                job_state["thought_text"] = ""
             packed = _pack(event, payload)
             for sub_q in list(job_state["subscribers"]):
                 await sub_q.put(packed)
@@ -625,7 +629,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                             return AgentResult(
                                 agent="chat",
                                 status="retry_step",
-                                next_override=["research"],
+                                replace_step=["research"],
                                 note="chat_llm_error",
                             )
                         if session_id in deleted_sessions or job_state.get("cancelled"):
@@ -644,7 +648,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                             return AgentResult(
                                 agent="chat",
                                 status="retry_step",
-                                next_override=["research"],
+                                replace_step=["research"],
                                 note="escalated_statute_mention",
                             )
                         await emit("text_delta", {"author": "chat", "delta": reply_text})
@@ -958,7 +962,22 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                                     "label": w_err,
                                 },
                             )
-                            await emit("error", {"message": w_err})
+                            err_msg = {
+                                "role": "assistant",
+                                "text": w_err,
+                                "at": _now_iso(),
+                                "mode": "adk",
+                                "citations": [],
+                                "gate_status": "escalated_to_human",
+                                "gate_errors": [w_err],
+                            }
+                            if session_id not in deleted_sessions:
+                                rec.messages.append(err_msg)
+                                ws.messages = list(rec.messages)
+                                rec.updated_at = _now_iso()
+                                await asyncio.to_thread(store.persist_session, rec)
+                            await emit("assistant_message", err_msg)
+                            await emit("error", {"detail": w_err})
                             return AgentResult(
                                 agent="write",
                                 status="failed",

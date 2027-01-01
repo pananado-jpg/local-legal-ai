@@ -27,6 +27,7 @@ _SCREENER_SYSTEM_PROMPT = (
 
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _PHONE_OR_ACCT_RE = re.compile(r"(?:(?<!\d)\d{2,4}[-ー－]\d{2,4}[-ー－]\d{3,4}(?!\d)|(?<!\d)\d{7,}(?!\d))")
+_AMOUNT_RE = re.compile(r"(?<!\d)\d+(?:,\d{3})*(?:\.\d+)?(?:兆円|億円|万円|千円|円|ドル|USD|JPY)")
 _CORP_SUFFIX_RE = re.compile(
     r"[^\s、。・「」『』（）()\[\],，:：/／はがをにでとやもへ]{1,20}"
     r"(?:ホールディングス株式会社|株式会社|有限会社|合同会社|合資会社)"
@@ -36,18 +37,42 @@ _CORP_PREFIX_RE = re.compile(
     r"(?!(?:の|に|を|が|と|へ|で|は|制度|設立|機関|法))"
     r"[^\s、。・「」『』（）()\[\],，:：/／はがをにでとやもへ]{1,20}"
 )
+_REDACT_STEM_STRIP_RE = re.compile(
+    r"(?:ホールディングス株式会社|株式会社|有限会社|合同会社|合資会社|ホールディングス|銀行|証券|信託|生命|損保|社|様|氏|さん)"
+)
+
+
+def _extract_leak_stems(term: str) -> list[str]:
+    """Extract normalized full term and stripped core entity stem (e.g. '株式会社アルファ' -> ['株式会社アルファ', 'アルファ'])."""
+    norm = unicodedata.normalize("NFKC", term or "").strip()
+    out: list[str] = []
+    if len(norm) >= 2:
+        out.append(norm.casefold())
+    stem = _REDACT_STEM_STRIP_RE.sub("", norm).strip(" ・　-_()（）「」『』")
+    if len(stem) >= 2 and stem.casefold() not in out:
+        out.append(stem.casefold())
+    return out
 
 
 def _deterministic_sanitize(query: str, blocked_terms: list[str]) -> tuple[str, list[str]]:
-    """Defense-in-depth sanitizer: NFKC-normalizes and strips registered private terms, emails, phone/account numbers, and explicit company names."""
+    """Defense-in-depth sanitizer: NFKC + case-insensitive blocked terms, emails, phone/account numbers, amounts, and explicit company names."""
     redacted: list[str] = []
     q = unicodedata.normalize("NFKC", (query or "").strip())
     for term in blocked_terms:
         t = unicodedata.normalize("NFKC", (term or "").strip())
-        if t and t in q:
-            q = q.replace(t, " ")
+        if not t:
+            continue
+        rx_t = re.compile(re.escape(t), re.IGNORECASE)
+        if rx_t.search(q):
+            q = rx_t.sub(" ", q)
             redacted.append(t)
-    for rx in (_EMAIL_RE, _PHONE_OR_ACCT_RE, _CORP_SUFFIX_RE, _CORP_PREFIX_RE):
+    for rx in (
+        _EMAIL_RE,
+        _PHONE_OR_ACCT_RE,
+        _AMOUNT_RE,
+        _CORP_SUFFIX_RE,
+        _CORP_PREFIX_RE,
+    ):
         for m in rx.findall(q):
             if m and m not in redacted:
                 redacted.append(m)
@@ -63,7 +88,7 @@ def screen_web_query_via_local_llm(
     timeout_sec: float = 12.0,
     allow_deterministic_fallback: bool = False,
 ) -> dict[str, Any]:
-    """Screen & abstract a raw query using the local LLM (FAIL-CLOSED by default, C1)."""
+    """Screen & abstract a raw query using the local LLM (FAIL-CLOSED by default, C1 & R7-H5)."""
     orig = (raw_query or "").strip()
     blocked = [t for t in cfg.guards.blocked_private_terms if t]
     if not orig:
@@ -86,21 +111,22 @@ def screen_web_query_via_local_llm(
     )
 
     if isinstance(parsed, dict) and isinstance(parsed.get("safe_query"), str):
+        # R7-H5: Fail closed if `redacted` key is missing or malformed (never trust partial/malformed LLM schema)
+        if not isinstance(parsed.get("redacted"), list):
+            return {
+                "ok": False,
+                "original_query": orig,
+                "safe_query": "",
+                "redacted": [],
+                "method": "blocked_fail_closed",
+                "error": "screener_invalid_schema",
+            }
         llm_safe = parsed["safe_query"].strip()
-        llm_redacted = (
-            [str(x).strip() for x in parsed["redacted"] if str(x).strip()]
-            if isinstance(parsed.get("redacted"), list)
-            else []
-        )
+        llm_redacted = [str(x).strip() for x in parsed["redacted"] if str(x).strip()]
         if llm_safe:
-            norm_safe = unicodedata.normalize("NFKC", llm_safe)
-            # C1: Fail closed if any term the LLM marked as redacted still leaks into safe_query
-            leaked_terms = [
-                rt
-                for rt in llm_redacted
-                if len(unicodedata.normalize("NFKC", rt)) >= 2
-                and unicodedata.normalize("NFKC", rt).lower() in norm_safe.lower()
-            ]
+            norm_safe_cf = unicodedata.normalize("NFKC", llm_safe).casefold()
+            # C1 & R7-H5: Fail closed if any redacted term OR its stripped entity stem (e.g. 'アルファ' from '株式会社アルファ') still leaks
+            leaked_terms = [rt for rt in llm_redacted if any(stem in norm_safe_cf for stem in _extract_leak_stems(rt))]
             if leaked_terms:
                 return {
                     "ok": False,

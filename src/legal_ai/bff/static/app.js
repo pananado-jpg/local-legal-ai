@@ -20,12 +20,12 @@ import {
   persistActiveSessionPointer,
   getInitialSessionIdFromLocation,
   switchMobilePane,
-} from "./js/core.js?v=35";
+} from "./js/core.js?v=36";
 import {
   renderMarkdownWithCitations,
   renderMermaidDiagrams,
-} from "./js/markdown.js?v=35";
-import { openViewer } from "./js/viewer.js?v=35";
+} from "./js/markdown.js?v=36";
+import { openViewer } from "./js/viewer.js?v=36";
 import {
   buildHighlightTerms,
   renderFsaGlHitCardsHtml,
@@ -35,13 +35,13 @@ import {
   renderHanreiHitCardsHtml,
   renderLawCardsHtml,
   attachDirectSearchControls,
-} from "./js/direct_cards.js?v=35";
+} from "./js/direct_cards.js?v=36";
 import {
   openDraftModal,
   closeDraftModal,
   renderDraftViewer,
   submitSessionDraft as submitSessionDraftCore,
-} from "./js/writing.js?v=35";
+} from "./js/writing.js?v=36";
 
 function submitSessionDraft(e) {
   return submitSessionDraftCore(e, {

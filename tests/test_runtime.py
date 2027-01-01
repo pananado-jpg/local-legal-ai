@@ -1029,6 +1029,187 @@ async def test_legal_orchestrator_and_dynamic_replan_offline(sample_cfg: Runtime
     assert trace == ["chat", "research"]
 
 
+@pytest.mark.asyncio
+async def test_adversarial_round7_regressions_offline(sample_cfg: RuntimeConfig) -> None:
+    """Offline regression suite for Round 7 adversarial audit fixes (C-1, H-1..H-5, M-1..M-4, L-1, L-2, L-7)."""
+    import http.client
+    import io
+    import json
+    from unittest.mock import patch
+
+    from fastapi.testclient import TestClient
+
+    from legal_ai.bff.main import create_app
+    from legal_ai.harness import local_json_client, web_query_screener
+    from legal_ai.harness.agents.orchestrator import (
+        AgentRegistry,
+        AgentResult,
+        AgentSpec,
+        ExecutionPlan,
+        LegalOrchestrator,
+        SessionWorkspace,
+        chat_reply_needs_research_escalation,
+        plan_execution,
+    )
+    from legal_ai.harness.agents.writing_pipeline import verify_draft_citations
+    from legal_ai.harness.citation_scanner import _scan_statute_article_citations
+    from legal_ai.harness.statute_extractor import (
+        _chunk_text_for_extraction,
+        _normalize_llm_article_key,
+        verify_statute_mentions,
+    )
+    from legal_ai.schemas.writing import DraftingBundle
+
+    svc = PublicLegalService(sample_cfg)
+    verified_fiea38 = {("323AC0000000025", "38")}
+    blob_fiea38 = "金融商品取引法第38条（禁止行為）..."
+
+    # C-1 & H-2 & M-4
+    errs_c1 = verify_statute_mentions(
+        svc,
+        "金商法第38条と会社法第38条により禁止されている。",
+        verified_law_articles=verified_fiea38,
+        verified_text_blob=blob_fiea38,
+        statute_extractor_fn=lambda _t, _c: [{"law_name": "金融商品取引法", "article": "38", "span": "金商法第38条"}],
+    )
+    assert errs_c1
+    errs_h2 = verify_statute_mentions(
+        svc,
+        "架空金融統制法第38条により禁止されている。",
+        verified_law_articles=verified_fiea38,
+        verified_text_blob=blob_fiea38,
+        statute_extractor_fn=lambda _t, _c: [{"law_name": "架空金融統制法", "article": "38", "span": "第38条"}],
+    )
+    assert errs_h2
+    assert _normalize_llm_article_key("38条第1項") == "38"
+    assert _normalize_llm_article_key("27条の2第1項第2号") == "27-2"
+    assert len(_chunk_text_for_extraction(("あ" * 1000 + "\n") * 50)) >= 4
+
+    # H-1 & L-1
+    doc_h1 = {
+        "title": "テスト",
+        "to": "関係者",
+        "from": "法務部",
+        "date": "2027年1月1日",
+        "sections": [
+            {
+                "heading": "検討",
+                "paragraphs": [
+                    {
+                        "text": "会社法第362条を検討する。同法第999条により無効。第998条も適用。",
+                        "citations": [],
+                    }
+                ],
+                "bullets": [],
+                "subsections": [],
+            }
+        ],
+        "missing_fields": [],
+    }
+    w_errs, _ = verify_draft_citations(doc_h1, set(), svc, cfg=None)
+    assert any("999" in e for e in w_errs) and any("998" in e for e in w_errs)
+    arts_l1 = {it["art_norm"] for it in _scan_statute_article_citations(svc, "3条件。会社法第999条文に違反。")}
+    assert "999" in arts_l1 and "3" not in arts_l1
+
+    # H-4 & H-5
+    assert chat_reply_needs_research_escalation("議決権の30%超を取得する場合に義務があり、違反すれば刑事罰の対象です。")
+    assert chat_reply_needs_research_escalation("第27条の2により必要です。")
+    assert chat_reply_needs_research_escalation("金融庁の監督指針では禁止されています。")
+    assert not chat_reply_needs_research_escalation("おはようございます。一次資料をすぐ調査できます。")
+
+    fake_openai_cfg = sample_cfg.model_copy(
+        update={
+            "llm": sample_cfg.llm.model_copy(update={"provider": "openai", "api_base": "http://127.0.0.1:8000/v1"}),
+            "guards": sample_cfg.guards.model_copy(update={"blocked_private_terms": ["ProjectX"]}),
+        }
+    )
+    with patch.object(
+        web_query_screener,
+        "call_local_llm_json",
+        return_value={"safe_query": "アルファ TOB", "redacted": ["株式会社アルファ"]},
+    ):
+        r_stem = web_query_screener.screen_web_query_via_local_llm(fake_openai_cfg, "株式会社アルファ TOB")
+        assert not r_stem["ok"] and r_stem["error"] == "screener_redaction_leak"
+    clean_q, _ = web_query_screener._deterministic_sanitize("projectx 120億円 TOB", ["ProjectX"])
+    assert "projectx" not in clean_q.lower() and "120億円" not in clean_q
+
+    # M-1 & M-2 & L-2 & L-7
+    b_m1 = DraftingBundle.from_session_messages(
+        [
+            {"role": "user", "text": "おはよう"},
+            {"role": "assistant", "text": "おはようございます", "gate_status": "chat"},
+        ]
+    )
+    assert not b_m1.upstream_warnings and all(m.text != "おはようございます" for m in b_m1.materials)
+
+    trace_m2: list[str] = []
+
+    async def _noop(_e: str, _p: dict) -> None:
+        pass
+
+    async def _chat_rep(ws: SessionWorkspace, emit) -> AgentResult:
+        trace_m2.append("chat")
+        return AgentResult(agent="chat", status="retry_step", replace_step=["research"])
+
+    async def _res_ok(ws: SessionWorkspace, emit) -> AgentResult:
+        trace_m2.append("research")
+        return AgentResult(agent="research", status="completed")
+
+    async def _wrt_ok(ws: SessionWorkspace, emit) -> AgentResult:
+        trace_m2.append("write")
+        return AgentResult(agent="write", status="completed")
+
+    reg = AgentRegistry()
+    reg.register(AgentSpec("chat", "対話", _chat_rep))
+    reg.register(AgentSpec("research", "調査", _res_ok))
+    reg.register(AgentSpec("write", "起案", _wrt_ok))
+    ws_m2 = SessionWorkspace(session_id="S-oss-m2", user_message="調べてメモ", messages=[])
+    await LegalOrchestrator(sample_cfg, reg).run_turn(
+        ws_m2, _noop, plan_override=ExecutionPlan(steps=["chat", "write"], method="local_llm")
+    )
+    assert trace_m2 == ["chat", "research", "write"]
+    with patch(
+        "legal_ai.harness.agents.orchestrator.call_local_llm_json",
+        return_value={"steps": ["chat", "write"], "reason": "test"},
+    ):
+        assert plan_execution(fake_openai_cfg, reg, ws_m2).steps == ["research", "write"]
+
+    with (
+        patch.object(local_json_client, "probe_local_openai_model", return_value={"online": True, "model_id": "m"}),
+        patch.object(local_json_client._NO_PROXY_OPENER, "open", side_effect=http.client.IncompleteRead(b"")),
+    ):
+        assert (
+            local_json_client.call_local_llm_json(fake_openai_cfg, system_prompt="s", user_prompt="u", prefill="{")
+            is None
+        )
+
+    class _ArrResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    with (
+        patch.object(local_json_client, "probe_local_openai_model", return_value={"online": True, "model_id": "m"}),
+        patch.object(
+            local_json_client._NO_PROXY_OPENER,
+            "open",
+            return_value=_ArrResp(
+                json.dumps({"choices": [{"finish_reason": "length", "message": {"content": "{}"}}]}).encode()
+            ),
+        ),
+    ):
+        assert (
+            local_json_client.call_local_llm_json(fake_openai_cfg, system_prompt="s", user_prompt="u", prefill="{")
+            is None
+        )
+
+    tok_cfg = sample_cfg.model_copy(update={"server": sample_cfg.server.model_copy(update={"api_token": "secret-tok"})})
+    with TestClient(create_app(tok_cfg)) as client:
+        assert client.post("/api/auth/login", json={"token": "日本語トークン"}).status_code == 401
+
+
 @pytest.mark.live
 def test_egov_live_api(sample_cfg: RuntimeConfig) -> None:
     sample_cfg.egov.allow_network = True

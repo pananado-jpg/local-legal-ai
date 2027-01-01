@@ -158,11 +158,10 @@ def verify_draft_citations(
         _COURT_CASE_RE,
         _HANDLE_GROUP_RE,
         _STRAY_BRACKET_HANDLE_RE,
+        _extract_verified_law_articles,
         _is_case_verified,
         _normalize_for_legal_scan,
-        _scan_statute_article_citations,
     )
-    from legal_ai.mcp_gateway.egov_client import normalize_article_key
     from legal_ai.mcp_gateway.uri import parse_unified_uri
 
     gate_errors: list[str] = []
@@ -237,18 +236,9 @@ def verify_draft_citations(
         # C2: Never allow untrusted external web pages to verify statute or court-case mentions
         if str(doc.get("source_type") or "") == "web":
             return
+        if "uri" not in doc or not doc.get("uri"):
+            doc = {**doc, "uri": uri}
         verified_auths.append(doc)
-        parsed = parse_unified_uri(uri, allowed_schemes=supported_schemes)
-        if parsed.get("scheme") == "law" and parsed.get("law_id"):
-            lid = str(parsed["law_id"])
-            art = str(parsed.get("article") or "").replace("_", "-")
-            if art:
-                verified_law_articles.add((lid, art))
-        for sr in doc.get("statute_refs") or []:
-            if isinstance(sr, dict) and sr.get("law_id") and sr.get("article"):
-                ak = normalize_article_key(str(sr["article"]))
-                if ak:
-                    verified_law_articles.add((str(sr["law_id"]), ak.replace("_", "-")))
 
     for uri in uris_to_check:
         if allowed_uris is not None and uri not in allowed_uris:
@@ -282,17 +272,15 @@ def verify_draft_citations(
             if doc.get("found"):
                 _index_verified_doc(au, doc)
 
-    # H4: Check explicit statute mentions & court case mentions across all prose/headings/tables
+    # R7-H3: Use the exact same per-document extractor as Research (no cross-document bleed!)
+    verified_law_articles.update(_extract_verified_law_articles(service, verified_auths, supported_schemes))
     verified_text_blob = _normalize_for_legal_scan(
         "\n".join(f"{a.get('title', '')}\n{a.get('full_text', '')}" for a in verified_auths)
     )
-    if verified_text_blob:
-        for scanned in _scan_statute_article_citations(service, verified_text_blob):
-            if scanned["status"] == "resolved" and scanned["law_id"]:
-                verified_law_articles.add((scanned["law_id"], scanned["art_norm"]))
 
     memo_prose = "\n".join(s for s in all_strings if s and s.strip())
     if memo_prose:
+        # R7-H1: Same verification criteria as Research (no direct_only_regex loophole)
         gate_errors.extend(
             verify_statute_mentions(
                 service,
@@ -302,7 +290,6 @@ def verify_draft_citations(
                 network_law_pairs=network_law_pairs,
                 primary_auths=verified_auths,
                 cfg=cfg,
-                direct_only_regex=True,
                 context_label="メモ本文・見出し・表",
             )
         )
@@ -1244,7 +1231,11 @@ class LegalWriterApp:
         tpl = self.registry.get(template_id)
         validated_json = tpl.validate_json(doc_json)
         gate_errs, net_errs = await asyncio.to_thread(
-            verify_draft_citations, validated_json, allowed_uris, self.service
+            verify_draft_citations,
+            validated_json,
+            allowed_uris,
+            self.service,
+            cfg=self.cfg,
         )
         up_warns = list(upstream_warnings or [])
         all_errs = gate_errs + net_errs + up_warns

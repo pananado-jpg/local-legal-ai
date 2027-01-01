@@ -12,6 +12,7 @@ reasoning-capable local models return compact JSON in ~1-3 seconds.
 
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import re
@@ -121,7 +122,7 @@ def call_local_llm_json(
         "add_generation_prompt": False,
     }
 
-    def _post(body_dict: dict[str, Any]) -> dict[str, Any]:
+    def _post(body_dict: dict[str, Any]) -> Any:
         req = urllib.request.Request(
             url,
             data=json.dumps(body_dict, ensure_ascii=False).encode("utf-8"),
@@ -131,6 +132,13 @@ def call_local_llm_json(
         with _NO_PROXY_OPENER.open(req, timeout=timeout_sec) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
+    _NET_ERRS = (
+        urllib.error.URLError,
+        http.client.HTTPException,
+        TimeoutError,
+        ValueError,
+        OSError,
+    )
     used_prefill = True
     try:
         raw_body = _post(prefill_payload)
@@ -148,25 +156,27 @@ def call_local_llm_json(
             }
             try:
                 raw_body = _post(plain_payload)
-            except (
-                urllib.error.URLError,
-                TimeoutError,
-                json.JSONDecodeError,
-                OSError,
-            ) as exc2:
+            except _NET_ERRS as exc2:
                 logger.debug("Local LLM JSON plain fallback failed: %s", exc2)
                 return None
         else:
             logger.debug("Local LLM JSON HTTP %s: %s", exc.code, exc)
             return None
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+    except _NET_ERRS as exc:
         logger.debug("Local LLM JSON call unavailable: %s", exc)
         return None
 
-    choices = raw_body.get("choices") or []
-    if not choices:
+    if not isinstance(raw_body, dict):
         return None
-    msg = choices[0].get("message") or {}
+    choices = raw_body.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return None
+    if choices[0].get("finish_reason") == "length":
+        logger.debug("Local LLM JSON truncated at max_tokens=%s", max_tokens)
+        return None
+    msg = choices[0].get("message")
+    if not isinstance(msg, dict):
+        return None
     content = str(msg.get("content") or "").strip()
     if used_prefill and content and not content.startswith(prefill):
         joined = extract_json_dict(prefill + content)

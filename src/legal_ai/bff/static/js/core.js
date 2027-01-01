@@ -69,6 +69,17 @@ export const STORAGE_ACTIVE_SID = "local_legal_ai_active_sid";
 export const STORAGE_THEME = "local_legal_ai_theme";
 export const STORAGE_MODE = "local_legal_ai_mode";
 
+export const GL_ROLE_LABELS = {
+  checkpoints: "主な着眼点",
+  supervision_method: "監督手法・対応",
+  significance: "意義・基本",
+  notes: "留意事項",
+  appendix: "別紙",
+  chapter: "章",
+  topic: "節",
+  section: "項",
+};
+
 export function showToast(message, kind = "info") {
   const wrap = $("toast-container");
   if (!wrap) return;

@@ -136,11 +136,20 @@ class LegalAiApp:
         session = await self.session_service.get_session(
             app_name="legal-ai-runtime", user_id=user_id, session_id=session_id
         )
+        # R7-H6: When BFF provides `prior_messages` (`rec.messages` as single source of truth),
+        # rebuild the ephemeral in-memory ADK session from it so premise facts given in `chat`,
+        # `direct`, or `write` turns are ALWAYS visible to the next `research` turn.
+        if prior_messages is not None and session is not None:
+            await self.session_service.delete_session(
+                app_name="legal-ai-runtime", user_id=user_id, session_id=session_id
+            )
+            session = None
+
         if session is None:
             session = await self.session_service.create_session(
                 app_name="legal-ai-runtime", user_id=user_id, session_id=session_id
             )
-            # N-7: サーバー再起動後でも ui_sessions から過去会話を復元して多ターン文脈を維持する
+            # N-7 & R7-H6: ui_sessions の会話履歴を ADK セッションへ同期し多ターン文脈を一貫維持する
             if prior_messages:
                 model_author = next(iter(self._final_authors), "AutonomousLegalResearcher")
                 for m in prior_messages[-20:]:

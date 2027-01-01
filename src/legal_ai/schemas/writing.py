@@ -128,6 +128,10 @@ class DraftingBundle(BaseModel):
             role = m.get("role")
             txt = str(m.get("text") or "").strip()
             at = m.get("at")
+            gs = str(m.get("gate_status") or "").strip()
+            # R7-M1: Conversational chat replies (`gate_status == 'chat'`) are neither research results nor unverified warnings
+            if role != "user" and gs == "chat":
+                continue
             if txt:
                 if role == "user":
                     bundle.append_material(txt, source="user", title=f"相談・質問 #{idx}", at=at)
@@ -144,7 +148,6 @@ class DraftingBundle(BaseModel):
             cites = m.get("citations")
             if isinstance(cites, list):
                 bundle.add_authorities(cites)
-            gs = str(m.get("gate_status") or "").strip()
             g_errs = m.get("gate_errors")
             if gs and gs not in ("passed", "direct_verified"):
                 bundle.upstream_warnings.append(f"上流調査 #{idx} の検証状態が未確定（{gs}）です。")

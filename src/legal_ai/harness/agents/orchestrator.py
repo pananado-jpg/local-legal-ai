@@ -31,8 +31,10 @@ from legal_ai.harness.callbacks.guards import (
     make_before_tool_guard,
 )
 from legal_ai.harness.citation_scanner import (
+    _ANY_ARTICLE_RE,
     _COURT_CASE_RE,
-    _STATUTE_ARTICLE_RE,
+    _FSA_CLAIM_RE,
+    _has_legal_conclusion,
     _normalize_for_legal_scan,
 )
 from legal_ai.harness.local_json_client import _NO_PROXY_OPENER, call_local_llm_json
@@ -64,7 +66,10 @@ class AgentResult:
     agent: str
     status: Literal["completed", "needs_input", "blocked", "retry_step", "failed"] = "completed"
     skip_remaining: bool = False
-    # Thin hook for dynamic replanning (e.g., extra loop, shortcut, or escalation to another agent)
+    # Thin hooks for dynamic replanning:
+    # - replace_step: replace ONLY the current step while keeping the remaining queue (e.g. chat -> research before write)
+    # - next_override: replace the ENTIRE remaining queue (e.g. extra loop or full shortcut)
+    replace_step: list[str] | None = None
     next_override: list[str] | None = None
     message: dict[str, Any] | None = None
     draft: dict[str, Any] | None = None
@@ -217,14 +222,15 @@ def plan_execution(
             name = str(s).strip()
             if name in available and (not valid_steps or valid_steps[-1] != name):
                 valid_steps.append(name)
-        # Never run `write` alone if the session has zero prior materials/messages
-        if (
-            valid_steps == ["write"]
-            and not ws.has_prior_assistant
-            and len(ws.messages) <= 1
-            and "research" in available
-        ):
-            valid_steps = ["research", "write"]
+        # R7-M2: Never allow `write` without prior material OR an earlier `research` step
+        has_prior_material = (
+            any(m.get("role") == "assistant" and str(m.get("gate_status") or "") != "chat" for m in ws.messages)
+            or sum(1 for m in ws.messages if m.get("role") == "user") > 1
+        )
+        if "write" in valid_steps and "research" in available:
+            w_idx = valid_steps.index("write")
+            if "research" not in valid_steps[:w_idx] and not has_prior_material:
+                valid_steps = ["research", "write"]
         if valid_steps:
             return ExecutionPlan(
                 steps=valid_steps[:4],
@@ -301,14 +307,25 @@ def _stream_local_chat_sync(
     content = str(msg.get("content") or "").strip()
     reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
     if not content:
-        content = "こんにちは。法務調査やメモ作成など、どのようなご用件でしょうか？"
+        # R7-L3: Do not silently replace empty/reasoning-exhausted output with a canned greeting
+        raise RuntimeError("empty_chat_reply")
     return content, reasoning
 
 
 def chat_reply_needs_research_escalation(reply_text: str) -> bool:
-    """Single objective safety net: escalate `chat` -> `research` ONLY if the reply cites specific statutes or court cases from memory."""
-    norm = _normalize_for_legal_scan(reply_text or "")
-    return bool(_STATUTE_ARTICLE_RE.search(norm) or _COURT_CASE_RE.search(norm))
+    """R7-H4: Reuse citation_scanner's objective legal-claim detectors so unverified conclusions,
+    bare article numbers, FSA guidance claims, or court cases in `chat` always escalate to `research`.
+    """
+    txt = (reply_text or "").strip()
+    if not txt:
+        return False
+    norm = _normalize_for_legal_scan(txt)
+    return bool(
+        _ANY_ARTICLE_RE.search(norm)
+        or _COURT_CASE_RE.search(norm)
+        or _FSA_CLAIM_RE.search(norm)
+        or _has_legal_conclusion(txt)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -355,8 +372,12 @@ class LegalOrchestrator:
             res = await spec.runner(ws, emit)
             ws.step_results.append(res)
 
+            if res.replace_step is not None:
+                # R7-M2: Replace current step while preserving remaining queue (e.g. ["chat", "write"] -> ["research", "write"])
+                queue = [n for n in res.replace_step if self.registry.get(n) is not None] + queue
+                continue
             if res.next_override is not None:
-                # Dynamic replanning hook (e.g., extra loop, shortcut, or chat -> research escalation)
+                # Dynamic replanning hook (e.g., extra loop, shortcut, or full queue replacement)
                 queue = [n for n in res.next_override if self.registry.get(n) is not None]
                 continue
             if res.skip_remaining or res.status in ("needs_input", "blocked", "failed"):

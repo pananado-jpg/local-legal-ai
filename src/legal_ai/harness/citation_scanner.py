@@ -30,8 +30,10 @@ _ART_NUM_PAT = (
 _STATUTE_ARTICLE_RE = re.compile(
     rf"([\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff]{{1,28}}?{_LAW_SUFFIX_PAT})第?{_ART_NUM_PAT}"
 )
-# R3-#2 & R4: 「第」なしの条番号も全件捕捉し、「3条件」「5条項」「条約」「1条目(※『目的』は除外しない)」のみ除外
-_ANY_ARTICLE_RE = re.compile(rf"(第)?{_ART_NUM_PAT}(?![件項文別種約]|目(?!的))")
+# R3-#2 & R4 & R7-L1: 「第」付きや法令名直後の「条文/条項」は捕捉し、単独の「3条件」「5条項」「条約」「1条目(※『目的』除外せず)」のみ除外
+_ANY_ARTICLE_RE = re.compile(rf"(?:第{_ART_NUM_PAT}|{_ART_NUM_PAT}(?![件項文別種約]|目(?!的)))")
+_ARTICLE_SCAN_RE = re.compile(rf"(第)?{_ART_NUM_PAT}")
+_NON_STATUTE_AFTER_ART_RE = re.compile(r"^(?:[件項文別種約]|目(?!的))")
 _LAW_NAME_CAND_RE = re.compile(rf"([\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff]{{1,28}}?{_LAW_SUFFIX_PAT})")
 _DIRECT_LAW_END_RE = re.compile(rf"([\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff]{{1,28}}?{_LAW_SUFFIX_PAT})$")
 _DATE_PART_PAT = (
@@ -480,7 +482,7 @@ def _scan_statute_article_citations(service: PublicLegalService, text: str) -> l
         else:
             last_parent_law = lres
 
-    for m in _ANY_ARTICLE_RE.finditer(norm):
+    for m in _ARTICLE_SCAN_RE.finditer(norm):
         has_dai = bool(m.group(1))
         art_main = m.group(2)
         art_sub = m.group(3) or ""
@@ -507,6 +509,13 @@ def _scan_statute_article_citations(service: PublicLegalService, text: str) -> l
         pre_stripped = re.sub(r"\(以下[「『][^」』]{1,8}[」』]という。?\)$", "", pre_window)
         pre_stripped = re.sub(r"[「」『』（）\(\)\|｜\sの]+$", "", pre_stripped)
         if any(pre_stripped.endswith(w) for w in _NON_STATUTE_DOC_WORDS):
+            continue
+        # R7-L1: 「3条件」「5条項」等の非条文名詞は「第」も直前法令名もない場合のみ除外
+        if (
+            not has_dai
+            and _NON_STATUTE_AFTER_ART_RE.match(norm[m.end() : m.end() + 2])
+            and not _DIRECT_LAW_END_RE.search(pre_stripped)
+        ):
             continue
 
         # 区間内に登場した法令名で種別ごとに追跡更新（未解決法令が出たら旧親法/下位法令もクリアして誤帰属防止）
@@ -752,9 +761,9 @@ def _extract_verified_law_articles(
                 if ak:
                     verified_pairs.add((str(sr["law_id"]), ak.replace("_", "-")))
 
-        # 一次資料本文内の明示的な条文言及も同一スキャナで法令ID付き抽出
+        # 一次資料本文内の明示的な条文言及（attribution='direct'）のみ資料単位で抽出 (R7-H3)
         for item in _scan_statute_article_citations(service, str(a.get("full_text") or "")):
-            if item["status"] == "resolved" and item["law_id"]:
+            if item["status"] == "resolved" and item["law_id"] and item.get("attribution") == "direct":
                 verified_pairs.add((item["law_id"], item["art_norm"]))
     return verified_pairs
 

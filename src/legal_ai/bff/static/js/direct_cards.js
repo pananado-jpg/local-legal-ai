@@ -1,6 +1,6 @@
 /* Direct 0.1s cross-DB hit cards, highlighting, and inline filter/sort/pagination controls */
-import { state, SORT_LABELS, ico, escapeHtml, apiFetch, showToast } from "./core.js?v=35";
-import { openViewer } from "./viewer.js?v=35";
+import { state, SORT_LABELS, GL_ROLE_LABELS, ico, escapeHtml, apiFetch, showToast } from "./core.js?v=36";
+import { openViewer } from "./viewer.js?v=36";
 
 export function buildHighlightTerms(query, synonymsExpanded = []) {
   const raw = [];
@@ -26,17 +26,6 @@ export function highlightText(text, terms) {
   const re = new RegExp(`(${escaped.join("|")})`, "gi");
   return html.replace(re, "<mark>$1</mark>");
 }
-
-const GL_ROLE_LABELS = {
-  checkpoints: "主な着眼点",
-  supervision_method: "監督手法・対応",
-  significance: "意義・基本",
-  notes: "留意事項",
-  appendix: "別紙",
-  chapter: "章",
-  topic: "節",
-  section: "項",
-};
 
 export function renderFsaGlHitCardsHtml(items, startIndex, hlTerms) {
   return items

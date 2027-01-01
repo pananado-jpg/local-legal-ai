@@ -244,7 +244,7 @@ def verify_draft_citations(
 def _build_source_digest(
     bundle: DraftingBundle,
     service: PublicLegalService,
-    max_chars: int = 24000,
+    max_chars: int = 48000,
 ) -> tuple[str, list[str]]:
     """DraftingBundle の素材＋一次資料を整形する。
     重要情報（起案依頼・標題メタ・追加前提メモ・検証済み一次資料URI一覧）を先頭へ固定配置し、
@@ -323,7 +323,7 @@ def _build_source_digest(
     for idx in range(len(regular_mats) - 1, -1, -1):
         m = regular_mats[idx]
         head = f"#### 素材{idx + 1} [{m.source}] {m.title}".strip()
-        body = m.text[:4000]
+        body = m.text[:6000]
         entry = f"{head}\n{body}"
         if used + len(entry) + 2 > remaining_budget:
             if not selected_reversed:
@@ -767,7 +767,7 @@ def build_writing_workflow(
                 ("前回ドラフトJSON", "writing:draft_json"),
                 ("前回の敵対的レビュー指摘・検証エラー", "writing:critic_feedback"),
             ],
-            max_injection_chars=32000,
+            max_injection_chars=56000,
         ),
         output_key="writing:draft_json_raw",
         before_model_callback=before_model,
@@ -799,7 +799,7 @@ def build_writing_workflow(
                 ("提供素材・一次資料ダイジェスト", "writing:source_digest"),
                 ("起案ドラフトJSON", "writing:draft_json_raw"),
             ],
-            max_injection_chars=32000,
+            max_injection_chars=56000,
         ),
         output_key="writing:critic_review_raw",
         before_model_callback=before_model,

@@ -79,7 +79,7 @@ class SkillLoader:
         role_appendix: str = "",
         inject_gate_errors: bool = False,
         state_injections: list[tuple[str, str]] | None = None,
-        max_injection_chars: int = 14000,
+        max_injection_chars: int = 24000,
     ) -> Callable[[ReadonlyContext], str]:
         def _provider(ctx: ReadonlyContext) -> str:
             dom = ctx.state.get("active_domain_skill")

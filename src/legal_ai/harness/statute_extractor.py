@@ -103,14 +103,14 @@ def extract_statute_mentions_via_local_llm(
         )
     user_prompt = (
         f"{cand_block}以下の本文から言及されているすべての法令・条文をJSONで抽出せよ：\n\n"
-        f"{answer_text[:9000]}"
+        f"{answer_text[:16000]}"
     )
 
     prefix = '{"mentions": ['
     prefill_payload: dict[str, Any] = {
         "model": model_id,
         "temperature": 0.0,
-        "max_tokens": 1000,
+        "max_tokens": 1500,
         "messages": [
             {"role": "system", "content": _SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
@@ -124,7 +124,7 @@ def extract_statute_mentions_via_local_llm(
     plain_payload: dict[str, Any] = {
         "model": model_id,
         "temperature": 0.0,
-        "max_tokens": 1500,
+        "max_tokens": 2000,
         "messages": [
             {"role": "system", "content": _SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},

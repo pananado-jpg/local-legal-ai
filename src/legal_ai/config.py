@@ -16,7 +16,7 @@ class LlmConfig(BaseModel):
     api_base: str | None = "http://127.0.0.1:8000/v1"
     api_key: str | None = "local-unused"
     temperature: float = 0.1
-    max_tokens: int = 4096
+    max_tokens: int = 16384
     allow_external_llm: bool = False
 
 
@@ -43,7 +43,7 @@ class EgovConfig(BaseModel):
 
 
 class GuardsConfig(BaseModel):
-    max_tool_response_chars: int = 6000
+    max_tool_response_chars: int = 12000
     max_triage_items: int = 8
     max_verify_iterations: int = 2
     blocked_private_terms: list[str] = Field(default_factory=list)

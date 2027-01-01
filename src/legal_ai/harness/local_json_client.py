@@ -168,6 +168,8 @@ def call_local_llm_json(
         return None
     msg = choices[0].get("message") or {}
     content = str(msg.get("content") or "").strip()
-    if used_prefill and content and not content.lstrip().startswith("{"):
-        content = prefill + content
+    if used_prefill and content and not content.startswith(prefill):
+        joined = extract_json_dict(prefill + content)
+        if joined is not None:
+            return joined
     return extract_json_dict(content)

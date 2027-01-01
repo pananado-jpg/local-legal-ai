@@ -40,7 +40,9 @@ from legal_ai.schemas.research import (
 
 # C-1 & R2-1..R2-4 & R3: NFKC正規化＋空白/装飾/法令番号括弧除去後の厳格検査パターン
 # R3-#1: (?:法律|法)(?:施行規則|施行令|施行細則)? を貪欲結合し、「銀行法施行規則」が「銀行法」に誤帰属する事故を防止
-_LAW_SUFFIX_PAT = r"(?:(?:法律|法)(?:施行規則|施行令|施行細則)?|施行規則|施行令|施行細則|内閣府令|府令|省令|政令|規則|条例|憲法|令)"
+_LAW_SUFFIX_PAT = (
+    r"(?:(?:法律|法)(?:施行規則|施行令|施行細則)?|施行規則|施行令|施行細則|内閣府令|府令|省令|政令|規則|条例|憲法|令)"
+)
 _ART_NUM_PAT = (
     r"([0-9〇○一二三四五六七八九十百千]+(?:の[0-9〇○一二三四五六七八九十百千]+)*)条"
     r"((?:の[0-9〇○一二三四五六七八九十百千]+)*)"
@@ -50,12 +52,8 @@ _STATUTE_ARTICLE_RE = re.compile(
 )
 # R3-#2 & R4: 「第」なしの条番号も全件捕捉し、「3条件」「5条項」「条約」「1条目(※『目的』は除外しない)」のみ除外
 _ANY_ARTICLE_RE = re.compile(rf"(第)?{_ART_NUM_PAT}(?![件項文別種約]|目(?!的))")
-_LAW_NAME_CAND_RE = re.compile(
-    rf"([\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff]{{1,28}}?{_LAW_SUFFIX_PAT})"
-)
-_DIRECT_LAW_END_RE = re.compile(
-    rf"([\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff]{{1,28}}?{_LAW_SUFFIX_PAT})$"
-)
+_LAW_NAME_CAND_RE = re.compile(rf"([\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff]{{1,28}}?{_LAW_SUFFIX_PAT})")
+_DIRECT_LAW_END_RE = re.compile(rf"([\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff]{{1,28}}?{_LAW_SUFFIX_PAT})$")
 _DATE_PART_PAT = (
     r"(?:"
     r"(?:昭和|平成|令和|昭|平|令)(?:元|[0-9〇○一二三四五六七八九十]+)(?:年(?:[0-9〇○一二三四五六七八九十]+月(?:[0-9〇○一二三四五六七八九十]+日)?)?|\.[0-9]{1,2}(?:\.[0-9]{1,2})?)"
@@ -97,9 +95,7 @@ _CLARIFY_QUESTION_END_RE = re.compile(
 _WESTERN_DATE_RE = re.compile(
     r"((?:19|20)[0-9]{2})(?:年(?:([0-9]{1,2})月(?:([0-9]{1,2})日)?)?|\.([0-9]{1,2})(?:\.([0-9]{1,2}))?)"
 )
-_NON_STATUTE_COUNT_PREFIX_RE = re.compile(
-    r"(?:全|計|合計|約|収録条数:?|条数:?|残り|計約)$"
-)
+_NON_STATUTE_COUNT_PREFIX_RE = re.compile(r"(?:全|計|合計|約|収録条数:?|条数:?|残り|計約)$")
 _IGNORED_SCHEMES = frozenset({"http", "https", "mailto", "tel", "ftp", "data"})
 _LAW_PRONOUNS = frozenset(
     {
@@ -230,9 +226,7 @@ def _parse_case_mention(
     return court_level, None, None, None
 
 
-def _is_case_verified(
-    case_ref: str, verified_auths: list[dict[str, Any]], verified_text_blob: str
-) -> bool:
+def _is_case_verified(case_ref: str, verified_auths: list[dict[str, Any]], verified_text_blob: str) -> bool:
     """R2-4: 判例言及を検証済み判例メタデータ（裁判所・言渡日）または一次資料原文と1件ずつ厳格照合する。"""
     if case_ref in verified_text_blob:
         return True
@@ -259,20 +253,12 @@ def _is_case_verified(
         if not as_of:
             continue
         # 裁判所レベルの整合確認
-        title_and_court = (
-            str(a.get("title") or "") + " " + str(a.get("court_name") or "")
-        )
-        if court_level == "最高裁" and not re.search(
-            r"最高裁|最判|最大判|最決|最大決", title_and_court
-        ):
+        title_and_court = str(a.get("title") or "") + " " + str(a.get("court_name") or "")
+        if court_level == "最高裁" and not re.search(r"最高裁|最判|最大判|最決|最大決", title_and_court):
             continue
-        if court_level == "高裁" and not re.search(
-            r"高裁|高判|高決|高等裁判所", title_and_court
-        ):
+        if court_level == "高裁" and not re.search(r"高裁|高判|高決|高等裁判所", title_and_court):
             continue
-        if court_level == "地裁" and not re.search(
-            r"地裁|地判|地決|地方裁判所", title_and_court
-        ):
+        if court_level == "地裁" and not re.search(r"地裁|地判|地決|地方裁判所", title_and_court):
             continue
         if month is not None and day is not None:
             if as_of == f"{year:04d}-{month:02d}-{day:02d}":
@@ -365,9 +351,7 @@ def _is_uri_seen(uri: str, seen_set: set[str], supported_schemes: set[str]) -> b
     return False
 
 
-def _resolve_law_name_boundary_safe(
-    service: PublicLegalService, raw_prefix: str
-) -> dict[str, Any] | None:
+def _resolve_law_name_boundary_safe(service: PublicLegalService, raw_prefix: str) -> dict[str, Any] | None:
     """R2-3: 境界（助詞・接続語・記号）で区切れる場合のみ先頭を削って法令名を解決する。
     「国際デジタル銀行法」→「銀行法」、「ドイツ民法」→「民法」のような誤マッチを物理的に防止。
     """
@@ -400,9 +384,7 @@ def _extract_law_mentions_in_span(
             found.append((m.end(), res, str(res.get("title") or raw)))
         else:
             # 境界分割した末尾の候補語が未登録法令名（例: 架空金融統制法 / デジタル資産管理法施行規則 / ドイツ民法）か判定
-            parts = re.split(
-                r"[はがをでとやもへ、。・「」『』（）\(\)\[\]\|/,:;\s]", raw
-            )
+            parts = re.split(r"[はがをでとやもへ、。・「」『』（）\(\)\[\]\|/,:;\s]", raw)
             cand = (parts[-1] if parts else raw).strip()
             cand = re.sub(
                 r"^(?:なお|また|ただし|しかし|すなわち|したがって|よって|例えば|本件|当該|および|及び|並びに|または|又は|あるいは|において|について|における|による|により|に基づき|基づく|に|の|より|から|まで)+",
@@ -449,9 +431,7 @@ _TRAILING_LAW_ASSIGN_RE = re.compile(
 )
 
 
-def _expand_citation_handles(
-    text: str, handle_to_uri: dict[str, str]
-) -> tuple[str, list[str], list[str]]:
+def _expand_citation_handles(text: str, handle_to_uri: dict[str, str]) -> tuple[str, list[str], list[str]]:
     """Expand short session handles (`[S1]` -> `[law:...]`) deterministically.
     Returns (expanded_text, expanded_uris, unknown_handles).
     """
@@ -475,9 +455,7 @@ def _expand_citation_handles(
     return new_text, expanded_uris, unknown_handles
 
 
-def _scan_statute_article_citations(
-    service: PublicLegalService, text: str
-) -> list[dict[str, Any]]:
+def _scan_statute_article_citations(service: PublicLegalService, text: str) -> list[dict[str, Any]]:
     """テキスト中の全条文言及を走査し、直接隣接（attribution='direct'）と文脈依存（attribution='context'）を分離して返す。"""
     norm = _normalize_for_legal_scan(text)
     results: list[dict[str, Any]] = []
@@ -489,12 +467,7 @@ def _scan_statute_article_citations(
     cursor = 0
 
     def _record_resolved_law(lres: dict[str, Any]) -> None:
-        nonlocal \
-            last_parent_law, \
-            last_sub_order, \
-            last_sub_rule, \
-            last_cited_law, \
-            last_unresolved_name
+        nonlocal last_parent_law, last_sub_order, last_sub_rule, last_cited_law, last_unresolved_name
         t = str(lres.get("title") or "")
         last_cited_law = lres
         last_unresolved_name = None
@@ -529,9 +502,7 @@ def _scan_statute_article_citations(
         pre_window = norm[max(0, m.start() - 48) : m.start()]
         if not has_dai and _NON_STATUTE_COUNT_PREFIX_RE.search(pre_window):
             continue
-        pre_stripped = re.sub(
-            r"\(以下[「『][^」』]{1,8}[」』]という。?\)$", "", pre_window
-        )
+        pre_stripped = re.sub(r"\(以下[「『][^」』]{1,8}[」』]という。?\)$", "", pre_window)
         pre_stripped = re.sub(r"[「」『』（）\(\)\|｜\sの]+$", "", pre_stripped)
         if any(pre_stripped.endswith(w) for w in _NON_STATUTE_DOC_WORDS):
             continue
@@ -544,9 +515,7 @@ def _scan_statute_article_citations(
             else:
                 last_cited_law = None
                 last_unresolved_name = lname
-                if lname.endswith(
-                    ("施行規則", "内閣府令", "府令", "省令", "規則", "施行細則")
-                ):
+                if lname.endswith(("施行規則", "内閣府令", "府令", "省令", "規則", "施行細則")):
                     last_sub_rule = None
                 elif lname.endswith(("施行令", "政令")):
                     last_sub_order = None
@@ -568,9 +537,7 @@ def _scan_statute_article_citations(
                             "status": "resolved",
                             "attribution": "context",
                             "law_id": str(sub_res["law_id"]),
-                            "law_title": str(
-                                sub_res.get("title") or f"{parent_title}{sub_sfx}"
-                            ),
+                            "law_title": str(sub_res.get("title") or f"{parent_title}{sub_sfx}"),
                             "art_norm": art_norm,
                             "art_disp": art_disp,
                             "raw_span": f"{parent_title}{sub_sfx}{art_disp}",
@@ -633,9 +600,7 @@ def _scan_statute_article_citations(
                         }
                     )
                     continue
-                parts = re.split(
-                    r"[はがをでとやもへ、。・「」『』（）\(\)\[\]\|/,:;\s]", raw_pref
-                )
+                parts = re.split(r"[はがをでとやもへ、。・「」『』（）\(\)\[\]\|/,:;\s]", raw_pref)
                 unres_label = (parts[-1] if parts else raw_pref).strip()
                 last_cited_law = None
                 last_unresolved_name = unres_label
@@ -755,17 +720,9 @@ def _extract_verified_law_articles(
     """C-2: 検証済み一次資料から (law_id, article_norm) の厳密集合を構築する。"""
     verified_pairs: set[tuple[str, str]] = set()
     for a in verified_auths:
-        p_uri = parse_unified_uri(
-            str(a.get("uri") or ""), allowed_schemes=supported_schemes
-        )
-        if (
-            p_uri.get("scheme") == "law"
-            and p_uri.get("law_id")
-            and p_uri.get("article")
-        ):
-            art_k = normalize_article_key(str(p_uri["article"])) or str(
-                p_uri["article"]
-            )
+        p_uri = parse_unified_uri(str(a.get("uri") or ""), allowed_schemes=supported_schemes)
+        if p_uri.get("scheme") == "law" and p_uri.get("law_id") and p_uri.get("article"):
+            art_k = normalize_article_key(str(p_uri["article"])) or str(p_uri["article"])
             verified_pairs.add((str(p_uri["law_id"]), art_k.replace("_", "-")))
 
         # DBの statute_ref メタデータ（fsa_gl / fsa_qa / fsa_pc / hanrei）
@@ -776,9 +733,7 @@ def _extract_verified_law_articles(
                     verified_pairs.add((str(sr["law_id"]), ak.replace("_", "-")))
 
         # 一次資料本文内の明示的な条文言及も同一スキャナで法令ID付き抽出
-        for item in _scan_statute_article_citations(
-            service, str(a.get("full_text") or "")
-        ):
+        for item in _scan_statute_article_citations(service, str(a.get("full_text") or "")):
             if item["status"] == "resolved" and item["law_id"]:
                 verified_pairs.add((item["law_id"], item["art_norm"]))
     return verified_pairs
@@ -812,21 +767,15 @@ def _format_article_display_and_variants(art_jp: str) -> tuple[str, list[str]]:
     variants = [display, f"{main}条{suffix}"]
     if main.isdigit():
         k_main = _int_to_kanji_simple(int(main))
-        k_suffix = "".join(
-            f"の{_int_to_kanji_simple(int(b)) if b.isdigit() else b}" for b in branches
-        )
+        k_suffix = "".join(f"の{_int_to_kanji_simple(int(b)) if b.isdigit() else b}" for b in branches)
         variants.extend([f"第{k_main}条{k_suffix}", f"{k_main}条{k_suffix}"])
     return display, list(dict.fromkeys(variants))
 
 
-_META_STUB_RE = re.compile(
-    r"(?:了解しました|承知しました|撤回します|修正します|引用ブロックはデータとして)"
-)
+_META_STUB_RE = re.compile(r"(?:了解しました|承知しました|撤回します|修正します|引用ブロックはデータとして)")
 
 
-def _resolve_statute_mention(
-    service: PublicLegalService, raw_prefix: str, art_jp: str
-) -> dict[str, Any] | None:
+def _resolve_statute_mention(service: PublicLegalService, raw_prefix: str, art_jp: str) -> dict[str, Any] | None:
     """境界安全に前置語を剥離して法令名簿と照合する（R2-3）。"""
     law_res = _resolve_law_name_boundary_safe(service, raw_prefix)
     if not law_res:
@@ -883,9 +832,7 @@ def _build_packet_dict(
                         law_revision_id=a.get("law_revision_id"),
                         page_ref=a.get("page_ref"),
                         excerpt=str(a.get("excerpt") or ""),
-                        relevance=str(
-                            a.get("relevance") or "実DBで実在確認・原文添付済"
-                        ),
+                        relevance=str(a.get("relevance") or "実DBで実在確認・原文添付済"),
                         full_text=a.get("full_text"),
                     )
                 )
@@ -913,9 +860,7 @@ class AnswerCitationGateAgent(BaseAgent):
     _service: PublicLegalService = PrivateAttr()
     _max_iterations: int = PrivateAttr(default=2)
     _cfg: RuntimeConfig | None = PrivateAttr(default=None)
-    _statute_extractor_fn: (
-        Callable[[str, list[str]], list[dict[str, Any]] | None] | None
-    ) = PrivateAttr(default=None)
+    _statute_extractor_fn: Callable[[str, list[str]], list[dict[str, Any]] | None] | None = PrivateAttr(default=None)
 
     def __init__(
         self,
@@ -923,9 +868,7 @@ class AnswerCitationGateAgent(BaseAgent):
         service: PublicLegalService,
         max_iterations: int = 2,
         cfg: RuntimeConfig | None = None,
-        statute_extractor_fn: (
-            Callable[[str, list[str]], list[dict[str, Any]] | None] | None
-        ) = None,
+        statute_extractor_fn: (Callable[[str, list[str]], list[dict[str, Any]] | None] | None) = None,
     ) -> None:
         super().__init__(
             name=name,
@@ -936,42 +879,26 @@ class AnswerCitationGateAgent(BaseAgent):
         self._cfg = cfg
         self._statute_extractor_fn = statute_extractor_fn
 
-    async def _run_async_impl(
-        self, ctx: InvocationContext
-    ) -> AsyncGenerator[Event, None]:
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         attempt = int(ctx.session.state.get("gate:attempt") or 0) + 1
-        raw_answer_text = str(
-            ctx.session.state.get("artifact:final_answer_draft") or ""
-        ).strip()
-        handle_to_uri: dict[str, str] = dict(
-            ctx.session.state.get("research:handle_to_uri") or {}
-        )
-        answer_text, _, unknown_handles = _expand_citation_handles(
-            raw_answer_text, handle_to_uri
-        )
+        raw_answer_text = str(ctx.session.state.get("artifact:final_answer_draft") or "").strip()
+        handle_to_uri: dict[str, str] = dict(ctx.session.state.get("research:handle_to_uri") or {})
+        answer_text, _, unknown_handles = _expand_citation_handles(raw_answer_text, handle_to_uri)
         used_tools = bool(ctx.session.state.get("research:used_tools"))
         search_executed = bool(ctx.session.state.get("research:search_executed"))
-        unavailable_sources: list[str] = list(
-            ctx.session.state.get("research:unavailable_sources") or []
-        )
+        unavailable_sources: list[str] = list(ctx.session.state.get("research:unavailable_sources") or [])
         any_hits = bool(ctx.session.state.get("research:any_hits"))
         seen_uris: list[str] = list(ctx.session.state.get("research:seen_uris") or [])
-        hydrated_auths: list[dict[str, Any]] = list(
-            ctx.session.state.get("evidence:hydrated_authorities") or []
-        )
+        hydrated_auths: list[dict[str, Any]] = list(ctx.session.state.get("evidence:hydrated_authorities") or [])
         allowed_map = {a["uri"]: a for a in hydrated_auths}
         seen_set = set(seen_uris) | set(allowed_map.keys())
         traces = list(
-            ctx.session.state.get("hits:search_trace")
-            or ctx.session.state.get("research:search_traces")
-            or []
+            ctx.session.state.get("hits:search_trace") or ctx.session.state.get("research:search_traces") or []
         )
         plan = ctx.session.state.get("plan:search_plan") or {}
         query_summary = str(plan.get("query_summary") or "")
         if not query_summary and ctx.user_content and ctx.user_content.parts:
-            query_summary = "".join(
-                getattr(p, "text", "") or "" for p in ctx.user_content.parts
-            ).strip()[:200]
+            query_summary = "".join(getattr(p, "text", "") or "" for p in ctx.user_content.parts).strip()[:200]
 
         errors: list[str] = []
         network_errors: list[str] = []
@@ -988,9 +915,7 @@ class AnswerCitationGateAgent(BaseAgent):
             and _META_STUB_RE.search(answer_text)
         )
         if not answer_text:
-            errors.append(
-                "回答本文が空です。一次資料に基づき日本語で完全な調査レポートを作成してください。"
-            )
+            errors.append("回答本文が空です。一次資料に基づき日本語で完全な調査レポートを作成してください。")
         elif is_meta_stub:
             # 2周目で「了解しました・撤回します・修正します」だけのメタ謝罪メモを出力して1周目レポートを潰す事故を防ぐ
             errors.append(
@@ -1023,13 +948,7 @@ class AnswerCitationGateAgent(BaseAgent):
         makes_definitive_claim = _has_legal_conclusion(answer_text)
 
         # 🔴 要確認（聞き返し応答）：ツール未使用かつURI引用なしの場合 (R2-6)
-        if (
-            answer_text
-            and not errors
-            and not used_tools
-            and not hydrated_auths
-            and not cited_uris
-        ):
+        if answer_text and not errors and not used_tools and not hydrated_auths and not cited_uris:
             if not makes_legal_claim and _is_pure_clarification(answer_text):
                 pkt = _build_packet_dict(
                     query_summary=query_summary,
@@ -1099,11 +1018,7 @@ class AnswerCitationGateAgent(BaseAgent):
                 )
 
         # ツールで一次資料がヒットしているのに引用URIが0件なら即ブロック (C-4)
-        if (
-            (hydrated_auths or any_hits or seen_uris)
-            and not verified_auths
-            and not network_errors
-        ):
+        if (hydrated_auths or any_hits or seen_uris) and not verified_auths and not network_errors:
             sample_uris = (list(allowed_map.keys()) or seen_uris)[:4]
             errors.append(
                 "一次資料が取得されているにもかかわらず統一URI引用が1件もありません。"
@@ -1111,13 +1026,7 @@ class AnswerCitationGateAgent(BaseAgent):
             )
 
         # H-1 & R2-7: メタツールのみで検索未実行、または一部ソース未接続のまま0件確定する抜け道を遮断
-        if (
-            used_tools
-            and not search_executed
-            and not verified_auths
-            and not hydrated_auths
-            and not network_errors
-        ):
+        if used_tools and not search_executed and not verified_auths and not hydrated_auths and not network_errors:
             if unavailable_sources:
                 network_errors.append(
                     "接続可能な一次資料DBが利用できないため検索を完了できませんでした: "
@@ -1130,8 +1039,7 @@ class AnswerCitationGateAgent(BaseAgent):
 
         if not verified_auths and unavailable_sources and not network_errors:
             network_errors.append(
-                "一部ソースが未接続または利用不可のため該当なしと断定できません: "
-                + ", ".join(unavailable_sources)
+                "一部ソースが未接続または利用不可のため該当なしと断定できません: " + ", ".join(unavailable_sources)
             )
 
         # R2-5: 検証済みURIが0件のまま法的断定や条文・判例言及をして no_hits へ逃げる経路を完全遮断
@@ -1142,9 +1050,7 @@ class AnswerCitationGateAgent(BaseAgent):
 
         # R2-1..R2-4 & R2-8: 通信エラーがあっても条文・判例捏造検査は絶対にスキップしない
         if verified_auths or network_errors:
-            verified_law_articles = _extract_verified_law_articles(
-                self._service, verified_auths, supported_schemes
-            )
+            verified_law_articles = _extract_verified_law_articles(self._service, verified_auths, supported_schemes)
             verified_law_ids = {lid for lid, _ in verified_law_articles}
             verified_text_blob = _normalize_for_legal_scan(
                 "\n".join(str(a.get("full_text") or "") for a in verified_auths)
@@ -1154,30 +1060,18 @@ class AnswerCitationGateAgent(BaseAgent):
             for uri in cited_uris:
                 if any(uri in ne for ne in network_errors):
                     pu = parse_unified_uri(uri, allowed_schemes=supported_schemes)
-                    if (
-                        pu.get("scheme") == "law"
-                        and pu.get("law_id")
-                        and pu.get("article")
-                    ):
-                        ak = normalize_article_key(str(pu["article"])) or str(
-                            pu["article"]
-                        )
+                    if pu.get("scheme") == "law" and pu.get("law_id") and pu.get("article"):
+                        ak = normalize_article_key(str(pu["article"])) or str(pu["article"])
                         network_law_pairs.add((str(pu["law_id"]), ak.replace("_", "-")))
 
             scanned_items = _scan_statute_article_citations(self._service, answer_text)
-            direct_items = [
-                it for it in scanned_items if it.get("attribution") == "direct"
-            ]
-            context_items = [
-                it for it in scanned_items if it.get("attribution") != "direct"
-            ]
+            direct_items = [it for it in scanned_items if it.get("attribution") == "direct"]
+            context_items = [it for it in scanned_items if it.get("attribution") != "direct"]
 
             # Neuro-Symbolic: 文脈依存の条文言及がある場合のみ、軽量構造化抽出(LLM)で帰属を確定 → 決定論照合
             items_to_verify: list[dict[str, Any]] = list(direct_items)
             used_llm_extractor = False
-            if context_items and (
-                self._statute_extractor_fn is not None or self._cfg is not None
-            ):
+            if context_items and (self._statute_extractor_fn is not None or self._cfg is not None):
                 candidate_law_titles: list[str] = []
                 for a in verified_auths:
                     if a.get("source_type") == "law":
@@ -1191,9 +1085,7 @@ class AnswerCitationGateAgent(BaseAgent):
 
                 extracted: list[dict[str, Any]] | None = None
                 if self._statute_extractor_fn is not None:
-                    extracted = self._statute_extractor_fn(
-                        answer_text, candidate_law_titles
-                    )
+                    extracted = self._statute_extractor_fn(answer_text, candidate_law_titles)
                 elif self._cfg is not None:
                     extracted = await asyncio.to_thread(
                         extract_statute_mentions_via_local_llm,
@@ -1213,9 +1105,7 @@ class AnswerCitationGateAgent(BaseAgent):
                             art_key.replace("_", "の").replace("-", "の")
                         )
                         raw_ln = str(ex.get("law_name") or "").strip()
-                        raw_span = (
-                            str(ex.get("span") or "").strip() or f"{raw_ln}{art_disp}"
-                        )
+                        raw_span = str(ex.get("span") or "").strip() or f"{raw_ln}{art_disp}"
                         if not raw_ln:
                             items_to_verify.append(
                                 {
@@ -1323,9 +1213,8 @@ class AnswerCitationGateAgent(BaseAgent):
                 missing_or_uncertain=network_errors,
                 hydrated=False,
             )
-            msg = (
-                "ソース未接続または通信エラーのため一部引用URIの実在検証が完了できませんでした: "
-                + " / ".join(network_errors)
+            msg = "ソース未接続または通信エラーのため一部引用URIの実在検証が完了できませんでした: " + " / ".join(
+                network_errors
             )
             yield Event(
                 author=self.name,
@@ -1351,9 +1240,7 @@ class AnswerCitationGateAgent(BaseAgent):
                 gate_status=gate_st,
                 traces=traces,
                 authorities=verified_auths or hydrated_auths,
-                missing_or_uncertain=[]
-                if verified_auths
-                else ["ローカルDB・e-Gov検索で該当資料なし"],
+                missing_or_uncertain=[] if verified_auths else ["ローカルDB・e-Gov検索で該当資料なし"],
                 hydrated=True,
             )
             msg = (
@@ -1378,17 +1265,11 @@ class AnswerCitationGateAgent(BaseAgent):
             return
 
         all_errs = errors + network_errors
-        status = (
-            "escalated_to_human" if attempt >= self._max_iterations else "retry_needed"
-        )
+        status = "escalated_to_human" if attempt >= self._max_iterations else "retry_needed"
         # H-2: 2周目がメタ謝罪スタブ・空出力に崩壊した場合、1周目の本文を最終回答として復元してユーザー保護
         resolved_final = (
             prev_draft
-            if (
-                status == "escalated_to_human"
-                and prev_draft
-                and (is_meta_stub or not answer_text)
-            )
+            if (status == "escalated_to_human" and prev_draft and (is_meta_stub or not answer_text))
             else answer_text
         )
         label = "要確認" if attempt >= self._max_iterations else "追加確認・再執筆"
@@ -1423,9 +1304,7 @@ class MultiSourceRetrieverAgent(BaseAgent):
     _service: PublicLegalService = PrivateAttr()
     _max_per_source: int = PrivateAttr(default=12)
 
-    def __init__(
-        self, name: str, service: PublicLegalService, max_per_source: int = 12
-    ) -> None:
+    def __init__(self, name: str, service: PublicLegalService, max_per_source: int = 12) -> None:
         super().__init__(
             name=name,
             description="SearchPlanに基づき公開知識DB群を並列直接検索する非AIエージェント",
@@ -1433,19 +1312,13 @@ class MultiSourceRetrieverAgent(BaseAgent):
         self._service = service
         self._max_per_source = max_per_source
 
-    async def _run_async_impl(
-        self, ctx: InvocationContext
-    ) -> AsyncGenerator[Event, None]:
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         raw_plan = ctx.session.state.get("plan:search_plan")
         if isinstance(raw_plan, str):
             raw_plan = json.loads(raw_plan)
-        plan = SearchPlan.model_validate(
-            raw_plan or {"query_summary": "一般調査", "semantic_query": "一般調査"}
-        )
+        plan = SearchPlan.model_validate(raw_plan or {"query_summary": "一般調査", "semantic_query": "一般調査"})
 
-        all_keywords = list(
-            dict.fromkeys([k for k in (plan.keywords + plan.expanded_terms) if k])
-        )[:8]
+        all_keywords = list(dict.fromkeys([k for k in (plan.keywords + plan.expanded_terms) if k]))[:8]
         law_targets = list(plan.law_targets)
 
         # 未解決の law_id があればローカル名簿で補完
@@ -1463,11 +1336,7 @@ class MultiSourceRetrieverAgent(BaseAgent):
                 resolved_targets.append((lid, lt.law_name, arts))
 
         primary_law_id = resolved_targets[0][0] if resolved_targets else None
-        primary_article = (
-            resolved_targets[0][2][0]
-            if (resolved_targets and resolved_targets[0][2])
-            else None
-        )
+        primary_article = resolved_targets[0][2][0] if (resolved_targets and resolved_targets[0][2]) else None
 
         async def _search_hanrei() -> tuple[list[CandidateHit], SearchTraceItem]:
             res = await asyncio.to_thread(
@@ -1492,8 +1361,7 @@ class MultiSourceRetrieverAgent(BaseAgent):
             ]
             trace = SearchTraceItem(
                 source="pub:hanrei",
-                queries=all_keywords[:4]
-                or ([f"law:{primary_law_id}"] if primary_law_id else []),
+                queries=all_keywords[:4] or ([f"law:{primary_law_id}"] if primary_law_id else []),
                 hits_total=int(res.get("total", 0)),
                 coverage_note=res.get("coverage_note", ""),
             )
@@ -1529,9 +1397,7 @@ class MultiSourceRetrieverAgent(BaseAgent):
                 keywords=all_keywords[:3] if all_keywords else None,
                 law_id=primary_law_id if not all_keywords else None,
                 article=primary_article if not all_keywords else None,
-                guideline=plan.guideline_hints[0]
-                if (plan.guideline_hints and not all_keywords)
-                else None,
+                guideline=plan.guideline_hints[0] if (plan.guideline_hints and not all_keywords) else None,
                 category=plan.fsa_category,
                 date_from=plan.date_from,
                 limit=self._max_per_source,
@@ -1577,12 +1443,7 @@ class MultiSourceRetrieverAgent(BaseAgent):
             trace = SearchTraceItem(
                 source="pub:fsa_pc",
                 queries=(
-                    (
-                        [f"law:{primary_law_id}#{primary_article or ''}"]
-                        if primary_law_id
-                        else []
-                    )
-                    + all_keywords[:4]
+                    ([f"law:{primary_law_id}#{primary_article or ''}"] if primary_law_id else []) + all_keywords[:4]
                 ),
                 hits_total=total_hits,
                 coverage_note=cov_note,
@@ -1604,12 +1465,8 @@ class MultiSourceRetrieverAgent(BaseAgent):
                     )
                     if res.get("found"):
                         up_cnt = len(res.get("upcoming_amendments") or [])
-                        meta = (
-                            f"施行日:{res.get('as_of') or '?'} / 未施行改正:{up_cnt}件"
-                        )
-                        snip = (
-                            res.get("full_text") or f"条数:{res.get('article_count')}"
-                        )[:200]
+                        meta = f"施行日:{res.get('as_of') or '?'} / 未施行改正:{up_cnt}件"
+                        snip = (res.get("full_text") or f"条数:{res.get('article_count')}")[:200]
                         hits.append(
                             CandidateHit(
                                 uri=res["uri"],
@@ -1651,8 +1508,7 @@ class MultiSourceRetrieverAgent(BaseAgent):
             ]
             trace = SearchTraceItem(
                 source="pub:fsa_gl",
-                queries=all_keywords[:4]
-                or ([f"law:{primary_law_id}"] if primary_law_id else []),
+                queries=all_keywords[:4] or ([f"law:{primary_law_id}"] if primary_law_id else []),
                 hits_total=int(res.get("total", 0)),
                 coverage_note=res.get("coverage_note", ""),
             )
@@ -1680,8 +1536,7 @@ class MultiSourceRetrieverAgent(BaseAgent):
             ]
             trace = SearchTraceItem(
                 source="pub:fsa_qa",
-                queries=all_keywords[:4]
-                or ([f"law:{primary_law_id}"] if primary_law_id else []),
+                queries=all_keywords[:4] or ([f"law:{primary_law_id}"] if primary_law_id else []),
                 hits_total=int(res.get("total", 0)),
                 coverage_note=res.get("coverage_note", ""),
             )
@@ -1701,9 +1556,7 @@ class MultiSourceRetrieverAgent(BaseAgent):
             _search_fsa_qa(),
         )
 
-        candidates = [
-            c.model_dump() for c in (l_hits + g_hits + q_hits + p_hits + h_hits)
-        ]
+        candidates = [c.model_dump() for c in (l_hits + g_hits + q_hits + p_hits + h_hits)]
         traces = [t.model_dump() for t in (l_trace, g_trace, q_trace, p_trace, h_trace)]
 
         summary_msg = (
@@ -1729,9 +1582,7 @@ class CitationGateAgent(BaseAgent):
     _service: PublicLegalService = PrivateAttr()
     _max_iterations: int = PrivateAttr(default=2)
 
-    def __init__(
-        self, name: str, service: PublicLegalService, max_iterations: int = 2
-    ) -> None:
+    def __init__(self, name: str, service: PublicLegalService, max_iterations: int = 2) -> None:
         super().__init__(
             name=name,
             description="関所1: 引用URI実在検証＋原文全文(full_text)無改変自動添付",
@@ -1739,9 +1590,7 @@ class CitationGateAgent(BaseAgent):
         self._service = service
         self._max_iterations = max_iterations
 
-    async def _run_async_impl(
-        self, ctx: InvocationContext
-    ) -> AsyncGenerator[Event, None]:
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         attempt = int(ctx.session.state.get("gate:attempt") or 0) + 1
 
         raw = ctx.session.state.get("artifact:research_packet_raw")
@@ -1758,11 +1607,7 @@ class CitationGateAgent(BaseAgent):
 
         if not isinstance(raw, dict):
             errors = [parse_err or "artifact:research_packet_raw が空または不正です。"]
-            status = (
-                "escalated_to_human"
-                if attempt >= self._max_iterations
-                else "retry_needed"
-            )
+            status = "escalated_to_human" if attempt >= self._max_iterations else "retry_needed"
             yield Event(
                 author=self.name,
                 content=types.Content(
@@ -1788,11 +1633,7 @@ class CitationGateAgent(BaseAgent):
             packet = ResearchPacket.model_validate(raw)
         except ValidationError as e:
             errors = [f"ResearchPacket スキーマ違反: {e}"]
-            status = (
-                "escalated_to_human"
-                if attempt >= self._max_iterations
-                else "retry_needed"
-            )
+            status = "escalated_to_human" if attempt >= self._max_iterations else "retry_needed"
             yield Event(
                 author=self.name,
                 content=types.Content(
@@ -1842,16 +1683,10 @@ class CitationGateAgent(BaseAgent):
 
         if attempt >= self._max_iterations:
             status = "escalated_to_human"
-            msg = (
-                f"[関所1 上限到達・人確認待ち (試行{attempt}/{self._max_iterations})] エラー: "
-                + " / ".join(errors)
-            )
+            msg = f"[関所1 上限到達・人確認待ち (試行{attempt}/{self._max_iterations})] エラー: " + " / ".join(errors)
         else:
             status = "retry_needed"
-            msg = (
-                f"[関所1 差し戻し (試行{attempt}/{self._max_iterations})] エラー: "
-                + " / ".join(errors)
-            )
+            msg = f"[関所1 差し戻し (試行{attempt}/{self._max_iterations})] エラー: " + " / ".join(errors)
 
         yield Event(
             author=self.name,
@@ -1895,13 +1730,9 @@ def build_research_pipeline(
         """判例の引用グラフ（先例・後続の最高裁判例・原審リンク）を取得する。"""
         return service.hanrei.get_citations(hanrei_id)
 
-    def pub_law_get_article(
-        law_id: str, article: str | None = None, as_of: str | None = None
-    ) -> dict[str, Any]:
+    def pub_law_get_article(law_id: str, article: str | None = None, as_of: str | None = None) -> dict[str, Any]:
         """e-Gov 法令API v2（ローカルキャッシュ）から law_id 指定で条文本文と未施行改正一覧を取得する。"""
-        return service.egov.get_article(
-            law_id=law_id, article=article, as_of=as_of, include_unenforced=True
-        )
+        return service.egov.get_article(law_id=law_id, article=article, as_of=as_of, include_unenforced=True)
 
     def pub_coverage_status() -> dict[str, Any]:
         """判例DB・金融庁パブコメDBの収録件数・期間を返す。"""
@@ -2058,9 +1889,7 @@ class TurnResetAgent(BaseAgent):
     def __init__(self, name: str = "TurnReset") -> None:
         super().__init__(name=name, description="ターン状態リセット")
 
-    async def _run_async_impl(
-        self, ctx: InvocationContext
-    ) -> AsyncGenerator[Event, None]:
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         yield Event(
             author=self.name,
             actions=EventActions(
@@ -2220,10 +2049,47 @@ def build_autonomous_research_workflow(
         """法令名・略称（例: 金商法38条, 銀行法12条の2, 金商業等府令123条, 民法709条）をローカル名簿から e-Gov law_id へ解決する。"""
         return service.egov.resolve(name_or_id)
 
-    def pub_law_get_article(law_id: str, article: str | None = None) -> dict[str, Any]:
-        """e-Gov 法令API v2（ローカルキャッシュ）から law_id 指定で現行条文全文と公布済み未施行改正一覧を取得する。"""
-        return service.egov.get_article(
-            law_id=law_id, article=article, include_unenforced=True
+    def pub_law_get_article(
+        law_id: str,
+        article: str | None = None,
+        as_of: str | None = None,
+    ) -> dict[str, Any]:
+        """e-Gov 法令API v2（ローカルキャッシュ）から law_id 指定で条文全文と公布済み未施行改正一覧を取得する。as_of='YYYY-MM-DD' で過去版・未施行版の時点指定取得も可。"""
+        return service.egov.get_article(law_id=law_id, article=article, as_of=as_of, include_unenforced=True)
+
+    def pub_law_history(
+        law_id: str,
+        limit: int = 12,
+        tool_context: ToolContext | None = None,
+    ) -> dict[str, Any]:
+        """e-Gov 法令API v2 から指定法令の改正履歴一覧（施行日・公布日・改正法令名・未施行改正）を取得する。"""
+        return service.get_law_history(
+            law_id=law_id,
+            limit=limit,
+            actor="ai_researcher",
+            session_id=_session_id_from_tool_context(tool_context),
+        )
+
+    def pub_law_diff(
+        law_id: str,
+        article: str,
+        before_as_of: str | None = None,
+        after_as_of: str | None = None,
+        include_unenforced: bool = False,
+        tool_context: ToolContext | None = None,
+    ) -> dict[str, Any]:
+        """e-Gov 法令API v2 の2時点を比較し、指定条文の改正前後（新旧対照）差分・改正法令名・before/after の ref を取得する。
+        before_as_of / after_as_of を省略すると、現行施行版から過去へ自動探索し直近で当該条文が変わった改正前後を返す。
+        未施行改正との比較は include_unenforced=True または after_as_of='YYYY-MM-DD' を指定する。
+        """
+        return service.diff_law_article(
+            law_id=law_id,
+            article=article,
+            before_as_of=before_as_of,
+            after_as_of=after_as_of,
+            include_unenforced=include_unenforced,
+            actor="ai_researcher",
+            session_id=_session_id_from_tool_context(tool_context),
         )
 
     def pub_get_text(uri: str, context_window: int = 1) -> dict[str, Any]:
@@ -2258,6 +2124,7 @@ def build_autonomous_research_workflow(
                 '- **検索キーワードのコツ**：1〜2語の短い名詞（例：`["最良執行"]`, `["適合性原則"]`, `["外部委託"]`）で検索し、長文フレーズや余分な助詞を詰め込まないこと。\n'
                 "- 金融機関の態勢整備・業規制・開示・AML・バーゼル・TOB・大量保有等の論点では、法令だけでなく **監督指針（`pub_fsa_gl_search`）と公式Q&A（`pub_fsa_qa_search`）** も積極的に並列検索せよ。\n"
                 "- 検索ツールの戻り値に含まれる **`related_laws`（頻出参照条文ヒント）** を確認し、法令条文の原典確認が有益と判断すれば自律的に `pub_law_get_article` で現行条文と未施行改正を確認せよ。\n"
+                "- 法改正の内容・施行日・新旧比較を問われた場合は、`pub_law_history` で改正履歴・公布済み未施行改正を確認し、`pub_law_diff` で主要条文の改正前後の逐条差分（`before.ref` / `after.ref`）を取得して正確に比較せよ。\n"
                 "- 重要な資料は上位3〜5件に絞って `pub_get_text` で原文全文を精読し、重要判例は必要に応じて `pub_hanrei_citations` で後続の最高裁判例を確認せよ。同じソースを何度も検索し直さず、最大2ラウンドで速やかに執筆へ移ること。\n"
                 "- 十分な一次資料が揃ったら**関連性・権威（最高裁・現行条文・監督指針・公式Q&A・最新パブコメ）・新しさ**で厳選（3〜8件）して執筆へ移る。\n\n"
                 "### ③ レポート執筆（厳格な一次資料根拠・自然な法務文書）\n"
@@ -2277,6 +2144,8 @@ def build_autonomous_research_workflow(
             pub_hanrei_citations,
             pub_law_resolve,
             pub_law_get_article,
+            pub_law_history,
+            pub_law_diff,
             pub_get_text,
             pub_coverage_status,
         ],

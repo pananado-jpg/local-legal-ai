@@ -50,9 +50,7 @@ DEV_CONFIG_PATH = ROOT_DIR / "config" / "runtime.example.yaml"
 
 
 @pytest.fixture
-def writing_cfg(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> RuntimeConfig:
+def writing_cfg(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> RuntimeConfig:
     monkeypatch.setenv("LEGAL_AI_ALLOW_EXTERNAL", "1")
     cfg = load_config(DEV_CONFIG_PATH)
     cfg.paths.session_db = str(tmp_path / "sessions.sqlite")
@@ -62,15 +60,9 @@ def writing_cfg(
     return cfg
 
 
-def _assert_valid_docx_with_footnotes(
-    docx_bytes_or_path: pathlib.Path | bytes, expected_fn_count: int
-) -> None:
+def _assert_valid_docx_with_footnotes(docx_bytes_or_path: pathlib.Path | bytes, expected_fn_count: int) -> None:
     """Validate OOXML archive integrity, XML parseability of every part, footnotes relationship, and font."""
-    buf = (
-        io.BytesIO(docx_bytes_or_path)
-        if isinstance(docx_bytes_or_path, (bytes, bytearray))
-        else docx_bytes_or_path
-    )
+    buf = io.BytesIO(docx_bytes_or_path) if isinstance(docx_bytes_or_path, (bytes, bytearray)) else docx_bytes_or_path
     # Opens cleanly with python-docx
     doc = Document(buf)
     assert len(doc.paragraphs) > 0
@@ -114,14 +106,12 @@ def _assert_valid_docx_with_footnotes(
 
             ct_root = etree.fromstring(zf.read("[Content_Types].xml"))
             assert any(
-                el.get("PartName") == "/word/footnotes.xml"
-                and el.get("ContentType") == FOOTNOTES_CONTENT_TYPE
+                el.get("PartName") == "/word/footnotes.xml" and el.get("ContentType") == FOOTNOTES_CONTENT_TYPE
                 for el in ct_root.findall(f"{{{CT_NS}}}Override")
             )
             rel_root = etree.fromstring(zf.read("word/_rels/document.xml.rels"))
             assert any(
-                el.get("Type") == FOOTNOTES_REL_TYPE
-                and el.get("Target") == "footnotes.xml"
+                el.get("Type") == FOOTNOTES_REL_TYPE and el.get("Target") == "footnotes.xml"
                 for el in rel_root.findall(f"{{{REL_NS}}}Relationship")
             )
 
@@ -148,9 +138,7 @@ def test_extract_json_object_variants() -> None:
         "a": 2,
         "b": "x",
     }
-    assert extract_json_object('前置き {"nested": {"k": "{v}"}} 後書き') == {
-        "nested": {"k": "{v}"}
-    }
+    assert extract_json_object('前置き {"nested": {"k": "{v}"}} 後書き') == {"nested": {"k": "{v}"}}
     assert extract_json_object("JSONなしテキスト") is None
 
 
@@ -233,9 +221,7 @@ def test_deterministic_render_docx_structure_and_ooxml_footnotes(
                                 "bullets": [
                                     {
                                         "text": "議決権行使の合意がある場合の合算対象",
-                                        "citations": [
-                                            {"label": "黒沼悦郎『金融商品取引法』第2版"}
-                                        ],
+                                        "citations": [{"label": "黒沼悦郎『金融商品取引法』第2版"}],
                                     }
                                 ],
                                 "subsections": [
@@ -299,9 +285,7 @@ def test_deterministic_render_docx_structure_and_ooxml_footnotes(
 
     doc = Document(str(out_docx))
     all_para_text = "\n".join(p.text for p in doc.paragraphs)
-    all_table_text = "\n".join(
-        cell.text for tbl in doc.tables for row in tbl.rows for cell in row.cells
-    )
+    all_table_text = "\n".join(cell.text for tbl in doc.tables for row in tbl.rows for cell in row.cells)
     combined_body = all_para_text + "\n" + all_table_text
 
     # Header checks: Title, To/From/Date, NO 御中 / 拝啓 / 敬具
@@ -348,8 +332,7 @@ def test_deterministic_render_docx_structure_and_ooxml_footnotes(
         rel_targets = {
             el.get("Id"): el.get("Target")
             for el in fn_rels.findall(f"{{{REL_NS}}}Relationship")
-            if el.get("Type") == HYPERLINK_REL_TYPE
-            and el.get("TargetMode") == "External"
+            if el.get("Type") == HYPERLINK_REL_TYPE and el.get("TargetMode") == "External"
         }
         assert len(rel_targets) == 3
         for hl in hl_els:
@@ -408,9 +391,7 @@ class _FakeStructurer(BaseAgent):
         super().__init__(name="FakeStructurer")
         self._rounds = rounds
 
-    async def _run_async_impl(
-        self, ctx: InvocationContext
-    ) -> AsyncGenerator[Event, None]:
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         fb = str(ctx.session.state.get("writing:critic_feedback") or "")
         self._seen_feedbacks.append(fb)
         idx = min(self._calls, len(self._rounds) - 1)
@@ -431,9 +412,7 @@ class _FakeCritic(BaseAgent):
         super().__init__(name="FakeCritic")
         self._rounds = rounds
 
-    async def _run_async_impl(
-        self, ctx: InvocationContext
-    ) -> AsyncGenerator[Event, None]:
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         idx = min(self._calls, len(self._rounds) - 1)
         self._calls += 1
         out = self._rounds[idx]
@@ -543,9 +522,7 @@ async def test_writing_pipeline_two_loop_critic_and_gate(
                 sub_agents=[
                     fake_struct,
                     fake_critic,
-                    WritingGateAgent(
-                        "WritingGate", service=svc, registry=reg, max_iterations=2
-                    ),
+                    WritingGateAgent("WritingGate", service=svc, registry=reg, max_iterations=2),
                 ],
                 max_iterations=2,
             ),
@@ -593,9 +570,7 @@ async def test_writing_pipeline_two_loop_critic_and_gate(
     assert len(res["footnotes"]) == 1
     assert "H9999999" in fake_struct._seen_feedbacks[1]
     assert "最判平成8年4月26日" in fake_struct._seen_feedbacks[1]
-    _assert_valid_docx_with_footnotes(
-        pathlib.Path(res["docx_path"]), expected_fn_count=1
-    )
+    _assert_valid_docx_with_footnotes(pathlib.Path(res["docx_path"]), expected_fn_count=1)
 
 
 @pytest.mark.asyncio
@@ -646,15 +621,11 @@ async def test_writing_gate_blocks_unprovided_uri_when_authorities_empty(
                 sub_agents=[
                     _FakeStructurer([bad_draft]),
                     _FakeCritic([ok_critic]),
-                    WritingGateAgent(
-                        "WritingGate", service=svc, registry=reg, max_iterations=1
-                    ),
+                    WritingGateAgent("WritingGate", service=svc, registry=reg, max_iterations=1),
                 ],
                 max_iterations=1,
             ),
-            DeterministicDocxRenderAgent(
-                "Render", service=svc, registry=reg, drafts_dir=tmp_path / "drafts"
-            ),
+            DeterministicDocxRenderAgent("Render", service=svc, registry=reg, drafts_dir=tmp_path / "drafts"),
         ],
     )
     bundle = DraftingBundle(instruction="素材なしメモ", materials=[], authorities=[])
@@ -678,9 +649,7 @@ async def test_writing_gate_blocks_unprovided_uri_when_authorities_empty(
     assert any("未提供URI引用" in e for e in sess.state["writing:gate_errors"])
 
 
-def test_bff_writing_endpoints_and_session_delete_cleanup(
-    writing_cfg: RuntimeConfig, tmp_path: pathlib.Path
-) -> None:
+def test_bff_writing_endpoints_and_session_delete_cleanup(writing_cfg: RuntimeConfig, tmp_path: pathlib.Path) -> None:
     client = TestClient(create_app(writing_cfg))
 
     # 1. Templates listing
@@ -715,10 +684,7 @@ def test_bff_writing_endpoints_and_session_delete_cleanup(
 
     r_dl = client.get(d_st["download_url"])
     assert r_dl.status_code == 200
-    assert (
-        r_dl.headers["content-type"]
-        == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    )
+    assert r_dl.headers["content-type"] == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
     assert "no-store" in r_dl.headers.get("cache-control", "")
     assert "attachment;" in r_dl.headers.get("content-disposition", "")
     _assert_valid_docx_with_footnotes(r_dl.content, expected_fn_count=0)
@@ -729,13 +695,8 @@ def test_bff_writing_endpoints_and_session_delete_cleanup(
     assert client.get("/api/drafts/D-deadbeef/download").status_code == 404
 
     # 4. Session-linked draft -> verify SQLite + disk file -> DELETE session -> both purged!
-    sid = client.post("/api/sessions", json={"title": "ドラフト削除テスト"}).json()[
-        "session_id"
-    ]
-    assert (
-        client.post(f"/api/sessions/{sid}/draft", json={"use_llm": False}).status_code
-        == 400
-    )
+    sid = client.post("/api/sessions", json={"title": "ドラフト削除テスト"}).json()["session_id"]
+    assert client.post(f"/api/sessions/{sid}/draft", json={"use_llm": False}).status_code == 400
 
     # Populate session via direct quick search
     r_q = client.post(
@@ -781,9 +742,7 @@ def test_bff_writing_endpoints_and_session_delete_cleanup(
 
     con = sqlite3.connect(writing_cfg.paths.session_db)
     try:
-        cnt = con.execute(
-            "SELECT COUNT(*) FROM ui_drafts WHERE draft_id = ?", (draft_id,)
-        ).fetchone()[0]
+        cnt = con.execute("SELECT COUNT(*) FROM ui_drafts WHERE draft_id = ?", (draft_id,)).fetchone()[0]
         assert cnt == 0
     finally:
         con.close()
@@ -934,15 +893,11 @@ async def test_adversarial_writing_regressions_all_ten(
                 sub_agents=[
                     _FakeStructurer([clean_draft]),
                     _FakeCritic([critical_critic]),
-                    WritingGateAgent(
-                        "WritingGate", service=svc, registry=reg, max_iterations=1
-                    ),
+                    WritingGateAgent("WritingGate", service=svc, registry=reg, max_iterations=1),
                 ],
                 max_iterations=1,
             ),
-            DeterministicDocxRenderAgent(
-                "Render", service=svc, registry=reg, drafts_dir=tmp_path / "d2"
-            ),
+            DeterministicDocxRenderAgent("Render", service=svc, registry=reg, drafts_dir=tmp_path / "d2"),
         ],
     )
     ss = InMemorySessionService()
@@ -950,11 +905,7 @@ async def test_adversarial_writing_regressions_all_ten(
         app_name="t",
         user_id="u",
         session_id="s1",
-        state={
-            "drafting:bundle": DraftingBundle(instruction="テスト").model_dump(
-                by_alias=True
-            )
-        },
+        state={"drafting:bundle": DraftingBundle(instruction="テスト").model_dump(by_alias=True)},
     )
     runner = Runner(agent=wf, app_name="t", session_service=ss)
     async for _ in runner.run_async(
@@ -970,19 +921,9 @@ async def test_adversarial_writing_regressions_all_ten(
 
     # #4 & #5: Long session preserves allowed_uris + extra notes + records omission in missing_fields
     long_mats = (
-        [
-            MaterialItem(source="user", title=f"相談 #{i}", text="あ" * 4200)
-            for i in range(1, 6)
-        ]
-        + [
-            MaterialItem(source="researcher", title=f"調査 #{i}", text="い" * 4200)
-            for i in range(1, 6)
-        ]
-        + [
-            MaterialItem(
-                source="user", title="追加前提・補足メモ", text="最重要の特別前提XYZ"
-            )
-        ]
+        [MaterialItem(source="user", title=f"相談 #{i}", text="あ" * 4200) for i in range(1, 6)]
+        + [MaterialItem(source="researcher", title=f"調査 #{i}", text="い" * 4200) for i in range(1, 6)]
+        + [MaterialItem(source="user", title="追加前提・補足メモ", text="最重要の特別前提XYZ")]
     )
     long_bundle = DraftingBundle(
         instruction="長文メモ作成",
@@ -1082,9 +1023,7 @@ async def test_memo_polish_no_hash_no_lone_subsection_and_chat_intent(
                         "subsections": [
                             {
                                 "heading": "予告公表を行う場合のリスク",
-                                "paragraphs": [
-                                    {"text": "風説の流布リスク。", "citations": []}
-                                ],
+                                "paragraphs": [{"text": "風説の流布リスク。", "citations": []}],
                             }
                         ],
                     },
@@ -1113,10 +1052,7 @@ async def test_memo_polish_no_hash_no_lone_subsection_and_chat_intent(
 
     # 3. Chat autonomous writing intent detection
     assert _detect_writing_intent("メモ書いて", has_prior_research=True) == "write_only"
-    assert (
-        _detect_writing_intent("今の調査結果をWordにして", has_prior_research=True)
-        == "write_only"
-    )
+    assert _detect_writing_intent("今の調査結果をWordにして", has_prior_research=True) == "write_only"
     assert (
         _detect_writing_intent(
             "最近TOB規制が改正されたと思うんだけどその内容を調べて、メモにして。",
@@ -1124,20 +1060,12 @@ async def test_memo_polish_no_hash_no_lone_subsection_and_chat_intent(
         )
         == "research_then_write"
     )
-    assert (
-        _detect_writing_intent("メモしておきます、ありがとう", has_prior_research=True)
-        is None
-    )
-    assert (
-        _detect_writing_intent("金商法27条の23の要件は？", has_prior_research=False)
-        is None
-    )
+    assert _detect_writing_intent("メモしておきます、ありがとう", has_prior_research=True) is None
+    assert _detect_writing_intent("金商法27条の23の要件は？", has_prior_research=False) is None
 
     # 4. Non-blocking /draft/stream SSE endpoint persists message card with draft
     client = TestClient(create_app(writing_cfg))
-    sid = client.post("/api/sessions", json={"title": "SSE起案テスト"}).json()[
-        "session_id"
-    ]
+    sid = client.post("/api/sessions", json={"title": "SSE起案テスト"}).json()["session_id"]
     assert (
         client.post(
             f"/api/sessions/{sid}/stream",
@@ -1158,7 +1086,5 @@ async def test_memo_polish_no_hash_no_lone_subsection_and_chat_intent(
     assert "event: draft_ready" in r_sse.text
     assert "event: done" in r_sse.text
     sess_after = client.get(f"/api/sessions/{sid}").json()
-    assert any(
-        m.get("mode") == "writing" and m.get("draft") for m in sess_after["messages"]
-    )
+    assert any(m.get("mode") == "writing" and m.get("draft") for m in sess_after["messages"])
     assert client.delete(f"/api/sessions/{sid}").status_code == 200

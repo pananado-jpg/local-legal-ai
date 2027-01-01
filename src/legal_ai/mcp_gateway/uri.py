@@ -16,18 +16,12 @@ from __future__ import annotations
 import re
 from typing import Any
 
-KNOWN_SCHEMES: frozenset[str] = frozenset(
-    {"law", "fsa_pc", "fsa_gl", "fsa_qa", "hanrei"}
-)
+KNOWN_SCHEMES: frozenset[str] = frozenset({"law", "fsa_pc", "fsa_gl", "fsa_qa", "hanrei"})
 
 # Bracketed URI pattern: supports [...], 【...】, case-insensitive schemes, and commas/spaces separating multiple URIs
-ANY_BRACKET_URI_RE = re.compile(
-    r"[\[\【]\s*([A-Za-z][A-Za-z0-9_]{1,15}:[^\]\】\s,`」>]+)\s*[\]\】]"
-)
+ANY_BRACKET_URI_RE = re.compile(r"[\[\【]\s*([A-Za-z][A-Za-z0-9_]{1,15}:[^\]\】\s,`」>]+)\s*[\]\】]")
 # Bare known-scheme URI pattern: stops cleanly before punctuation, commas, and Japanese particles (H-3)
-KNOWN_URI_RE = re.compile(
-    r"(?i)(?:law|fsa_pc|fsa_gl|fsa_qa|hanrei):[A-Za-z0-9_@.#:\-~の]+"
-)
+KNOWN_URI_RE = re.compile(r"(?i)(?:law|fsa_pc|fsa_gl|fsa_qa|hanrei):[A-Za-z0-9_@.#:\-~の]+")
 _MERMAID_FENCE_RE = re.compile(r"```(?:mermaid|mmd)[^\n]*\n[\s\S]*?```", re.IGNORECASE)
 
 
@@ -77,9 +71,7 @@ def format_law_uri(
     return base
 
 
-def parse_unified_uri(
-    uri: str, allowed_schemes: frozenset[str] | set[str] | None = None
-) -> dict[str, Any]:
+def parse_unified_uri(uri: str, allowed_schemes: frozenset[str] | set[str] | None = None) -> dict[str, Any]:
     """Parse any Unified Legal URI into structured components. Unknown or malformed URIs return supported=False."""
     u = (uri or "").strip()
     if ":" not in u:

@@ -16,9 +16,7 @@ import yaml
 logger = logging.getLogger(__name__)
 
 
-def _basic_schema_validate(
-    doc_json: dict[str, Any], schema: dict[str, Any]
-) -> dict[str, Any]:
+def _basic_schema_validate(doc_json: dict[str, Any], schema: dict[str, Any]) -> dict[str, Any]:
     """Minimal template-agnostic JSON Schema validation when a template doesn't provide validate_json()."""
     if not isinstance(doc_json, dict):
         raise TypeError("structured output must be a JSON object")
@@ -63,9 +61,7 @@ class DocumentTemplate:
             self.render_script_path,
         )
         if spec is None or spec.loader is None:
-            raise RuntimeError(
-                f"Failed to load template renderer: {self.render_script_path}"
-            )
+            raise RuntimeError(f"Failed to load template renderer: {self.render_script_path}")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         return module
@@ -74,9 +70,7 @@ class DocumentTemplate:
         module = self.load_module()
         fn = getattr(module, "render_docx", None)
         if not callable(fn):
-            raise TypeError(
-                f"Template renderer {self.render_script_path} missing render_docx()"
-            )
+            raise TypeError(f"Template renderer {self.render_script_path} missing render_docx()")
         return fn
 
     def validate_json(self, doc_json: dict[str, Any]) -> dict[str, Any]:
@@ -123,21 +117,14 @@ class TemplateRegistry:
             schema_path = child / "schema.json"
             docx_path = child / "template.docx"
             render_path = child / "render.py"
-            if not (
-                manifest_path.exists()
-                and schema_path.exists()
-                and docx_path.exists()
-                and render_path.exists()
-            ):
+            if not (manifest_path.exists() and schema_path.exists() and docx_path.exists() and render_path.exists()):
                 continue
             try:
                 meta = yaml.safe_load(manifest_path.read_text(encoding="utf-8")) or {}
                 if not isinstance(meta, dict):
                     raise TypeError("manifest.yaml must be a YAML mapping")
             except (yaml.YAMLError, OSError, TypeError, ValueError) as exc:
-                logger.warning(
-                    "Skipping broken document template %s: %s", child.name, exc
-                )
+                logger.warning("Skipping broken document template %s: %s", child.name, exc)
                 continue
             tid = str(meta.get("id") or child.name).strip()
             self._templates[tid] = DocumentTemplate(
@@ -167,6 +154,4 @@ class TemplateRegistry:
                 return t
         if self._templates:
             return next(iter(self._templates.values()))
-        raise FileNotFoundError(
-            f"No valid document templates found in {self.templates_dir}"
-        )
+        raise FileNotFoundError(f"No valid document templates found in {self.templates_dir}")

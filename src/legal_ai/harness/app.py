@@ -30,6 +30,8 @@ TOOL_DISPLAY_NAMES: dict[str, str] = {
     "pub_hanrei_citations": "判例引用グラフ照会",
     "pub_law_resolve": "法令ID解決",
     "pub_law_get_article": "e-Gov条文取得",
+    "pub_law_history": "e-Gov改正履歴取得",
+    "pub_law_diff": "e-Gov新旧対照",
     "pub_get_text": "一次資料・原文精読",
     "pub_coverage_status": "DB収録範囲確認",
 }
@@ -44,6 +46,12 @@ def _summarize_tool_response(name: str, resp: Any) -> str:
     if "total" in resp:
         items_n = len(resp.get("items") or [])
         return f"{label}: {resp.get('total')}件ヒット（上位{items_n}件取得）"
+    if resp.get("source_type") == "law_history" and resp.get("found"):
+        return f"{label}: {resp.get('law_title', '')}（全{resp.get('total_revisions', 0)}版・未施行{resp.get('upcoming_count', 0)}件）"
+    if resp.get("source_type") == "law_diff" and resp.get("found"):
+        art_label = resp.get("title") or resp.get("article") or ""
+        state = "差分あり" if resp.get("changed") else "変更なし"
+        return f"{label}: {resp.get('law_title', '')} {art_label}（{state}）"
     if resp.get("found") and resp.get("uri"):
         title = str(resp.get("title") or resp.get("uri"))[:36]
         return f"{label}: {title}"
@@ -74,9 +82,7 @@ class LegalAiApp:
         service: PublicLegalService | None = None,
     ) -> None:
         self.cfg = cfg or load_config()
-        use_fast = workflow_mode == "fast" or (
-            workflow_mode == "auto" and self.cfg.llm.provider == "openai"
-        )
+        use_fast = workflow_mode == "fast" or (workflow_mode == "auto" and self.cfg.llm.provider == "openai")
         if use_fast:
             self.service = service or PublicLegalService(self.cfg)
             skill_loader = SkillLoader(self.cfg.resolve_path(self.cfg.paths.skills_dir))
@@ -91,9 +97,7 @@ class LegalAiApp:
                 "LegalAnswerSynthesizer",
             }
         else:
-            self.root_agent, self.service = build_orchestrator(
-                self.cfg, service=service, override_model=override_model
-            )
+            self.root_agent, self.service = build_orchestrator(self.cfg, service=service, override_model=override_model)
             self._final_authors = {self.root_agent.name}
         self.session_service = InMemorySessionService()
         self.runner = Runner(
@@ -102,9 +106,7 @@ class LegalAiApp:
             session_service=self.session_service,
         )
 
-    async def delete_session(
-        self, session_id: str, user_id: str = "inhouse-user"
-    ) -> None:
+    async def delete_session(self, session_id: str, user_id: str = "inhouse-user") -> None:
         """N-7: セッション削除時にADK側セッション状態も連動削除する。"""
         existing = await self.session_service.get_session(
             app_name="legal-ai-runtime", user_id=user_id, session_id=session_id
@@ -130,9 +132,7 @@ class LegalAiApp:
             )
             # N-7: サーバー再起動後でも ui_sessions から過去会話を復元して多ターン文脈を維持する
             if prior_messages:
-                model_author = next(
-                    iter(self._final_authors), "AutonomousLegalResearcher"
-                )
+                model_author = next(iter(self._final_authors), "AutonomousLegalResearcher")
                 for m in prior_messages[-20:]:
                     role = m.get("role")
                     txt = str(m.get("text") or "").strip()
@@ -141,16 +141,12 @@ class LegalAiApp:
                     if role == "user":
                         ev = Event(
                             author="user",
-                            content=types.Content(
-                                role="user", parts=[types.Part(text=txt[:2000])]
-                            ),
+                            content=types.Content(role="user", parts=[types.Part(text=txt[:2000])]),
                         )
                     else:
                         ev = Event(
                             author=model_author,
-                            content=types.Content(
-                                role="model", parts=[types.Part(text=txt[:2500])]
-                            ),
+                            content=types.Content(role="model", parts=[types.Part(text=txt[:2500])]),
                         )
                     await self.session_service.append_event(session, ev)
 
@@ -217,9 +213,7 @@ class LegalAiApp:
                 counts: dict[str, int] = {}
                 for name in pretty:
                     counts[name] = counts.get(name, 0) + 1
-                summary = " / ".join(
-                    f"{k}×{v}" if v > 1 else k for k, v in list(counts.items())[:4]
-                )
+                summary = " / ".join(f"{k}×{v}" if v > 1 else k for k, v in list(counts.items())[:4])
                 yield {
                     "type": "step",
                     "step": f"tool_round_{tool_round}",
@@ -254,11 +248,7 @@ class LegalAiApp:
                 step_status = (
                     "warning"
                     if author == "CitationGate1"
-                    and (
-                        "再執筆" in short_note
-                        or "要確認" in short_note
-                        or "通信エラー" in short_note
-                    )
+                    and ("再執筆" in short_note or "要確認" in short_note or "通信エラー" in short_note)
                     else "done"
                 )
                 yield {
@@ -274,9 +264,7 @@ class LegalAiApp:
             app_name="legal-ai-runtime", user_id=user_id, session_id=session_id
         )
         state = dict(updated.state) if updated else {}
-        resolved_final = (
-            str(state.get("artifact:final_answer") or "").strip() or final_text
-        )
+        resolved_final = str(state.get("artifact:final_answer") or "").strip() or final_text
         yield {
             "type": "result",
             "data": {
@@ -295,23 +283,17 @@ class LegalAiApp:
         session_id: str = "default-session",
     ) -> dict[str, Any]:
         result: dict[str, Any] = {}
-        async for ev in self.ask_stream(
-            user_text, user_id=user_id, session_id=session_id
-        ):
+        async for ev in self.ask_stream(user_text, user_id=user_id, session_id=session_id):
             if ev["type"] == "result":
                 result = ev["data"]
         return result
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="legal-ai-runtime CLI (Orchestrator + ResearchPipeline)"
-    )
+    parser = argparse.ArgumentParser(description="legal-ai-runtime CLI (Orchestrator + ResearchPipeline)")
     parser.add_argument("query", nargs="?", help="調査・相談内容")
     parser.add_argument("--config", default=None, help="runtime YAML path")
-    parser.add_argument(
-        "--status", action="store_true", help="公開DB収録状況とe-Gov確認のみ表示"
-    )
+    parser.add_argument("--status", action="store_true", help="公開DB収録状況とe-Gov確認のみ表示")
     args = parser.parse_args()
 
     cfg = load_config(args.config)

@@ -55,15 +55,9 @@ class PublicLegalService:
             allow_network=cfg.egov.allow_network,
         )
         self.hanrei = HanreiAdapter(cfg.resolve_path(cfg.paths.hanrei_db))
-        self.fsa_pc = FsaPcAdapter(
-            cfg.resolve_path(cfg.paths.fsa_pc_db), synonyms=self.synonyms
-        )
-        self.fsa_gl = FsaGlAdapter(
-            cfg.resolve_path(cfg.paths.fsa_gl_db), synonyms=self.synonyms
-        )
-        self.fsa_qa = FsaQaAdapter(
-            cfg.resolve_path(cfg.paths.fsa_qa_db), synonyms=self.synonyms
-        )
+        self.fsa_pc = FsaPcAdapter(cfg.resolve_path(cfg.paths.fsa_pc_db), synonyms=self.synonyms)
+        self.fsa_gl = FsaGlAdapter(cfg.resolve_path(cfg.paths.fsa_gl_db), synonyms=self.synonyms)
+        self.fsa_qa = FsaQaAdapter(cfg.resolve_path(cfg.paths.fsa_qa_db), synonyms=self.synonyms)
         self.audit_db_path = cfg.resolve_path(cfg.paths.audit_db)
         self.audit_db_path.parent.mkdir(parents=True, exist_ok=True)
         self._audit_lock = threading.Lock()
@@ -109,9 +103,7 @@ class PublicLegalService:
             if "session_id" not in cols:
                 con.execute("ALTER TABLE search_log ADD COLUMN session_id TEXT")
                 # 移行時: 旧版の session_id=NULL 行の平文クエリは連動削除不能なため伏せる (N-6)
-                con.execute(
-                    "UPDATE search_log SET query = '[redacted-legacy]' WHERE session_id IS NULL"
-                )
+                con.execute("UPDATE search_log SET query = '[redacted-legacy]' WHERE session_id IS NULL")
 
     def log_search(
         self,
@@ -145,9 +137,7 @@ class PublicLegalService:
         with self._audit_lock:
             self._deleted_session_ids.add(session_id)
             with self._connect_audit() as con:
-                con.execute(
-                    "DELETE FROM search_log WHERE session_id = ?", (session_id,)
-                )
+                con.execute("DELETE FROM search_log WHERE session_id = ?", (session_id,))
                 con.commit()
                 con.execute("PRAGMA wal_checkpoint(TRUNCATE);")
 
@@ -161,9 +151,9 @@ class PublicLegalService:
     ) -> dict[str, Any]:
         """金融庁パブコメ検索（監査ログ自動記録付き）。"""
         res = self.fsa_pc.search(**kwargs)
-        q_desc = " ".join(
-            normalize_keywords(kwargs.get("keywords"))
-        ) or sanitize_text_input(kwargs.get("law_id") or kwargs.get("guideline") or "*")
+        q_desc = " ".join(normalize_keywords(kwargs.get("keywords"))) or sanitize_text_input(
+            kwargs.get("law_id") or kwargs.get("guideline") or "*"
+        )
         self.log_search(
             actor,
             "pub:fsa_pc",
@@ -184,9 +174,9 @@ class PublicLegalService:
     ) -> dict[str, Any]:
         """判例DB検索（監査ログ自動記録付き）。"""
         res = self.hanrei.search(**kwargs)
-        q_desc = " ".join(
-            normalize_keywords(kwargs.get("keywords"))
-        ) or sanitize_text_input(kwargs.get("law_id") or "*")
+        q_desc = " ".join(normalize_keywords(kwargs.get("keywords"))) or sanitize_text_input(
+            kwargs.get("law_id") or "*"
+        )
         self.log_search(
             actor,
             "pub:hanrei",
@@ -207,9 +197,9 @@ class PublicLegalService:
     ) -> dict[str, Any]:
         """金融庁監督指針・ガイドライン検索（監査ログ自動記録付き）。"""
         res = self.fsa_gl.search(**kwargs)
-        q_desc = " ".join(
-            normalize_keywords(kwargs.get("keywords"))
-        ) or sanitize_text_input(kwargs.get("doc_slug") or kwargs.get("law_id") or "*")
+        q_desc = " ".join(normalize_keywords(kwargs.get("keywords"))) or sanitize_text_input(
+            kwargs.get("doc_slug") or kwargs.get("law_id") or "*"
+        )
         self.log_search(
             actor,
             "pub:fsa_gl",
@@ -230,9 +220,9 @@ class PublicLegalService:
     ) -> dict[str, Any]:
         """金融庁公式Q&A/FAQ検索（監査ログ自動記録付き）。"""
         res = self.fsa_qa.search(**kwargs)
-        q_desc = " ".join(
-            normalize_keywords(kwargs.get("keywords"))
-        ) or sanitize_text_input(kwargs.get("doc_slug") or kwargs.get("law_id") or "*")
+        q_desc = " ".join(normalize_keywords(kwargs.get("keywords"))) or sanitize_text_input(
+            kwargs.get("doc_slug") or kwargs.get("law_id") or "*"
+        )
         self.log_search(
             actor,
             "pub:fsa_qa",
@@ -243,33 +233,77 @@ class PublicLegalService:
         )
         return res
 
-    def _resolve_hanrei(
-        self, parsed: dict[str, Any], context_window: int
+    def get_law_history(
+        self,
+        law_id: str,
+        *,
+        limit: int = 15,
+        actor: str = "service",
+        matter_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
-        return self.hanrei.get_text(
-            parsed["hanrei_id"], parsed["para_seq"], window=context_window
+        """e-Gov 法令改正履歴取得（監査ログ自動記録付き）。"""
+        res = self.egov.get_law_history(law_id, limit=limit)
+        self.log_search(
+            actor,
+            "pub:law_history",
+            sanitize_text_input(law_id),
+            int(res.get("total_revisions", 0)),
+            matter_id=matter_id,
+            session_id=session_id,
         )
+        return res
 
-    def _resolve_fsa_pc(
-        self, parsed: dict[str, Any], _context_window: int
+    def diff_law_article(
+        self,
+        law_id: str,
+        article: str,
+        *,
+        before_as_of: str | None = None,
+        after_as_of: str | None = None,
+        before_revision_id: str | None = None,
+        after_revision_id: str | None = None,
+        include_unenforced: bool = False,
+        actor: str = "service",
+        matter_id: str | None = None,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
+        """e-Gov 条文の新旧対照差分取得（監査ログ自動記録付き）。"""
+        res = self.egov.diff_article(
+            law_id,
+            article,
+            before_as_of=before_as_of,
+            after_as_of=after_as_of,
+            before_revision_id=before_revision_id,
+            after_revision_id=after_revision_id,
+            include_unenforced=include_unenforced,
+        )
+        q_desc = f"{law_id}#{article}"
+        if before_as_of or after_as_of:
+            q_desc += f" ({before_as_of or 'auto'}->{after_as_of or 'current'})"
+        self.log_search(
+            actor,
+            "pub:law_diff",
+            sanitize_text_input(q_desc),
+            1 if res.get("found") else 0,
+            matter_id=matter_id,
+            session_id=session_id,
+        )
+        return res
+
+    def _resolve_hanrei(self, parsed: dict[str, Any], context_window: int) -> dict[str, Any]:
+        return self.hanrei.get_text(parsed["hanrei_id"], parsed["para_seq"], window=context_window)
+
+    def _resolve_fsa_pc(self, parsed: dict[str, Any], _context_window: int) -> dict[str, Any]:
         return self.fsa_pc.get_text(parsed["qa_id"])
 
-    def _resolve_fsa_gl(
-        self, parsed: dict[str, Any], context_window: int
-    ) -> dict[str, Any]:
-        return self.fsa_gl.get_text(
-            parsed["section_uid"], context_window=context_window
-        )
+    def _resolve_fsa_gl(self, parsed: dict[str, Any], context_window: int) -> dict[str, Any]:
+        return self.fsa_gl.get_text(parsed["section_uid"], context_window=context_window)
 
-    def _resolve_fsa_qa(
-        self, parsed: dict[str, Any], _context_window: int
-    ) -> dict[str, Any]:
+    def _resolve_fsa_qa(self, parsed: dict[str, Any], _context_window: int) -> dict[str, Any]:
         return self.fsa_qa.get_text(parsed["qa_uid"])
 
-    def _resolve_law(
-        self, parsed: dict[str, Any], _context_window: int
-    ) -> dict[str, Any]:
+    def _resolve_law(self, parsed: dict[str, Any], _context_window: int) -> dict[str, Any]:
         # N-2: `-` は条の枝番専用、項は `:pN` のみ。`-N` の項フォールバックは禁止（架空の枝番が別項に誤解決されるのを防ぐ）
         return self.egov.get_article(
             parsed["law_id"],
@@ -295,9 +329,7 @@ class PublicLegalService:
 
         for item in citations:
             uri = str(item.get("uri") or "").strip()
-            excerpt = str(
-                item.get("excerpt") or item.get("quoted_snippet") or ""
-            ).strip()
+            excerpt = str(item.get("excerpt") or item.get("quoted_snippet") or "").strip()
             if seen_uris is not None and uri not in seen_uris:
                 err = f"未取得URI引用: `{uri}` は本ターンの検索・精読で取得されていません。"
                 errors.append(err)
@@ -347,9 +379,7 @@ class PublicLegalService:
             if not norm_ex or (require_excerpt and len(norm_ex) < 8):
                 if require_excerpt:
                     snippet_match = "too_short"
-                    errors.append(
-                        f"抜粋不足: `{uri}` の excerpt は原文から8文字以上の連続抜粋を記載してください。"
-                    )
+                    errors.append(f"抜粋不足: `{uri}` の excerpt は原文から8文字以上の連続抜粋を記載してください。")
                 else:
                     snippet_match = "skipped_empty"
             elif norm_ex in _norm_for_match(full_text):
@@ -388,13 +418,9 @@ class PublicLegalService:
         """関所1（ResearchPacket 専用）: 検証＋原文全文(full_text)の無改変自動添付を実行する。"""
         errors: list[str] = []
         if not packet.search_trace:
-            errors.append(
-                "search_trace が空です。検索したソース・クエリ・収録範囲を必ず記録してください。"
-            )
+            errors.append("search_trace が空です。検索したソース・クエリ・収録範囲を必ず記録してください。")
         if not packet.authorities:
-            errors.append(
-                "authorities が0件です。根拠となる一次資料URIを1件以上含めてください。"
-            )
+            errors.append("authorities が0件です。根拠となる一次資料URIを1件以上含めてください。")
 
         check = self.verify_and_hydrate_citations(
             [{"uri": a.uri, "excerpt": a.excerpt} for a in packet.authorities],

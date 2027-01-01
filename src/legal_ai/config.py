@@ -50,9 +50,7 @@ class GuardsConfig(BaseModel):
 
 
 class ServerConfig(BaseModel):
-    allowed_hosts: list[str] = Field(
-        default_factory=lambda: ["127.0.0.1", "localhost", "[::1]", "testserver"]
-    )
+    allowed_hosts: list[str] = Field(default_factory=lambda: ["127.0.0.1", "localhost", "[::1]", "testserver"])
     api_token: str | None = None
 
 
@@ -64,9 +62,7 @@ class RuntimeConfig(BaseModel):
     guards: GuardsConfig = Field(default_factory=GuardsConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
 
-    def resolve_path(
-        self, raw: str, base_dir: pathlib.Path | None = None
-    ) -> pathlib.Path:
+    def resolve_path(self, raw: str, base_dir: pathlib.Path | None = None) -> pathlib.Path:
         p = pathlib.Path(raw)
         if p.is_absolute():
             return p

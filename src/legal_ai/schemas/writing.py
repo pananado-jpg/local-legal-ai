@@ -14,9 +14,7 @@ from .research import AuthorityItem
 class MaterialItem(BaseModel):
     """上流エージェント（調べる／聞き取る／契約審査／ユーザー直入力）から渡される自由素材1件。"""
 
-    source: Literal[
-        "user", "researcher", "interview", "reviewer", "attachment", "other"
-    ] = "user"
+    source: Literal["user", "researcher", "interview", "reviewer", "attachment", "other"] = "user"
     title: str = Field(default="", description="素材の見出し・出所")
     text: str = Field(description="自由記述テキスト（要約・加工せずそのまま格納）")
     at: str | None = Field(default=None, description="取得・入力日時 ISO8601")
@@ -27,12 +25,8 @@ class DocMetaHints(BaseModel):
 
     title: str | None = Field(default=None, description="文書件名・タイトル")
     to: str | None = Field(default=None, description="宛先（例: 経営会議 / 法務部長）")
-    from_: str | None = Field(
-        default=None, alias="from", description="作成者（例: 法務部）"
-    )
-    date: str | None = Field(
-        default=None, description="作成日（未指定時は当日 YYYY年M月D日）"
-    )
+    from_: str | None = Field(default=None, alias="from", description="作成者（例: 法務部）")
+    date: str | None = Field(default=None, description="作成日（未指定時は当日 YYYY年M月D日）")
 
     model_config = {"populate_by_name": True}
 
@@ -45,9 +39,7 @@ class DraftingBundle(BaseModel):
     schema_version: str = Field(default="1.0")
     bundle_id: str = Field(default_factory=lambda: f"BDL-{uuid.uuid4().hex[:8]}")
     instruction: str = Field(description="今回の起案依頼・目的")
-    template_hint: str | None = Field(
-        default=None, description="テンプレートID（未指定時は既定: legal_memo）"
-    )
+    template_hint: str | None = Field(default=None, description="テンプレートID（未指定時は既定: legal_memo）")
     doc_meta: DocMetaHints = Field(default_factory=DocMetaHints)
     materials: list[MaterialItem] = Field(default_factory=list)
     authorities: list[AuthorityItem] = Field(default_factory=list)
@@ -62,17 +54,13 @@ class DraftingBundle(BaseModel):
         self,
         text: str,
         *,
-        source: Literal[
-            "user", "researcher", "interview", "reviewer", "attachment", "other"
-        ] = "user",
+        source: Literal["user", "researcher", "interview", "reviewer", "attachment", "other"] = "user",
         title: str = "",
         at: str | None = None,
     ) -> None:
         cleaned = (text or "").strip()
         if cleaned:
-            self.materials.append(
-                MaterialItem(source=source, title=title, text=cleaned, at=at)
-            )
+            self.materials.append(MaterialItem(source=source, title=title, text=cleaned, at=at))
 
     def add_authorities(self, items: list[AuthorityItem | dict[str, Any]]) -> None:
         seen = {a.uri for a in self.authorities}
@@ -82,9 +70,7 @@ class DraftingBundle(BaseModel):
             elif isinstance(it, dict) and it.get("uri"):
                 model = AuthorityItem(
                     uri=str(it["uri"]),
-                    source_type=str(
-                        it.get("source_type") or str(it["uri"]).split(":", 1)[0]
-                    ),
+                    source_type=str(it.get("source_type") or str(it["uri"]).split(":", 1)[0]),
                     title=str(it.get("title") or it["uri"]),
                     as_of=it.get("as_of"),
                     law_revision_id=it.get("law_revision_id"),
@@ -112,11 +98,7 @@ class DraftingBundle(BaseModel):
         matter_id: str | None = None,
     ) -> DraftingBundle:
         """既存セッションの会話・ResearchPacket・引用一覧から非AIで決定論的に DraftingBundle を組み立てる。"""
-        meta_obj = (
-            doc_meta
-            if isinstance(doc_meta, DocMetaHints)
-            else DocMetaHints.model_validate(doc_meta or {})
-        )
+        meta_obj = doc_meta if isinstance(doc_meta, DocMetaHints) else DocMetaHints.model_validate(doc_meta or {})
         first_user_q = next(
             (
                 str(m.get("text") or "").strip()
@@ -148,9 +130,7 @@ class DraftingBundle(BaseModel):
             at = m.get("at")
             if txt:
                 if role == "user":
-                    bundle.append_material(
-                        txt, source="user", title=f"相談・質問 #{idx}", at=at
-                    )
+                    bundle.append_material(txt, source="user", title=f"相談・質問 #{idx}", at=at)
                 else:
                     bundle.append_material(
                         txt,
@@ -167,9 +147,7 @@ class DraftingBundle(BaseModel):
             gs = str(m.get("gate_status") or "").strip()
             g_errs = m.get("gate_errors")
             if gs and gs not in ("passed", "direct_verified"):
-                bundle.upstream_warnings.append(
-                    f"上流調査 #{idx} の検証状態が未確定（{gs}）です。"
-                )
+                bundle.upstream_warnings.append(f"上流調査 #{idx} の検証状態が未確定（{gs}）です。")
             if isinstance(g_errs, list):
                 for ge in g_errs:
                     s_ge = str(ge or "").strip()
@@ -194,9 +172,7 @@ class CriticIssue(BaseModel):
 class CriticReview(BaseModel):
     """書くエージェント内部の敵対的 Critic チェック出力。"""
 
-    approved: bool = Field(
-        description="critical/major な欠陥がなくそのまま Docx 化してよい場合のみ True"
-    )
+    approved: bool = Field(description="critical/major な欠陥がなくそのまま Docx 化してよい場合のみ True")
     overall_assessment: str = Field(default="", description="総評（1〜2文）")
     issues: list[CriticIssue] = Field(default_factory=list)
 
@@ -229,7 +205,5 @@ class DraftingResult(BaseModel):
     docx_path: str | None = None
     preview_markdown: str = ""
     created_at: str = Field(
-        default_factory=lambda: dt.datetime.now(
-            dt.timezone(dt.timedelta(hours=9))
-        ).isoformat(timespec="seconds")
+        default_factory=lambda: dt.datetime.now(dt.timezone(dt.timedelta(hours=9))).isoformat(timespec="seconds")
     )

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import difflib
 import json
 import pathlib
 import re
@@ -58,6 +59,21 @@ FSA_LAW_ALIASES: dict[str, str] = {
 
 KANJI_DIGITS = {c: i for i, c in enumerate("〇一二三四五六七八九")}
 KANJI_DIGITS["○"] = 0
+
+
+def _rev_effective_date(rev: dict[str, Any]) -> str:
+    return str(rev.get("amendment_enforcement_date") or rev.get("amendment_scheduled_enforcement_date") or "")
+
+
+def _format_revision_summary(rev: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "law_revision_id": rev.get("law_revision_id"),
+        "status": rev.get("current_revision_status"),
+        "enforcement_date": _rev_effective_date(rev) or None,
+        "promulgate_date": rev.get("amendment_promulgate_date"),
+        "amendment_law_num": rev.get("amendment_law_num"),
+        "amendment_law_title": rev.get("amendment_law_title"),
+    }
 
 
 def _squash(s: str) -> str:
@@ -123,9 +139,7 @@ def _extract_inline_text(node: Any) -> str:
         ):
             # Column が複数ある条文（例: 定義表・読替規定）は全角スペースで区切る
             col_parts = [
-                _extract_inline_text(c).strip()
-                for c in children
-                if isinstance(c, dict) and c.get("tag") == "Column"
+                _extract_inline_text(c).strip() for c in children if isinstance(c, dict) and c.get("tag") == "Column"
             ]
             if col_parts:
                 return "　".join(p for p in col_parts if p)
@@ -143,9 +157,7 @@ _SUB_TAG_META: dict[str, tuple[str, str, str, int]] = {
 }
 
 
-def _collect_structured_blocks(
-    node: dict[str, Any], out: list[dict[str, Any]], parent_depth: int = 0
-) -> None:
+def _collect_structured_blocks(node: dict[str, Any], out: list[dict[str, Any]], parent_depth: int = 0) -> None:
     """e-Gov JSON の Paragraph / Item / Subitem1..4 / List / TableStruct を階層構造ブロック列へ変換する。"""
     tag = node.get("tag", "")
     children = node.get("children") or []
@@ -311,9 +323,7 @@ def _walk_articles(
     """
     if isinstance(node, list):
         for x in node:
-            _walk_articles(
-                x, main_out, suppl_out, in_suppl=in_suppl, suppl_tag=suppl_tag
-            )
+            _walk_articles(x, main_out, suppl_out, in_suppl=in_suppl, suppl_tag=suppl_tag)
     elif isinstance(node, dict):
         tag = node.get("tag")
         if tag == "SupplProvision":
@@ -367,9 +377,7 @@ def _walk_articles(
                     suppl_out[skey] = rec
             return
         for c in node.get("children") or []:
-            _walk_articles(
-                c, main_out, suppl_out, in_suppl=in_suppl, suppl_tag=suppl_tag
-            )
+            _walk_articles(c, main_out, suppl_out, in_suppl=in_suppl, suppl_tag=suppl_tag)
 
 
 class EgovLawClient:
@@ -394,9 +402,7 @@ class EgovLawClient:
         self._load_master(law_master_json)
 
     def _init_cache_db(self) -> None:
-        with contextlib.closing(
-            sqlite3.connect(self.cache_db_path, timeout=5.0)
-        ) as con:
+        with contextlib.closing(sqlite3.connect(self.cache_db_path, timeout=5.0)) as con:
             con.execute("PRAGMA journal_mode=WAL;")
             con.execute("PRAGMA busy_timeout=5000;")
             con.executescript(
@@ -531,18 +537,14 @@ class EgovLawClient:
             }
 
         cached_payload: dict[str, Any] | None = None
-        with contextlib.closing(
-            sqlite3.connect(self.cache_db_path, timeout=5.0)
-        ) as con:
+        with contextlib.closing(sqlite3.connect(self.cache_db_path, timeout=5.0)) as con:
             row = con.execute(
                 "SELECT fetched_at, payload_json FROM law_revisions_cache WHERE law_id = ?",
                 (law_id,),
             ).fetchone()
             if row:
                 cached_payload = json.loads(row[1])
-                if not force_refresh and (
-                    self._is_fresh(row[0]) or not self.allow_network
-                ):
+                if not force_refresh and (self._is_fresh(row[0]) or not self.allow_network):
                     return cached_payload
 
         if not self.allow_network:
@@ -594,9 +596,7 @@ class EgovLawClient:
             }
 
         now_iso = dt.datetime.now(dt.UTC).isoformat()
-        with contextlib.closing(
-            sqlite3.connect(self.cache_db_path, timeout=5.0)
-        ) as con:
+        with contextlib.closing(sqlite3.connect(self.cache_db_path, timeout=5.0)) as con:
             con.execute(
                 "INSERT OR REPLACE INTO law_revisions_cache(law_id, fetched_at, payload_json) VALUES (?, ?, ?)",
                 (law_id, now_iso, json.dumps(payload, ensure_ascii=False)),
@@ -614,9 +614,7 @@ class EgovLawClient:
             }
 
         cached_articles: dict[str, dict[str, Any]] | None = None
-        with contextlib.closing(
-            sqlite3.connect(self.cache_db_path, timeout=5.0)
-        ) as con:
+        with contextlib.closing(sqlite3.connect(self.cache_db_path, timeout=5.0)) as con:
             row = con.execute(
                 "SELECT articles_json, parser_version FROM law_data_cache WHERE law_revision_id = ?",
                 (revision_id,),
@@ -655,9 +653,7 @@ class EgovLawClient:
         _walk_articles(data.get("law_full_text"), articles)
 
         now_iso = dt.datetime.now(dt.UTC).isoformat()
-        with contextlib.closing(
-            sqlite3.connect(self.cache_db_path, timeout=5.0)
-        ) as con:
+        with contextlib.closing(sqlite3.connect(self.cache_db_path, timeout=5.0)) as con:
             con.execute(
                 "INSERT OR REPLACE INTO law_data_cache(law_revision_id, law_id, as_of, fetched_at, articles_json, parser_version) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
@@ -695,9 +691,7 @@ class EgovLawClient:
         upcoming = [
             {
                 "law_revision_id": r.get("law_revision_id"),
-                "scheduled_enforcement_date": r.get(
-                    "amendment_scheduled_enforcement_date"
-                )
+                "scheduled_enforcement_date": r.get("amendment_scheduled_enforcement_date")
                 or r.get("amendment_enforcement_date"),
                 "amendment_law_title": r.get("amendment_law_title"),
                 "amendment_law_num": r.get("amendment_law_num"),
@@ -708,12 +702,7 @@ class EgovLawClient:
 
         chosen: dict[str, Any] | None = None
         if as_of:
-            enforced_before = [
-                r
-                for r in revisions
-                if r.get("amendment_enforcement_date")
-                and r["amendment_enforcement_date"] <= as_of
-            ]
+            enforced_before = [r for r in revisions if _rev_effective_date(r) and _rev_effective_date(r) <= as_of]
             if not enforced_before:
                 return {
                     "found": False,
@@ -726,19 +715,13 @@ class EgovLawClient:
             chosen = enforced_before[0]
         else:
             chosen = next(
-                (
-                    r
-                    for r in revisions
-                    if r.get("current_revision_status") == "CurrentEnforced"
-                ),
+                (r for r in revisions if r.get("current_revision_status") == "CurrentEnforced"),
                 revisions[0],
             )
 
         rev_id = chosen["law_revision_id"]
-        eff_date = chosen.get("amendment_enforcement_date")
-        law_title = chosen.get("law_title") or self._by_id.get(law_id, {}).get(
-            "title", law_id
-        )
+        eff_date = _rev_effective_date(chosen) or None
+        law_title = chosen.get("law_title") or self._by_id.get(law_id, {}).get("title", law_id)
         articles, fetch_meta = self._get_articles_map(law_id, rev_id, eff_date)
         if not articles and fetch_meta.get("error"):
             return {
@@ -780,9 +763,7 @@ class EgovLawClient:
 
         p_clean: str | None = None
         text = art["full_text"]
-        struct_map: dict[str, list[dict[str, Any]]] = (
-            art.get("structured_paragraphs") or {}
-        )
+        struct_map: dict[str, list[dict[str, Any]]] = art.get("structured_paragraphs") or {}
         structured_blocks: list[dict[str, Any]] = []
         if paragraph:
             p_clean = str(_knum(paragraph))
@@ -797,9 +778,7 @@ class EgovLawClient:
                     "error": f"paragraph_{p_clean}_not_found",
                     "error_kind": "not_found",
                 }
-            header = "　".join(
-                x for x in (art.get("caption") or "", art.get("title") or "") if x
-            ).strip()
+            header = "　".join(x for x in (art.get("caption") or "", art.get("title") or "") if x).strip()
             text = f"{header}\n{p_text}".strip() if header else p_text
             structured_blocks = list(struct_map.get(p_clean) or [])
         else:
@@ -825,4 +804,344 @@ class EgovLawClient:
             "paragraph_count": len(art.get("paragraphs") or {}),
             "structured_blocks": structured_blocks,
             "upcoming_amendments": upcoming if include_unenforced else [],
+        }
+
+    def get_law_history(
+        self,
+        law_id: str,
+        limit: int = 15,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """指定法令の改正履歴一覧（公布済み未施行・現行施行・過去版）を構造化して返す。"""
+        rev_data = self.get_revisions(law_id, force_refresh=force_refresh)
+        revisions: list[dict[str, Any]] = rev_data.get("revisions") or []
+        if not revisions:
+            return {
+                "found": False,
+                "law_id": law_id,
+                "error": rev_data.get("error") or "no_revisions_found",
+                "error_kind": rev_data.get("error_kind") or "not_found",
+            }
+        current_rev = next(
+            (r for r in revisions if r.get("current_revision_status") == "CurrentEnforced"),
+            revisions[0],
+        )
+        law_title = current_rev.get("law_title") or self._by_id.get(law_id, {}).get("title", law_id)
+        cap = max(1, min(int(limit or 15), 50))
+        upcoming_count = sum(1 for r in revisions if r.get("current_revision_status") == "UnEnforced")
+        return {
+            "found": True,
+            "source_type": "law_history",
+            "law_id": law_id,
+            "law_title": law_title,
+            "total_revisions": len(revisions),
+            "current_enforcement_date": _rev_effective_date(current_rev) or None,
+            "upcoming_count": upcoming_count,
+            "revisions": [_format_revision_summary(r) for r in revisions[:cap]],
+            "stale": bool(rev_data.get("stale")),
+        }
+
+    def diff_article(
+        self,
+        law_id: str,
+        article: str,
+        *,
+        before_as_of: str | None = None,
+        after_as_of: str | None = None,
+        before_revision_id: str | None = None,
+        after_revision_id: str | None = None,
+        include_unenforced: bool = False,
+        max_walkback: int = 8,
+    ) -> dict[str, Any]:
+        """指定条文の改正前後（新旧対照）差分を決定論的に取得する。
+        - after 未指定時: include_unenforced=False なら現行施行版(CurrentEnforced)、True なら最新未施行版。
+        - before 未指定時: after から過去方向へ最大 max_walkback 版さかのぼり、当該条文が実際に変化した直近の改正前後を自動特定する。
+        """
+        art_key = normalize_article_key(article)
+        if not art_key:
+            return {
+                "found": False,
+                "law_id": law_id,
+                "error": "article_required",
+                "error_kind": "not_found",
+            }
+
+        rev_data = self.get_revisions(law_id)
+        revisions: list[dict[str, Any]] = rev_data.get("revisions") or []
+        if not revisions:
+            return {
+                "found": False,
+                "law_id": law_id,
+                "article": art_key,
+                "error": rev_data.get("error") or "no_revisions_found",
+                "error_kind": rev_data.get("error_kind") or "not_found",
+            }
+
+        upcoming = [_format_revision_summary(r) for r in revisions if r.get("current_revision_status") == "UnEnforced"]
+
+        # 1. Resolve after revision index
+        after_idx: int | None = None
+        if after_revision_id:
+            after_idx = next(
+                (i for i, r in enumerate(revisions) if r.get("law_revision_id") == after_revision_id),
+                None,
+            )
+            if after_idx is None:
+                return {
+                    "found": False,
+                    "law_id": law_id,
+                    "article": art_key,
+                    "error": f"after_revision_not_found:{after_revision_id}",
+                    "error_kind": "not_found",
+                }
+        elif after_as_of:
+            after_idx = next(
+                (
+                    i
+                    for i, r in enumerate(revisions)
+                    if _rev_effective_date(r) and _rev_effective_date(r) <= after_as_of
+                ),
+                None,
+            )
+            if after_idx is None:
+                return {
+                    "found": False,
+                    "law_id": law_id,
+                    "article": art_key,
+                    "error": f"no_revision_enforced_on_or_before_{after_as_of}",
+                    "error_kind": "not_found",
+                }
+        elif include_unenforced:
+            after_idx = 0
+        else:
+            after_idx = next(
+                (i for i, r in enumerate(revisions) if r.get("current_revision_status") == "CurrentEnforced"),
+                0,
+            )
+
+        after_rev = revisions[after_idx]
+        after_rev_id = after_rev["law_revision_id"]
+        after_eff = _rev_effective_date(after_rev) or None
+        law_title = after_rev.get("law_title") or self._by_id.get(law_id, {}).get("title", law_id)
+
+        after_articles, after_meta = self._get_articles_map(law_id, after_rev_id, after_eff)
+        if not after_articles and after_meta.get("error"):
+            return {
+                "found": False,
+                "law_id": law_id,
+                "law_title": law_title,
+                "article": art_key,
+                "error": after_meta["error"],
+                "error_kind": after_meta.get("error_kind", "network"),
+            }
+        after_art = after_articles.get(art_key)
+        after_text = (after_art or {}).get("full_text") or ""
+
+        # 2. Resolve before revision index (explicit or auto-walkback to last actual change)
+        before_idx: int | None = None
+        before_articles: dict[str, dict[str, Any]] = {}
+        before_meta: dict[str, Any] = {}
+        intro_rev = after_rev
+        revisions_checked = 1
+
+        if before_revision_id:
+            before_idx = next(
+                (i for i, r in enumerate(revisions) if r.get("law_revision_id") == before_revision_id),
+                None,
+            )
+            if before_idx is None:
+                return {
+                    "found": False,
+                    "law_id": law_id,
+                    "law_title": law_title,
+                    "article": art_key,
+                    "error": f"before_revision_not_found:{before_revision_id}",
+                    "error_kind": "not_found",
+                }
+        elif before_as_of:
+            before_idx = next(
+                (
+                    i
+                    for i, r in enumerate(revisions)
+                    if _rev_effective_date(r) and _rev_effective_date(r) <= before_as_of
+                ),
+                None,
+            )
+            if before_idx is None:
+                return {
+                    "found": False,
+                    "law_id": law_id,
+                    "law_title": law_title,
+                    "article": art_key,
+                    "error": f"no_revision_enforced_on_or_before_{before_as_of}",
+                    "error_kind": "not_found",
+                }
+        else:
+            walk_end = min(len(revisions), after_idx + 1 + max(1, max_walkback))
+            for idx in range(after_idx + 1, walk_end):
+                cand_rev = revisions[idx]
+                cand_articles, cand_meta = self._get_articles_map(
+                    law_id,
+                    cand_rev["law_revision_id"],
+                    _rev_effective_date(cand_rev) or None,
+                )
+                if not cand_articles and cand_meta.get("error"):
+                    if before_idx is None:
+                        return {
+                            "found": False,
+                            "law_id": law_id,
+                            "law_title": law_title,
+                            "article": art_key,
+                            "error": cand_meta["error"],
+                            "error_kind": cand_meta.get("error_kind", "network"),
+                        }
+                    break
+                revisions_checked += 1
+                cand_text = (cand_articles.get(art_key) or {}).get("full_text") or ""
+                before_idx = idx
+                before_articles = cand_articles
+                before_meta = cand_meta
+                if cand_text != after_text:
+                    intro_rev = revisions[idx - 1]
+                    break
+
+        if before_idx is None:
+            return {
+                "found": False,
+                "law_id": law_id,
+                "law_title": law_title,
+                "article": art_key,
+                "error": "no_prior_revision_available",
+                "error_kind": "not_found",
+            }
+
+        before_rev = revisions[before_idx]
+        before_rev_id = before_rev["law_revision_id"]
+        before_eff = _rev_effective_date(before_rev) or None
+        if not before_articles:
+            before_articles, before_meta = self._get_articles_map(law_id, before_rev_id, before_eff)
+            if not before_articles and before_meta.get("error"):
+                return {
+                    "found": False,
+                    "law_id": law_id,
+                    "law_title": law_title,
+                    "article": art_key,
+                    "error": before_meta["error"],
+                    "error_kind": before_meta.get("error_kind", "network"),
+                }
+            revisions_checked += 1
+
+        before_art = before_articles.get(art_key)
+        before_text = (before_art or {}).get("full_text") or ""
+
+        if not before_art and not after_art:
+            return {
+                "found": False,
+                "law_id": law_id,
+                "law_title": law_title,
+                "article": art_key,
+                "error": f"article_{art_key}_not_found_in_either_revision",
+                "error_kind": "not_found",
+            }
+
+        if before_text == after_text:
+            change_type = "unchanged"
+        elif not before_text and after_text:
+            change_type = "added"
+        elif before_text and not after_text:
+            change_type = "repealed"
+        else:
+            change_type = "modified"
+
+        # Paragraph-level structured diff so large articles remain crisp and readable
+        before_paras: dict[str, str] = (before_art or {}).get("paragraphs") or {}
+        after_paras: dict[str, str] = (after_art or {}).get("paragraphs") or {}
+        seen_p: list[str] = []
+        for p in list(before_paras.keys()) + list(after_paras.keys()):
+            if p not in seen_p:
+                seen_p.append(p)
+        changed_paragraphs: list[dict[str, Any]] = []
+        for p in seen_p:
+            bp = before_paras.get(p) or ""
+            ap = after_paras.get(p) or ""
+            if bp == ap:
+                continue
+            p_kind = "added" if not bp else ("repealed" if not ap else "modified")
+            changed_paragraphs.append(
+                {
+                    "paragraph": p,
+                    "change_type": p_kind,
+                }
+            )
+
+        diff_lines = list(
+            difflib.unified_diff(
+                before_text.splitlines(),
+                after_text.splitlines(),
+                fromfile=f"改正前({before_eff or before_rev_id})",
+                tofile=f"改正後({after_eff or after_rev_id})",
+                lineterm="",
+                n=1,
+            )
+        )
+        diff_unified = "\n".join(diff_lines[:160])
+        if len(diff_lines) > 160:
+            diff_unified += f"\n…（差分計{len(diff_lines)}行のうち先頭160行を表示）"
+
+        # Canonical URIs: use bare current URI when after is default CurrentEnforced, else @YYYY-MM-DD
+        use_current_after_uri = (
+            after_rev.get("current_revision_status") == "CurrentEnforced" and not after_as_of and not after_revision_id
+        )
+        before_uri = format_law_uri(law_id, article=art_key, as_of=before_eff) if before_art else None
+        after_uri = (
+            format_law_uri(
+                law_id,
+                article=art_key,
+                as_of=None if use_current_after_uri else after_eff,
+            )
+            if after_art
+            else None
+        )
+
+        # Keep before/after compact when diff_unified already captures the full change (avoid double-counting tokens)
+        include_side_text = change_type == "unchanged" or (len(before_text) + len(after_text) <= 2400)
+        is_stale = bool(rev_data.get("stale") or after_meta.get("stale") or before_meta.get("stale"))
+        before_side: dict[str, Any] = {
+            "uri": before_uri,
+            "law_revision_id": before_rev_id,
+            "as_of": before_eff,
+            "status": before_rev.get("current_revision_status"),
+            "amendment_law_title": before_rev.get("amendment_law_title"),
+            "exists": bool(before_art),
+        }
+        after_side: dict[str, Any] = {
+            "uri": after_uri,
+            "law_revision_id": after_rev_id,
+            "as_of": after_eff,
+            "status": after_rev.get("current_revision_status"),
+            "amendment_law_title": after_rev.get("amendment_law_title"),
+            "exists": bool(after_art),
+        }
+        if include_side_text:
+            before_side["full_text"] = before_text
+            after_side["full_text"] = after_text
+
+        return {
+            "found": True,
+            "source_type": "law_diff",
+            "law_id": law_id,
+            "law_title": law_title,
+            "article": art_key,
+            "caption": (after_art or before_art or {}).get("caption", ""),
+            "title": (after_art or before_art or {}).get("title", ""),
+            "changed": change_type != "unchanged",
+            "change_type": change_type,
+            "amendment": _format_revision_summary(intro_rev),
+            "before": before_side,
+            "after": after_side,
+            "changed_paragraphs": changed_paragraphs[:20],
+            "diff_unified": diff_unified,
+            "revisions_checked": revisions_checked,
+            "stale": is_stale,
+            "upcoming_amendments": upcoming,
         }

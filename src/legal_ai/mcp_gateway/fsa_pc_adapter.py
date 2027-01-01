@@ -22,9 +22,7 @@ from .synonyms import SynonymExpander
 
 
 class FsaPcAdapter:
-    def __init__(
-        self, db_path: pathlib.Path, synonyms: SynonymExpander | None = None
-    ) -> None:
+    def __init__(self, db_path: pathlib.Path, synonyms: SynonymExpander | None = None) -> None:
         self.db_path = db_path
         self.synonyms = synonyms or SynonymExpander()
 
@@ -47,9 +45,7 @@ class FsaPcAdapter:
             totals = con.execute(
                 "SELECT count(*) AS cases, sum(qa_count) AS qa_total, min(published_on) AS oldest, max(published_on) AS newest FROM consultation"
             ).fetchone()
-            ocr_wait = con.execute(
-                "SELECT coalesce(sum(ocr_waiting), 0) FROM coverage"
-            ).fetchone()[0]
+            ocr_wait = con.execute("SELECT coalesce(sum(ocr_waiting), 0) FROM coverage").fetchone()[0]
             return {
                 "available": True,
                 "build_info": info,
@@ -103,17 +99,9 @@ class FsaPcAdapter:
             long_terms = [x for x in ex_norm if len(x) >= 3]
             short_terms = [x for x in ex_norm if len(x) < 3]
             if long_terms and not short_terms:
-                kw_fts_clauses.append(
-                    "("
-                    + " OR ".join('"' + x.replace('"', '""') + '"' for x in long_terms)
-                    + ")"
-                )
+                kw_fts_clauses.append("(" + " OR ".join('"' + x.replace('"', '""') + '"' for x in long_terms) + ")")
             elif ex_norm:
-                kw_instr_clauses.append(
-                    "("
-                    + " OR ".join(f"instr({c}, ?)" for _ in ex_norm for c in cols)
-                    + ")"
-                )
+                kw_instr_clauses.append("(" + " OR ".join(f"instr({c}, ?)" for _ in ex_norm for c in cols) + ")")
                 kw_instr_args.extend(x for x in ex_norm for _ in cols)
 
         if law_id:
@@ -125,14 +113,10 @@ class FsaPcAdapter:
                 )
                 filter_args.extend([clean_lid, art_jp, f"{art_jp}の%"])
             else:
-                filter_where.append(
-                    "q.qa_id IN (SELECT qa_id FROM statute_ref WHERE law_id = ?)"
-                )
+                filter_where.append("q.qa_id IN (SELECT qa_id FROM statute_ref WHERE law_id = ?)")
                 filter_args.append(clean_lid)
         if guideline:
-            filter_where.append(
-                "q.qa_id IN (SELECT qa_id FROM guideline_ref WHERE guideline_name LIKE ? ESCAPE '\\')"
-            )
+            filter_where.append("q.qa_id IN (SELECT qa_id FROM guideline_ref WHERE guideline_name LIKE ? ESCAPE '\\')")
             filter_args.append(f"%{escape_like(squash(guideline))}%")
         if category:
             filter_where.append("c.category = ?")
@@ -148,22 +132,12 @@ class FsaPcAdapter:
             filter_args.append(sanitize_text_input(date_to))
 
         base_frm = "qa_item q JOIN consultation c USING (fsa_pc_id)"
-        date_order = (
-            "c.published_on ASC, q.seq"
-            if sort == "oldest"
-            else "c.published_on DESC, q.seq"
-        )
+        date_order = "c.published_on ASC, q.seq" if sort == "oldest" else "c.published_on DESC, q.seq"
         if kw_fts_clauses:
             frm = "qa_fts JOIN qa_item q ON q.rid = qa_fts.rowid JOIN consultation c USING (fsa_pc_id)"
             where = ["qa_fts MATCH ?"] + kw_instr_clauses + filter_where
-            args: list[Any] = (
-                [" AND ".join(kw_fts_clauses)] + kw_instr_args + filter_args
-            )
-            order = (
-                "bm25(qa_fts, 3.0, 1.0, 1.5), " + date_order
-                if sort == "relevance"
-                else date_order
-            )
+            args: list[Any] = [" AND ".join(kw_fts_clauses)] + kw_instr_args + filter_args
+            order = "bm25(qa_fts, 3.0, 1.0, 1.5), " + date_order if sort == "relevance" else date_order
         else:
             frm = base_frm
             where = list(kw_instr_clauses) + filter_where
@@ -173,9 +147,7 @@ class FsaPcAdapter:
         q_from = f" FROM {frm} WHERE " + (" AND ".join(where) or "1")
         match_mode = "and"
         with self._connect() as con:
-            total, cases = con.execute(
-                "SELECT count(*), count(DISTINCT q.fsa_pc_id)" + q_from, args
-            ).fetchone()
+            total, cases = con.execute("SELECT count(*), count(DISTINCT q.fsa_pc_id)" + q_from, args).fetchone()
             total_kw_groups = len(kw_fts_clauses) + len(kw_instr_clauses)
             if total == 0 and total_kw_groups >= 2:
                 if kw_fts_clauses and not kw_instr_clauses:
@@ -192,9 +164,7 @@ class FsaPcAdapter:
                     or_parts: list[str] = []
                     or_args: list[Any] = []
                     if kw_fts_clauses:
-                        or_parts.append(
-                            "q.rid IN (SELECT rowid FROM qa_fts WHERE qa_fts MATCH ?)"
-                        )
+                        or_parts.append("q.rid IN (SELECT rowid FROM qa_fts WHERE qa_fts MATCH ?)")
                         or_args.append(" OR ".join(kw_fts_clauses))
                     if kw_instr_clauses:
                         or_parts.extend(kw_instr_clauses)
@@ -215,9 +185,7 @@ class FsaPcAdapter:
             rows = con.execute(
                 "SELECT q.qa_id, q.fsa_pc_id, q.orig_no, q.section_heading, q.target_ref, "
                 "q.comment_text, q.answer_text, q.page_from, q.page_to, q.source_pdf, q.outcome_tag, "
-                "c.published_on, c.fiscal_year, c.category, c.title "
-                + q_from
-                + f" ORDER BY {order} LIMIT ? OFFSET ?",
+                "c.published_on, c.fiscal_year, c.category, c.title " + q_from + f" ORDER BY {order} LIMIT ? OFFSET ?",
                 args + [limit, offset],
             ).fetchall()
 
@@ -226,26 +194,16 @@ class FsaPcAdapter:
                 pg = None
                 if r["page_from"]:
                     pg = f"p{r['page_from']}" + (
-                        f"-{r['page_to']}"
-                        if r["page_to"] and r["page_to"] != r["page_from"]
-                        else ""
+                        f"-{r['page_to']}" if r["page_to"] and r["page_to"] != r["page_from"] else ""
                     )
                 raw_ref = (r["target_ref"] or "").strip()
                 raw_head = (r["section_heading"] or "").strip()
                 # 古いHTML案件で本文が section_heading に混入している場合は見出しとして扱わない
-                clean_head = raw_ref or (
-                    raw_head if len(raw_head) <= 50 and "。" not in raw_head else ""
-                )
+                clean_head = raw_ref or (raw_head if len(raw_head) <= 50 and "。" not in raw_head else "")
                 clean_head = clean_head[:50]
-                comment_clip = re.sub(r"\s+", " ", (r["comment_text"] or "")).strip()[
-                    :240
-                ]
+                comment_clip = re.sub(r"\s+", " ", (r["comment_text"] or "")).strip()[:240]
                 ans_clip = re.sub(r"\s+", " ", (r["answer_text"] or "")).strip()[:280]
-                suffix = (
-                    f" ({clean_head})"
-                    if clean_head
-                    else (f" (No.{r['orig_no']})" if r["orig_no"] else "")
-                )
+                suffix = f" ({clean_head})" if clean_head else (f" (No.{r['orig_no']})" if r["orig_no"] else "")
                 items.append(
                     {
                         "uri": f"fsa_pc:{r['qa_id']}",
@@ -322,9 +280,7 @@ class FsaPcAdapter:
             if not r:
                 # 案件単位IDのヒントを返す
                 cons_id = qa_id.split("#", 1)[0]
-                cnt = con.execute(
-                    "SELECT count(*) FROM qa_item WHERE fsa_pc_id = ?", (cons_id,)
-                ).fetchone()[0]
+                cnt = con.execute("SELECT count(*) FROM qa_item WHERE fsa_pc_id = ?", (cons_id,)).fetchone()[0]
                 return {
                     "found": False,
                     "error": f"qa_id_{qa_id}_not_found (case_qa_count={cnt})",
@@ -334,9 +290,7 @@ class FsaPcAdapter:
             pg = None
             if r["page_from"]:
                 pg = f"p{r['page_from']}" + (
-                    f"-{r['page_to']}"
-                    if r["page_to"] and r["page_to"] != r["page_from"]
-                    else ""
+                    f"-{r['page_to']}" if r["page_to"] and r["page_to"] != r["page_from"] else ""
                 )
 
             # 原本PDF/HTMLの公式URLを source_file テーブルから解決（存在しない軽量DBでは安全にスキップ）
@@ -386,9 +340,7 @@ class FsaPcAdapter:
             if r["target_ref"]:
                 parts.append(f"該当箇所: {r['target_ref']}")
             if r["orig_no"]:
-                parts.append(
-                    f"原本項番: {r['orig_no']}（{r['source_pdf']} {pg or ''}）"
-                )
+                parts.append(f"原本項番: {r['orig_no']}（{r['source_pdf']} {pg or ''}）")
             parts.append(f"【コメントの概要】\n{r['comment_text']}")
             parts.append(f"【金融庁の考え方】\n{r['answer_text']}")
             full_text = "\n\n".join(parts)

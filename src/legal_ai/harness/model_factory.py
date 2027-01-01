@@ -52,14 +52,10 @@ def assert_local_only_if_required(cfg: RuntimeConfig) -> None:
         )
     host = (urlparse(cfg.llm.api_base).hostname or "").lower()
     if host not in LOCAL_HOSTS:
-        raise RuntimeError(
-            f"[FAILSAFE BLOCK] 外部ホスト `{host}` へのLLM接続は本番ローカルモードで禁止されています。"
-        )
+        raise RuntimeError(f"[FAILSAFE BLOCK] 外部ホスト `{host}` へのLLM接続は本番ローカルモードで禁止されています。")
 
 
-def probe_local_openai_model(
-    api_base: str | None, timeout_sec: float = 1.5
-) -> dict[str, Any]:
+def probe_local_openai_model(api_base: str | None, timeout_sec: float = 1.5) -> dict[str, Any]:
     """ローカル OpenAI互換サーバーの /models を照会（trust_env=False でプロキシを完全バイパス）。"""
     if not api_base:
         return {"online": False, "model_id": None, "models": []}
@@ -83,11 +79,7 @@ def probe_local_openai_model(
                 "status_code": r.status_code,
             }
         payload = r.json()
-        ids = [
-            m.get("id")
-            for m in (payload.get("data") or [])
-            if isinstance(m, dict) and m.get("id")
-        ]
+        ids = [m.get("id") for m in (payload.get("data") or []) if isinstance(m, dict) and m.get("id")]
         return {"online": bool(ids), "model_id": ids[0] if ids else None, "models": ids}
     except (httpx.HTTPError, ValueError, OSError):
         return {"online": False, "model_id": None, "models": []}

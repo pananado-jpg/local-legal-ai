@@ -19,9 +19,7 @@ from docx.oxml import OxmlElement, parse_xml
 from docx.oxml.ns import nsdecls, qn
 from lxml import etree
 
-_XML_INVALID_RE = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]"
-)
+_XML_INVALID_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
 
 
 def sanitize_xml_text(text: str) -> str:
@@ -34,15 +32,9 @@ R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 XML_NS = "http://www.w3.org/XML/1998/namespace"
 REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
-FOOTNOTES_REL_TYPE = (
-    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"
-)
-HYPERLINK_REL_TYPE = (
-    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
-)
-FOOTNOTES_CONTENT_TYPE = (
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"
-)
+FOOTNOTES_REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes"
+HYPERLINK_REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
+FOOTNOTES_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml"
 
 
 def _safe_http_url(url: str | None) -> str | None:
@@ -52,9 +44,7 @@ def _safe_http_url(url: str | None) -> str | None:
     return None
 
 
-def _set_run_font(
-    rpr: Any, font_name: str, size_half_pts: int, *, superscript: bool = False
-) -> None:
+def _set_run_font(rpr: Any, font_name: str, size_half_pts: int, *, superscript: bool = False) -> None:
     rfonts = OxmlElement("w:rFonts")
     rfonts.set(qn("w:ascii"), font_name)
     rfonts.set(qn("w:hAnsi"), font_name)
@@ -79,11 +69,7 @@ def ensure_footnote_styles(doc: DocxDocument, font_name: str = "ＭＳ Ｐ明朝
     """Ensure FootnoteReference and FootnoteText styles exist in word/styles.xml."""
     safe_font = xml_escape(sanitize_xml_text(font_name), {'"': "&quot;"})
     styles_el = doc.styles.element
-    existing = {
-        s.get(qn("w:styleId"))
-        for s in styles_el.findall(qn("w:style"))
-        if s.get(qn("w:styleId"))
-    }
+    existing = {s.get(qn("w:styleId")) for s in styles_el.findall(qn("w:style")) if s.get(qn("w:styleId"))}
     if "FootnoteReference" not in existing:
         ref_style = parse_xml(
             f'<w:style {nsdecls("w")} w:type="character" w:styleId="FootnoteReference">'
@@ -153,9 +139,7 @@ class FootnoteManager:
         fn_id = len(self._footnotes) + 1
         safe_url = _safe_http_url(url)
         safe_lbl = sanitize_xml_text(url_label or "").strip() or safe_url
-        self._footnotes.append(
-            (fn_id, sanitize_xml_text(footnote_text).strip(), safe_url, safe_lbl)
-        )
+        self._footnotes.append((fn_id, sanitize_xml_text(footnote_text).strip(), safe_url, safe_lbl))
 
         if add_separator:
             sep_run = OxmlElement("w:r")
@@ -285,15 +269,9 @@ class FootnoteManager:
                 t_hl = etree.SubElement(r_hl, f"{{{W_NS}}}t")
                 t_hl.text = safe_lbl or safe_url
 
-        fn_bytes = etree.tostring(
-            root, xml_declaration=True, encoding="UTF-8", standalone=True
-        )
+        fn_bytes = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
         rels_bytes = (
-            etree.tostring(
-                rel_root, xml_declaration=True, encoding="UTF-8", standalone=True
-            )
-            if url_to_rid
-            else None
+            etree.tostring(rel_root, xml_declaration=True, encoding="UTF-8", standalone=True) if url_to_rid else None
         )
         return fn_bytes, rels_bytes
 
@@ -302,9 +280,7 @@ class FootnoteManager:
         Builds footnotes XML BEFORE touching disk and cleans up temp files on failure (zero orphan .docx).
         """
         ensure_footnote_styles(doc, font_name=self.font_name)
-        footnotes_bytes, footnotes_rels_bytes = (
-            self._build_footnotes_parts() if self._footnotes else (None, None)
-        )
+        footnotes_bytes, footnotes_rels_bytes = self._build_footnotes_parts() if self._footnotes else (None, None)
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         stage1_path = output_path.with_suffix(".stage1.tmp")
@@ -317,9 +293,7 @@ class FootnoteManager:
 
             with (
                 zipfile.ZipFile(stage1_path, "r") as zin,
-                zipfile.ZipFile(
-                    stage2_path, "w", compression=zipfile.ZIP_DEFLATED
-                ) as zout,
+                zipfile.ZipFile(stage2_path, "w", compression=zipfile.ZIP_DEFLATED) as zout,
             ):
                 for item in zin.infolist():
                     data = zin.read(item.filename)
@@ -347,20 +321,14 @@ class FootnoteManager:
                     elif item.filename == "word/_rels/document.xml.rels":
                         rel_root = etree.fromstring(data)
                         has_fn_rel = any(
-                            el.get("Type") == FOOTNOTES_REL_TYPE
-                            for el in rel_root.findall(f"{{{REL_NS}}}Relationship")
+                            el.get("Type") == FOOTNOTES_REL_TYPE for el in rel_root.findall(f"{{{REL_NS}}}Relationship")
                         )
                         if not has_fn_rel:
-                            used_ids = {
-                                el.get("Id") or ""
-                                for el in rel_root.findall(f"{{{REL_NS}}}Relationship")
-                            }
+                            used_ids = {el.get("Id") or "" for el in rel_root.findall(f"{{{REL_NS}}}Relationship")}
                             rid_num = 1
                             while f"rId{rid_num}" in used_ids:
                                 rid_num += 1
-                            rel = etree.SubElement(
-                                rel_root, f"{{{REL_NS}}}Relationship"
-                            )
+                            rel = etree.SubElement(rel_root, f"{{{REL_NS}}}Relationship")
                             rel.set("Id", f"rId{rid_num}")
                             rel.set("Type", FOOTNOTES_REL_TYPE)
                             rel.set("Target", "footnotes.xml")

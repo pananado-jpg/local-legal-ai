@@ -44,11 +44,7 @@ def build_orchestrator(
         domain_skill: 'domain/research/fsa_regulation' または 'domain/research/civil_precedent'
         """
         allowed = {"domain/research/fsa_regulation", "domain/research/civil_precedent"}
-        chosen = (
-            domain_skill
-            if domain_skill in allowed
-            else "domain/research/fsa_regulation"
-        )
+        chosen = domain_skill if domain_skill in allowed else "domain/research/fsa_regulation"
         if tool_context is not None:
             tool_context.state["active_domain_skill"] = chosen
             tool_context.state["matter_id"] = matter_id

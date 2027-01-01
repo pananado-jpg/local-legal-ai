@@ -42,23 +42,36 @@ def create_mcp_server(service: PublicLegalService | None = None) -> FastMCP:
         )
 
     @mcp.tool()
-    def pub_law_revisions(law_id: str) -> dict[str, Any]:
+    def pub_law_revisions(law_id: str, limit: int = 15) -> dict[str, Any]:
         """e-Gov 法令API v2 から指定法令の改正履歴一覧（現行・未施行含む）を取得する。"""
-        data = svc.egov.get_revisions(law_id)
-        revs = data.get("revisions") or []
-        return {
-            "law_id": law_id,
-            "count": len(revs),
-            "revisions": [
-                {
-                    "law_revision_id": r.get("law_revision_id"),
-                    "status": r.get("current_revision_status"),
-                    "enforcement_date": r.get("amendment_enforcement_date"),
-                    "amendment_law_title": r.get("amendment_law_title"),
-                }
-                for r in revs[:15]
-            ],
-        }
+        return svc.get_law_history(law_id, limit=limit, actor="mcp")
+
+    @mcp.tool()
+    def pub_law_history(law_id: str, limit: int = 15) -> dict[str, Any]:
+        """e-Gov 法令API v2 から指定法令の改正履歴（施行日・公布日・改正法令名・未施行改正）を取得する。"""
+        return svc.get_law_history(law_id, limit=limit, actor="mcp")
+
+    @mcp.tool()
+    def pub_law_diff(
+        law_id: str,
+        article: str,
+        before_as_of: str | None = None,
+        after_as_of: str | None = None,
+        before_revision_id: str | None = None,
+        after_revision_id: str | None = None,
+        include_unenforced: bool = False,
+    ) -> dict[str, Any]:
+        """e-Gov 法令API v2 の2時点を比較し、指定条文の新旧対照（項ごとの差分・unified diff・改正法令情報）を返す。"""
+        return svc.diff_law_article(
+            law_id=law_id,
+            article=article,
+            before_as_of=before_as_of,
+            after_as_of=after_as_of,
+            before_revision_id=before_revision_id,
+            after_revision_id=after_revision_id,
+            include_unenforced=include_unenforced,
+            actor="mcp",
+        )
 
     @mcp.tool()
     def pub_hanrei_search(

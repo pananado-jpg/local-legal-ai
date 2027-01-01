@@ -23,11 +23,7 @@ class SynonymExpander:
                 if not isinstance(entry, dict) or not entry.get("canonical"):
                     continue
                 canonical = str(entry["canonical"]).strip()
-                aliases = [
-                    re.sub(r"[（(].*?[）)]$", "", str(a)).strip()
-                    for a in (entry.get("aliases") or [])
-                    if a
-                ]
+                aliases = [re.sub(r"[（(].*?[）)]$", "", str(a)).strip() for a in (entry.get("aliases") or []) if a]
                 terms = list(dict.fromkeys([canonical] + [a for a in aliases if a]))
                 self.groups.append(
                     {
@@ -65,11 +61,7 @@ class SynonymExpander:
         added_terms: list[str] = []
         for g in self.groups:
             matched_alias = next(
-                (
-                    orig
-                    for orig, norm in zip(g["terms"], g["terms_norm"])
-                    if len(norm) >= 2 and norm in q
-                ),
+                (orig for orig, norm in zip(g["terms"], g["terms_norm"]) if len(norm) >= 2 and norm in q),
                 None,
             )
             if matched_alias:

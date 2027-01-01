@@ -336,6 +336,150 @@ def test_orchestrator_topology_and_mcp_server(sample_cfg: RuntimeConfig, service
     assert mcp.name == "public-legal-mcp"
 
 
+def test_egov_law_history_and_diff_offline(sample_cfg: RuntimeConfig, tmp_path: pathlib.Path) -> None:
+    """Offline deterministic tests for e-Gov amendment history & old-vs-new article diff."""
+    import datetime as dt
+    import json
+    import sqlite3
+    from types import SimpleNamespace
+
+    from legal_ai.harness.callbacks.guards import _record_tool_evidence
+    from legal_ai.mcp_gateway.egov_client import PARSER_VERSION, EgovLawClient
+
+    cache_db = tmp_path / "egov_diff_cache.sqlite"
+    egov = EgovLawClient(
+        law_master_json=sample_cfg.resolve_path(sample_cfg.paths.law_master_json),
+        cache_db_path=cache_db,
+        allow_network=False,
+    )
+    law_id = "356AC0000000059"
+    revisions_payload = {
+        "revisions": [
+            {
+                "law_revision_id": f"{law_id}_20280401_REV4",
+                "law_title": "銀行法",
+                "current_revision_status": "UnEnforced",
+                "amendment_enforcement_date": None,
+                "amendment_scheduled_enforcement_date": "2028-04-01",
+                "amendment_promulgate_date": "2026-07-01",
+                "amendment_law_num": "令和八年法律第百号",
+                "amendment_law_title": "未施行改正法テスト",
+            },
+            {
+                "law_revision_id": f"{law_id}_20261001_REV3",
+                "law_title": "銀行法",
+                "current_revision_status": "CurrentEnforced",
+                "amendment_enforcement_date": "2026-10-01",
+                "amendment_promulgate_date": "2025-06-01",
+                "amendment_law_num": "令和七年法律第五十号",
+                "amendment_law_title": "別条文のみの改正法",
+            },
+            {
+                "law_revision_id": f"{law_id}_20260501_REV2",
+                "law_title": "銀行法",
+                "current_revision_status": "PreviousEnforced",
+                "amendment_enforcement_date": "2026-05-01",
+                "amendment_promulgate_date": "2024-05-22",
+                "amendment_law_num": "令和六年法律第三十二号",
+                "amendment_law_title": "対象条文の主要改正法",
+            },
+            {
+                "law_revision_id": f"{law_id}_20250401_REV1",
+                "law_title": "銀行法",
+                "current_revision_status": "PreviousEnforced",
+                "amendment_enforcement_date": "2025-04-01",
+                "amendment_promulgate_date": "2023-05-01",
+                "amendment_law_num": "令和五年法律第十号",
+                "amendment_law_title": "旧版改正法",
+            },
+        ]
+    }
+    art_old = {
+        "12_2": {
+            "caption": "（業務の適切性の確保）",
+            "title": "第十二条の二",
+            "full_text": "（業務の適切性の確保）　第十二条の二\n１　所有割合が三分の一を超える場合とする。",
+            "paragraphs": {"1": "１　所有割合が三分の一を超える場合とする。"},
+            "structured_paragraphs": {},
+        },
+        "99": {
+            "caption": "（旧規定）",
+            "title": "第九十九条",
+            "full_text": "（旧規定）　第九十九条\n廃止前の規定である。",
+            "paragraphs": {"1": "廃止前の規定である。"},
+            "structured_paragraphs": {},
+        },
+    }
+    art_amended = {
+        "12_2": {
+            "caption": "（業務の適切性の確保）",
+            "title": "第十二条の二",
+            "full_text": "（業務の適切性の確保）　第十二条の二\n１　所有割合が百分の三十を超える場合とする。",
+            "paragraphs": {"1": "１　所有割合が百分の三十を超える場合とする。"},
+            "structured_paragraphs": {},
+        },
+        "12_3": {
+            "caption": "（新設規定）",
+            "title": "第十二条の三",
+            "full_text": "（新設規定）　第十二条の三\n新たに設けられた規定である。",
+            "paragraphs": {"1": "新たに設けられた規定である。"},
+            "structured_paragraphs": {},
+        },
+    }
+    art_future = {
+        **art_amended,
+        "12_2": {
+            "caption": "（業務の適切性の確保）",
+            "title": "第十二条の二",
+            "full_text": "（業務の適切性の確保）　第十二条の二\n１　所有割合が百分の三十を超える場合とする。\n２　未施行の追加項である。",
+            "paragraphs": {
+                "1": "１　所有割合が百分の三十を超える場合とする。",
+                "2": "２　未施行の追加項である。",
+            },
+            "structured_paragraphs": {},
+        },
+    }
+    now_iso = dt.datetime.now(dt.UTC).isoformat()
+    with sqlite3.connect(cache_db) as con:
+        con.execute(
+            "INSERT OR REPLACE INTO law_revisions_cache VALUES (?, ?, ?)",
+            (law_id, now_iso, json.dumps(revisions_payload, ensure_ascii=False)),
+        )
+        for rev_id, eff, arts in [
+            (f"{law_id}_20280401_REV4", "2028-04-01", art_future),
+            (f"{law_id}_20261001_REV3", "2026-10-01", art_amended),
+            (f"{law_id}_20260501_REV2", "2026-05-01", art_amended),
+            (f"{law_id}_20250401_REV1", "2025-04-01", art_old),
+        ]:
+            con.execute(
+                "INSERT OR REPLACE INTO law_data_cache VALUES (?, ?, ?, ?, ?, ?)",
+                (rev_id, law_id, eff, now_iso, json.dumps(arts, ensure_ascii=False), PARSER_VERSION),
+            )
+        con.commit()
+
+    hist = egov.get_law_history(law_id, limit=10)
+    assert hist["found"] is True and hist["total_revisions"] == 4 and hist["upcoming_count"] == 1
+
+    diff_mod = egov.diff_article(law_id, "12の2")
+    assert diff_mod["found"] is True and diff_mod["changed"] is True and diff_mod["change_type"] == "modified"
+    assert diff_mod["amendment"]["enforcement_date"] == "2026-05-01"
+    assert diff_mod["before"]["uri"] == f"law:{law_id}@2025-04-01#12-2"
+    assert diff_mod["after"]["uri"] == f"law:{law_id}#12-2"
+    assert "三分の一" in diff_mod["diff_unified"] and "百分の三十" in diff_mod["diff_unified"]
+
+    assert egov.diff_article(law_id, "12-3")["change_type"] == "added"
+    assert egov.diff_article(law_id, "99")["change_type"] == "repealed"
+    diff_fut = egov.diff_article(law_id, "12-2", include_unenforced=True)
+    assert diff_fut["after"]["uri"] == f"law:{law_id}@2028-04-01#12-2"
+    assert egov.diff_article("UNKNOWN_SECRET_LAW", "1")["found"] is False
+
+    tool = SimpleNamespace(name="pub_law_diff")
+    tc = SimpleNamespace(state={})
+    enriched = _record_tool_evidence(tool, {"law_id": law_id, "article": "12-2"}, tc, diff_mod)
+    assert enriched and enriched["before"]["ref"] == "[S1]" and enriched["after"]["ref"] == "[S2]"
+    assert tc.state["research:search_executed"] is True
+
+
 @pytest.mark.live
 def test_egov_live_api(sample_cfg: RuntimeConfig) -> None:
     sample_cfg.egov.allow_network = True

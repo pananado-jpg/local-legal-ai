@@ -18,18 +18,14 @@ from legal_ai.harness.model_factory import assert_local_only_if_required
 def make_before_model_guard(cfg: RuntimeConfig):
     """本番ローカルモードで外部LLM通信が設定ミスで発生しないよう呼び出し直前に物理検査する。"""
 
-    def _before_model(
-        callback_context: CallbackContext, llm_request: LlmRequest
-    ) -> LlmResponse | None:
+    def _before_model(callback_context: CallbackContext, llm_request: LlmRequest) -> LlmResponse | None:
         assert_local_only_if_required(cfg)
         return None
 
     return _before_model
 
 
-_EXEMPT_META_TOOLS = frozenset(
-    {"pub_expand_synonyms", "pub_law_resolve", "pub_coverage_status"}
-)
+_EXEMPT_META_TOOLS = frozenset({"pub_expand_synonyms", "pub_law_resolve", "pub_coverage_status"})
 _SEARCH_RETRIEVAL_TOOLS = frozenset(
     {
         "pub_fsa_search",
@@ -37,22 +33,20 @@ _SEARCH_RETRIEVAL_TOOLS = frozenset(
         "pub_fsa_qa_search",
         "pub_hanrei_search",
         "pub_law_get_article",
+        "pub_law_history",
+        "pub_law_diff",
     }
 )
 
 
-def make_before_tool_guard(
-    cfg: RuntimeConfig, max_tool_calls: int = 12, retry_bonus_calls: int = 5
-):
+def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 12, retry_bonus_calls: int = 5):
     """外部系ツールへの機密固有名詞漏洩ブロック＋ローカルLLM無限ツール呼び出し防止ガード。
     - 軽量メタツール（俗語展開・法令ID解決・収録範囲確認）は上限カウント対象外。
     - 差し戻し（gate:attempt >= 1）時はリトライ用追加枠を自動付与しデッドロックを防ぐ。
     """
     blocked = [t for t in cfg.guards.blocked_private_terms if t]
 
-    def _before_tool(
-        tool: BaseTool, args: dict[str, Any], tool_context: ToolContext
-    ) -> dict[str, Any] | None:
+    def _before_tool(tool: BaseTool, args: dict[str, Any], tool_context: ToolContext) -> dict[str, Any] | None:
         if tool.name.startswith("web_") and blocked:
             blob = json.dumps(args, ensure_ascii=False)
             found = [term for term in blocked if term in blob]
@@ -89,12 +83,8 @@ def _record_tool_evidence(
         return None
     seen: list[str] = list(tool_context.state.get("research:seen_uris") or [])
     seen_set = set(seen)
-    handle_to_uri: dict[str, str] = dict(
-        tool_context.state.get("research:handle_to_uri") or {}
-    )
-    uri_to_handle: dict[str, str] = dict(
-        tool_context.state.get("research:uri_to_handle") or {}
-    )
+    handle_to_uri: dict[str, str] = dict(tool_context.state.get("research:handle_to_uri") or {})
+    uri_to_handle: dict[str, str] = dict(tool_context.state.get("research:uri_to_handle") or {})
     added_any = False
     assigned_any = False
 
@@ -120,6 +110,17 @@ def _record_tool_evidence(
         if h:
             enriched = dict(resp)
             enriched["ref"] = f"[{h}]"
+    if resp.get("found"):
+        for side_key in ("before", "after"):
+            side = resp.get(side_key)
+            if isinstance(side, dict) and side.get("uri"):
+                h = _add(side["uri"])
+                if h:
+                    if enriched is None:
+                        enriched = dict(resp)
+                    side_copy = dict(side)
+                    side_copy["ref"] = f"[{h}]"
+                    enriched[side_key] = side_copy
     items = resp.get("items")
     if isinstance(items, list):
         new_items: list[Any] = []
@@ -157,9 +158,7 @@ def _record_tool_evidence(
             "network",
             "db_unavailable",
         ):
-            unavail: list[str] = list(
-                tool_context.state.get("research:unavailable_sources") or []
-            )
+            unavail: list[str] = list(tool_context.state.get("research:unavailable_sources") or [])
             tag = f"{tool.name}:{err_kind or 'unavailable'}"
             if tag not in unavail:
                 unavail.append(tag)
@@ -174,24 +173,18 @@ def _record_tool_evidence(
         "pub_fsa_qa_search",
         "pub_hanrei_search",
         "pub_law_get_article",
+        "pub_law_history",
+        "pub_law_diff",
     ):
-        traces: list[dict[str, Any]] = list(
-            tool_context.state.get("research:search_traces") or []
-        )
-        q_list = [
-            str(v)
-            for k, v in (args or {}).items()
-            if k in ("keywords", "law_id", "article") and v
-        ]
+        traces: list[dict[str, Any]] = list(tool_context.state.get("research:search_traces") or [])
+        q_list = [str(v) for k, v in (args or {}).items() if k in ("keywords", "law_id", "article") and v]
         hits_total = int(resp.get("total", 1 if resp.get("found") else 0))
         traces.append(
             {
                 "source": tool.name,
                 "queries": q_list[:4] or ["*"],
                 "hits_total": hits_total,
-                "coverage_note": str(
-                    resp.get("coverage_note") or resp.get("as_of") or ""
-                ),
+                "coverage_note": str(resp.get("coverage_note") or resp.get("as_of") or ""),
             }
         )
         tool_context.state["research:search_traces"] = traces[:30]
@@ -203,13 +196,21 @@ def _truncate_response(resp: dict[str, Any], cap: int) -> dict[str, Any]:
     trimmed = dict(resp)
 
     # 1. comment_text + answer_text が揃っている場合、重複する full_text を先に落とす
-    if (
-        trimmed.get("comment_text")
-        and trimmed.get("answer_text")
-        and isinstance(trimmed.get("full_text"), str)
-    ):
+    if trimmed.get("comment_text") and trimmed.get("answer_text") and isinstance(trimmed.get("full_text"), str):
         trimmed.pop("full_text", None)
         trimmed["truncated"] = True
+        if len(json.dumps(trimmed, ensure_ascii=False)) <= cap:
+            return trimmed
+
+    # 1b. pub_law_diff が大きい場合、差分サマリーを残して before/after の冗長 full_text を先に圧縮
+    if trimmed.get("source_type") == "law_diff":
+        for side_key in ("before", "after"):
+            side = trimmed.get(side_key)
+            if isinstance(side, dict) and isinstance(side.get("full_text"), str) and len(side["full_text"]) > 800:
+                s_copy = dict(side)
+                s_copy["full_text"] = s_copy["full_text"][:800] + "\n…（全文は uri を pub_get_text で取得可）"
+                trimmed[side_key] = s_copy
+                trimmed["truncated"] = True
         if len(json.dumps(trimmed, ensure_ascii=False)) <= cap:
             return trimmed
 
@@ -226,15 +227,10 @@ def _truncate_response(resp: dict[str, Any], cap: int) -> dict[str, Any]:
             else:
                 compact_items.append(it)
         trimmed["items"] = compact_items
-        while (
-            len(trimmed["items"]) > 1
-            and len(json.dumps(trimmed, ensure_ascii=False)) > cap
-        ):
+        while len(trimmed["items"]) > 1 and len(json.dumps(trimmed, ensure_ascii=False)) > cap:
             trimmed["items"].pop()
         trimmed["truncated"] = True
-        trimmed["truncated_note"] = (
-            "件数上限により一部省略。詳細が必要なURIは pub_get_text で取得してください。"
-        )
+        trimmed["truncated_note"] = "件数上限により一部省略。詳細が必要なURIは pub_get_text で取得してください。"
         if len(json.dumps(trimmed, ensure_ascii=False)) <= cap:
             return trimmed
 
@@ -261,9 +257,7 @@ def _truncate_response(resp: dict[str, Any], cap: int) -> dict[str, Any]:
                 trimmed["items"].pop()
                 continue
             break
-        trimmed[longest_k] = (
-            trimmed[longest_k][: max(64, len(trimmed[longest_k]) // 2)] + "…"
-        )
+        trimmed[longest_k] = trimmed[longest_k][: max(64, len(trimmed[longest_k]) // 2)] + "…"
         trimmed["truncated"] = True
 
     return trimmed

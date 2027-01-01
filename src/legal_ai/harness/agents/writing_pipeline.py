@@ -115,9 +115,7 @@ def _walk_json_citations_and_strings(
         return
     if isinstance(node, list):
         for item in node:
-            _walk_json_citations_and_strings(
-                item, citation_refs=citation_refs, all_strings=all_strings
-            )
+            _walk_json_citations_and_strings(item, citation_refs=citation_refs, all_strings=all_strings)
         return
     if isinstance(node, dict):
         for k, v in node.items():
@@ -127,9 +125,7 @@ def _walk_json_citations_and_strings(
                         citation_refs.append(c)
                     elif isinstance(c, str):
                         citation_refs.append({"uri": c})
-            _walk_json_citations_and_strings(
-                v, citation_refs=citation_refs, all_strings=all_strings
-            )
+            _walk_json_citations_and_strings(v, citation_refs=citation_refs, all_strings=all_strings)
 
 
 def _check_outline_singletons(doc_json: dict[str, Any]) -> list[str]:
@@ -148,9 +144,7 @@ def _check_outline_singletons(doc_json: dict[str, Any]) -> list[str]:
             if isinstance(subs, list):
                 if len(subs) == 1:
                     child_head = (
-                        str(subs[0].get("heading") or "子項目").strip()
-                        if isinstance(subs[0], dict)
-                        else "子項目"
+                        str(subs[0].get("heading") or "子項目").strip() if isinstance(subs[0], dict) else "子項目"
                     )
                     issues.append(
                         f"項目建て違反（単独子項目）: 「{cur}」配下に子項目が1件のみ（「{child_head}」）です。"
@@ -176,9 +170,7 @@ def verify_draft_citations(
 
     citation_refs: list[dict[str, Any]] = []
     all_strings: list[str] = []
-    _walk_json_citations_and_strings(
-        doc_json, citation_refs=citation_refs, all_strings=all_strings
-    )
+    _walk_json_citations_and_strings(doc_json, citation_refs=citation_refs, all_strings=all_strings)
 
     uris_to_check: list[str] = []
     seen_u: set[str] = set()
@@ -203,9 +195,7 @@ def verify_draft_citations(
             continue
         scheme = raw_uri.split(":", 1)[0].lower()
         if scheme not in supported_schemes:
-            gate_errors.append(
-                f"未対応スキームURI: `{raw_uri}` は一次資料DBの正規URIではありません。"
-            )
+            gate_errors.append(f"未対応スキームURI: `{raw_uri}` は一次資料DBの正規URIではありません。")
             continue
         _queue_uri(raw_uri)
 
@@ -225,9 +215,7 @@ def verify_draft_citations(
 
     for uri in uris_to_check:
         if allowed_uris is not None and uri not in allowed_uris:
-            gate_errors.append(
-                f"未提供URI引用: `{uri}` は提供された DraftingBundle の一次資料一覧にありません。"
-            )
+            gate_errors.append(f"未提供URI引用: `{uri}` は提供された DraftingBundle の一次資料一覧にありません。")
             continue
         doc = service.get_text(uri, context_window=0)
         if not doc.get("found"):
@@ -266,8 +254,7 @@ def _build_source_digest(
     extra_user_mats = [
         m
         for m in bundle.materials
-        if m.source == "user"
-        and ("追加" in m.title or "補足" in m.title or "前提" in m.title)
+        if m.source == "user" and ("追加" in m.title or "補足" in m.title or "前提" in m.title)
     ]
     regular_mats = [m for m in bundle.materials if m not in extra_user_mats]
     if extra_user_mats:
@@ -278,9 +265,7 @@ def _build_source_digest(
 
     allowed_uris: list[str] = []
     seen_u: set[str] = set()
-    auth_lines: list[str] = [
-        "### 引用可能な検証済み一次資料（citations の uri には必ずこの一覧にあるURIのみ使用せよ）"
-    ]
+    auth_lines: list[str] = ["### 引用可能な検証済み一次資料（citations の uri には必ずこの一覧にあるURIのみ使用せよ）"]
     for a in bundle.authorities:
         if a.uri in seen_u:
             continue
@@ -339,9 +324,7 @@ def _build_source_digest(
         if omitted > 0
         else "### 提供素材（自由テキスト群）"
     )
-    digest = (
-        header_block + "\n\n" + mat_header + "\n\n" + "\n\n".join(selected_reversed)
-    )
+    digest = header_block + "\n\n" + mat_header + "\n\n" + "\n\n".join(selected_reversed)
     return digest, allowed_uris
 
 
@@ -364,22 +347,16 @@ class DraftPrepAgent(BaseAgent):
         self._service = service
         self._registry = registry
 
-    async def _run_async_impl(
-        self, ctx: InvocationContext
-    ) -> AsyncGenerator[Event, None]:
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         raw_bundle = ctx.session.state.get("drafting:bundle")
         bundle = (
             raw_bundle
             if isinstance(raw_bundle, DraftingBundle)
-            else DraftingBundle.model_validate(
-                raw_bundle or {"instruction": "法務メモ作成"}
-            )
+            else DraftingBundle.model_validate(raw_bundle or {"instruction": "法務メモ作成"})
         )
         tpl = self._registry.get(bundle.template_hint)
         schema_json = tpl.load_schema()
-        digest, allowed_uris = await asyncio.to_thread(
-            _build_source_digest, bundle, self._service
-        )
+        digest, allowed_uris = await asyncio.to_thread(_build_source_digest, bundle, self._service)
 
         yield Event(
             author=self.name,
@@ -395,9 +372,7 @@ class DraftPrepAgent(BaseAgent):
                 state_delta={
                     "writing:template_id": tpl.template_id,
                     "writing:template_name": tpl.name,
-                    "writing:schema_json": json.dumps(
-                        schema_json, ensure_ascii=False, indent=2
-                    ),
+                    "writing:schema_json": json.dumps(schema_json, ensure_ascii=False, indent=2),
                     "writing:source_digest": digest,
                     "writing:allowed_uris": allowed_uris,
                     "writing:upstream_warnings": list(bundle.upstream_warnings),
@@ -438,22 +413,14 @@ class WritingGateAgent(BaseAgent):
         self._registry = registry
         self._max_iterations = max_iterations
 
-    async def _run_async_impl(
-        self, ctx: InvocationContext
-    ) -> AsyncGenerator[Event, None]:
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         attempt = int(ctx.session.state.get("writing:attempt") or 0) + 1
         tid = str(ctx.session.state.get("writing:template_id") or "")
         raw_draft = ctx.session.state.get("writing:draft_json_raw")
         raw_critic = ctx.session.state.get("writing:critic_review_raw")
-        allowed_uris: set[str] = set(
-            ctx.session.state.get("writing:allowed_uris") or []
-        )
-        upstream_warnings: list[str] = list(
-            ctx.session.state.get("writing:upstream_warnings") or []
-        )
-        critic_notes: list[str] = list(
-            ctx.session.state.get("writing:critic_notes") or []
-        )
+        allowed_uris: set[str] = set(ctx.session.state.get("writing:allowed_uris") or [])
+        upstream_warnings: list[str] = list(ctx.session.state.get("writing:upstream_warnings") or [])
+        critic_notes: list[str] = list(ctx.session.state.get("writing:critic_notes") or [])
 
         gate_errors: list[str] = []
         network_errors: list[str] = []
@@ -492,14 +459,10 @@ class WritingGateAgent(BaseAgent):
 
         blocking_critic_issues: list[str] = []
         if critic_review is None:
-            blocking_critic_issues.append(
-                "敵対的レビュー結果が有効なJSON形式で取得できませんでした（再検証が必要）。"
-            )
+            blocking_critic_issues.append("敵対的レビュー結果が有効なJSON形式で取得できませんでした（再検証が必要）。")
         else:
             if critic_review.overall_assessment:
-                critic_notes.append(
-                    f"[Round {attempt}] {critic_review.overall_assessment}"
-                )
+                critic_notes.append(f"[Round {attempt}] {critic_review.overall_assessment}")
             for iss in critic_review.issues:
                 if iss.severity in ("critical", "major"):
                     blocking_critic_issues.append(
@@ -508,22 +471,14 @@ class WritingGateAgent(BaseAgent):
             if not critic_review.approved and not blocking_critic_issues:
                 if critic_review.issues:
                     iss0 = critic_review.issues[0]
-                    blocking_critic_issues.append(
-                        f"[{iss0.section_ref}] {iss0.problem} → 修正: {iss0.fix_instruction}"
-                    )
+                    blocking_critic_issues.append(f"[{iss0.section_ref}] {iss0.problem} → 修正: {iss0.fix_instruction}")
                 else:
                     blocking_critic_issues.append(
-                        critic_review.overall_assessment
-                        or "敵対的レビューで不承認（approved=false）と判定されました。"
+                        critic_review.overall_assessment or "敵対的レビューで不承認（approved=false）と判定されました。"
                     )
 
         # 合格判定
-        if (
-            validated_dict is not None
-            and not gate_errors
-            and not network_errors
-            and not blocking_critic_issues
-        ):
+        if validated_dict is not None and not gate_errors and not network_errors and not blocking_critic_issues:
             final_status = "escalated_to_human" if upstream_warnings else "passed"
             msg = (
                 f"構成・引用検証完了（{attempt}/{self._max_iterations}）"
@@ -550,23 +505,14 @@ class WritingGateAgent(BaseAgent):
 
         # 2ループ上限到達時の最終確定（未解消のCritic指摘・上流警告も必ず gate_errors へ残す）
         if attempt >= self._max_iterations:
-            all_errs = (
-                gate_errors
-                + blocking_critic_issues
-                + network_errors
-                + upstream_warnings
-            )
+            all_errs = gate_errors + blocking_critic_issues + network_errors + upstream_warnings
             if not gate_errors and not blocking_critic_issues and network_errors:
                 status = "verification_unavailable"
             elif not all_errs and validated_dict is not None:
                 status = "passed"
             else:
                 status = "escalated_to_human"
-            final_json = (
-                validated_dict
-                if validated_dict is not None
-                else ctx.session.state.get("writing:draft_json")
-            )
+            final_json = validated_dict if validated_dict is not None else ctx.session.state.get("writing:draft_json")
             msg = (
                 f"2ループ完了（状態: {status}）。Word(.docx)生成へ進みます。"
                 if final_json
@@ -598,9 +544,7 @@ class WritingGateAgent(BaseAgent):
             "writing:critic_rounds": attempt,
             "writing:critic_notes": critic_notes,
             "writing:critic_feedback": feedback_text,
-            "writing:gate_errors": gate_errors
-            + blocking_critic_issues
-            + network_errors,
+            "writing:gate_errors": gate_errors + blocking_critic_issues + network_errors,
             "writing:gate_status": "retry_needed",
         }
         if validated_dict is not None:
@@ -634,14 +578,10 @@ class DeterministicDocxRenderAgent(BaseAgent):
         self._registry = registry
         self._drafts_dir = drafts_dir
 
-    async def _run_async_impl(
-        self, ctx: InvocationContext
-    ) -> AsyncGenerator[Event, None]:
+    async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         draft_json = ctx.session.state.get("writing:draft_json")
         tid = str(ctx.session.state.get("writing:template_id") or "legal_memo")
-        gate_status = str(
-            ctx.session.state.get("writing:gate_status") or "escalated_to_human"
-        )
+        gate_status = str(ctx.session.state.get("writing:gate_status") or "escalated_to_human")
         gate_errors = list(ctx.session.state.get("writing:gate_errors") or [])
         critic_rounds = int(ctx.session.state.get("writing:critic_rounds") or 0)
         critic_notes = list(ctx.session.state.get("writing:critic_notes") or [])
@@ -659,15 +599,9 @@ class DeterministicDocxRenderAgent(BaseAgent):
                 author=self.name,
                 content=types.Content(
                     role="model",
-                    parts=[
-                        types.Part(
-                            text="構造化JSONの生成に失敗したため .docx を作成できませんでした。"
-                        )
-                    ],
+                    parts=[types.Part(text="構造化JSONの生成に失敗したため .docx を作成できませんでした。")],
                 ),
-                actions=EventActions(
-                    state_delta={"artifact:draft_result": res.model_dump()}
-                ),
+                actions=EventActions(state_delta={"artifact:draft_result": res.model_dump()}),
             )
             return
 
@@ -687,12 +621,8 @@ class DeterministicDocxRenderAgent(BaseAgent):
             out_path,
             authority_resolver=_resolve_auth,
         )
-        footnotes = [
-            FootnoteEntry.model_validate(f) for f in rendered.get("footnotes") or []
-        ]
-        safe_title = re.sub(
-            r'[\\/:*?"<>|\r\n]+', "_", str(rendered.get("title") or "legal_memo")
-        ).strip(" _")[:60]
+        footnotes = [FootnoteEntry.model_validate(f) for f in rendered.get("footnotes") or []]
+        safe_title = re.sub(r'[\\/:*?"<>|\r\n]+', "_", str(rendered.get("title") or "legal_memo")).strip(" _")[:60]
         dl_name = f"{safe_title or 'legal_memo'}.docx"
 
         result = DraftingResult(
@@ -714,15 +644,9 @@ class DeterministicDocxRenderAgent(BaseAgent):
             author=self.name,
             content=types.Content(
                 role="model",
-                parts=[
-                    types.Part(
-                        text=f"Word文書（{dl_name} / 脚注 {len(footnotes)}件）を生成しました。"
-                    )
-                ],
+                parts=[types.Part(text=f"Word文書（{dl_name} / 脚注 {len(footnotes)}件）を生成しました。")],
             ),
-            actions=EventActions(
-                state_delta={"artifact:draft_result": result.model_dump()}
-            ),
+            actions=EventActions(state_delta={"artifact:draft_result": result.model_dump()}),
         )
 
 
@@ -837,9 +761,7 @@ def build_fallback_memo_json(bundle: DraftingBundle) -> dict[str, Any]:
     追加前提メモは必ず含め、調査結果は最新優先で収録し、省略が発生した場合は missing_fields へ明示する。
     """
     now_jst = dt.datetime.now(dt.timezone(dt.timedelta(hours=9)))
-    date_str = (
-        bundle.doc_meta.date or f"{now_jst.year}年{now_jst.month}月{now_jst.day}日"
-    )
+    date_str = bundle.doc_meta.date or f"{now_jst.year}年{now_jst.month}月{now_jst.day}日"
     title = bundle.doc_meta.title or bundle.instruction[:48] or "法務調査メモ"
     to_val = bundle.doc_meta.to or "関係者各位"
     from_val = bundle.doc_meta.from_ or "法務部"
@@ -848,21 +770,14 @@ def build_fallback_memo_json(bundle: DraftingBundle) -> dict[str, Any]:
     extra_user_mats = [
         m
         for m in bundle.materials
-        if m.source == "user"
-        and ("追加" in m.title or "補足" in m.title or "前提" in m.title)
+        if m.source == "user" and ("追加" in m.title or "補足" in m.title or "前提" in m.title)
     ]
-    normal_user_mats = [
-        m for m in bundle.materials if m.source == "user" and m not in extra_user_mats
-    ]
+    normal_user_mats = [m for m in bundle.materials if m.source == "user" and m not in extra_user_mats]
     research_mats = [m for m in bundle.materials if m.source != "user"]
 
-    cite_refs = [
-        {"uri": a.uri, "note": (a.relevance or None)} for a in bundle.authorities[:20]
-    ]
+    cite_refs = [{"uri": a.uri, "note": (a.relevance or None)} for a in bundle.authorities[:20]]
     if len(bundle.authorities) > 20:
-        missing_notes.append(
-            f"関連一次資料のうち上位20件を掲載（残余{len(bundle.authorities) - 20}件は省略）"
-        )
+        missing_notes.append(f"関連一次資料のうち上位20件を掲載（残余{len(bundle.authorities) - 20}件は省略）")
 
     sections: list[dict[str, Any]] = [
         {
@@ -889,9 +804,7 @@ def build_fallback_memo_json(bundle: DraftingBundle) -> dict[str, Any]:
             txt = um.text
             if len(txt) > 2500:
                 txt = txt[:2500] + "…"
-                missing_notes.append(
-                    f"素材「{um.title or '相談事項'}」は長文のため2500字で省略"
-                )
+                missing_notes.append(f"素材「{um.title or '相談事項'}」は長文のため2500字で省略")
             user_paras.append({"text": txt, "citations": []})
         sections.append(
             {
@@ -906,13 +819,9 @@ def build_fallback_memo_json(bundle: DraftingBundle) -> dict[str, Any]:
         sub_secs: list[dict[str, Any]] = []
         kept_research = research_mats[-4:]
         if len(research_mats) > 4:
-            missing_notes.append(
-                f"調査結果のうち最新4件を掲載（旧調査{len(research_mats) - 4}件は省略）"
-            )
+            missing_notes.append(f"調査結果のうち最新4件を掲載（旧調査{len(research_mats) - 4}件は省略）")
         for idx, rm in enumerate(kept_research, 1):
-            all_blocks = [
-                blk.strip() for blk in re.split(r"\n{2,}", rm.text) if blk.strip()
-            ]
+            all_blocks = [blk.strip() for blk in re.split(r"\n{2,}", rm.text) if blk.strip()]
             if len(all_blocks) > 12:
                 missing_notes.append(
                     f"調査結果「{rm.title or idx}」は段落数が多いため12段落で省略（全{len(all_blocks)}段落）"
@@ -926,11 +835,7 @@ def build_fallback_memo_json(bundle: DraftingBundle) -> dict[str, Any]:
                 sub_secs.append(
                     {
                         "heading": rm.title
-                        or (
-                            f"調査内容の整理（{idx}）"
-                            if len(kept_research) > 1
-                            else "調査結果の整理"
-                        ),
+                        or (f"調査内容の整理（{idx}）" if len(kept_research) > 1 else "調査結果の整理"),
                         "paragraphs": paras,
                         "bullets": [],
                         "subsections": [],
@@ -1025,9 +930,7 @@ class LegalWriterApp:
                     "決定論テンプレートで Word (.docx) を生成中...",
                 )
             fb_builder = tpl.load_fallback_builder() or build_fallback_memo_json
-            _, allowed_uris = await asyncio.to_thread(
-                _build_source_digest, bundle, self.service
-            )
+            _, allowed_uris = await asyncio.to_thread(_build_source_digest, bundle, self.service)
             res = await self.render_deterministic(
                 fb_builder(bundle),
                 template_id=tpl.template_id,
@@ -1073,11 +976,7 @@ class LegalWriterApp:
             "AdversarialCritic": ("writing_gate", "running", "構成・引用を検証中..."),
         }
         try:
-            run_cfg = (
-                RunConfig(streaming_mode=StreamingMode.SSE)
-                if on_thought is not None
-                else RunConfig()
-            )
+            run_cfg = RunConfig(streaming_mode=StreamingMode.SSE) if on_thought is not None else RunConfig()
             async for ev in runner.run_async(
                 user_id=user_id,
                 session_id=run_sid,
@@ -1098,16 +997,8 @@ class LegalWriterApp:
                     st_id, st_state, st_lbl = step_map[ev.author]
                     ev_txt = ""
                     if ev.content and ev.content.parts:
-                        ev_txt = "".join(
-                            p.text or ""
-                            for p in ev.content.parts
-                            if getattr(p, "text", None)
-                        ).strip()
-                    if (
-                        ev.author
-                        in ("DraftPrep", "WritingGate", "DeterministicDocxRender")
-                        and ev_txt
-                    ):
+                        ev_txt = "".join(p.text or "" for p in ev.content.parts if getattr(p, "text", None)).strip()
+                    if ev.author in ("DraftPrep", "WritingGate", "DeterministicDocxRender") and ev_txt:
                         st_lbl = ev_txt[:90]
                     await on_step(st_id, st_state, st_lbl)
                     if ev.author in next_running:
@@ -1129,18 +1020,12 @@ class LegalWriterApp:
             updated = await self._session_service.get_session(
                 app_name="legal-ai-writer", user_id=user_id, session_id=run_sid
             )
-            raw_res = (
-                (updated.state or {}).get("artifact:draft_result") if updated else None
-            )
+            raw_res = (updated.state or {}).get("artifact:draft_result") if updated else None
             if isinstance(raw_res, dict):
                 return DraftingResult.model_validate(raw_res)
-            raise RuntimeError(
-                "LegalWritingWorkflow did not produce artifact:draft_result"
-            )
+            raise RuntimeError("LegalWritingWorkflow did not produce artifact:draft_result")
         finally:
-            await self._session_service.delete_session(
-                app_name="legal-ai-writer", user_id=user_id, session_id=run_sid
-            )
+            await self._session_service.delete_session(app_name="legal-ai-writer", user_id=user_id, session_id=run_sid)
 
     async def render_deterministic(
         self,
@@ -1180,12 +1065,8 @@ class LegalWriterApp:
             out_path,
             authority_resolver=_resolve_auth,
         )
-        footnotes = [
-            FootnoteEntry.model_validate(f) for f in rendered.get("footnotes") or []
-        ]
-        safe_title = re.sub(
-            r'[\\/:*?"<>|\r\n]+', "_", str(rendered.get("title") or "legal_memo")
-        ).strip(" _")[:60]
+        footnotes = [FootnoteEntry.model_validate(f) for f in rendered.get("footnotes") or []]
+        safe_title = re.sub(r'[\\/:*?"<>|\r\n]+', "_", str(rendered.get("title") or "legal_memo")).strip(" _")[:60]
         dl_name = f"{safe_title or 'legal_memo'}.docx"
         return DraftingResult(
             draft_id=draft_id,

@@ -96,14 +96,9 @@ def extract_statute_mentions_via_local_llm(
     cand_block = ""
     if candidate_law_titles:
         uniq = list(dict.fromkeys(t for t in candidate_law_titles if t))[:12]
-        cand_block = (
-            "参考（この調査で参照した法令正式名称候補）：\n"
-            + "\n".join(f"- {t}" for t in uniq)
-            + "\n\n"
-        )
+        cand_block = "参考（この調査で参照した法令正式名称候補）：\n" + "\n".join(f"- {t}" for t in uniq) + "\n\n"
     user_prompt = (
-        f"{cand_block}以下の本文から言及されているすべての法令・条文をJSONで抽出せよ：\n\n"
-        f"{answer_text[:16000]}"
+        f"{cand_block}以下の本文から言及されているすべての法令・条文をJSONで抽出せよ：\n\n{answer_text[:16000]}"
     )
 
     prefix = '{"mentions": ['

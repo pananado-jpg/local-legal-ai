@@ -25,9 +25,7 @@ def _norm_ws(s: str) -> str:
 
 
 class FsaGlAdapter:
-    def __init__(
-        self, db_path: pathlib.Path, synonyms: SynonymExpander | None = None
-    ) -> None:
+    def __init__(self, db_path: pathlib.Path, synonyms: SynonymExpander | None = None) -> None:
         self.db_path = db_path
         self.synonyms = synonyms or SynonymExpander()
 
@@ -119,17 +117,9 @@ class FsaGlAdapter:
             long_terms = [x for x in ex_norm if len(x) >= 3]
             short_terms = [x for x in ex_norm if len(x) < 3]
             if long_terms and not short_terms:
-                kw_fts_clauses.append(
-                    "("
-                    + " OR ".join('"' + x.replace('"', '""') + '"' for x in long_terms)
-                    + ")"
-                )
+                kw_fts_clauses.append("(" + " OR ".join('"' + x.replace('"', '""') + '"' for x in long_terms) + ")")
             elif ex_norm:
-                kw_instr_clauses.append(
-                    "("
-                    + " OR ".join(f"instr({c}, ?)" for _ in ex_norm for c in cols)
-                    + ")"
-                )
+                kw_instr_clauses.append("(" + " OR ".join(f"instr({c}, ?)" for _ in ex_norm for c in cols) + ")")
                 kw_instr_args.extend(x for x in ex_norm for _ in cols)
 
         if doc_slug:
@@ -153,9 +143,7 @@ class FsaGlAdapter:
                 )
                 filter_args.extend([clean_lid, art_jp, f"{art_jp}の%"])
             else:
-                filter_where.append(
-                    "s.section_uid IN (SELECT section_uid FROM statute_ref WHERE law_id = ?)"
-                )
+                filter_where.append("s.section_uid IN (SELECT section_uid FROM statute_ref WHERE law_id = ?)")
                 filter_args.append(clean_lid)
 
         base_frm = "section s JOIN guideline_doc d USING (doc_slug)"
@@ -167,14 +155,8 @@ class FsaGlAdapter:
         if kw_fts_clauses:
             frm = "section_fts JOIN section s ON s.rid = section_fts.rowid JOIN guideline_doc d USING (doc_slug)"
             where = ["section_fts MATCH ?"] + kw_instr_clauses + filter_where
-            args: list[Any] = (
-                [" AND ".join(kw_fts_clauses)] + kw_instr_args + filter_args
-            )
-            order = (
-                "bm25(section_fts, 2.0, 4.0, 2.5, 1.0), " + date_order
-                if sort == "relevance"
-                else date_order
-            )
+            args: list[Any] = [" AND ".join(kw_fts_clauses)] + kw_instr_args + filter_args
+            order = "bm25(section_fts, 2.0, 4.0, 2.5, 1.0), " + date_order if sort == "relevance" else date_order
         else:
             frm = base_frm
             where = list(kw_instr_clauses) + filter_where
@@ -184,18 +166,14 @@ class FsaGlAdapter:
         q_from = f" FROM {frm} WHERE " + (" AND ".join(where) or "1")
         match_mode = "and"
         with self._connect() as con:
-            total, doc_hits = con.execute(
-                "SELECT count(*), count(DISTINCT s.doc_slug)" + q_from, args
-            ).fetchone()
+            total, doc_hits = con.execute("SELECT count(*), count(DISTINCT s.doc_slug)" + q_from, args).fetchone()
             # H-6: 複数語AND検索（長語+短語の混在を含む）で0件だった場合、自動でORフォールバック
             total_kw_groups = len(kw_fts_clauses) + len(kw_instr_clauses)
             if total == 0 and total_kw_groups >= 2:
                 if kw_fts_clauses and not kw_instr_clauses:
                     args_or = list(args)
                     args_or[0] = " OR ".join(kw_fts_clauses)
-                    t_or, d_or = con.execute(
-                        "SELECT count(*), count(DISTINCT s.doc_slug)" + q_from, args_or
-                    ).fetchone()
+                    t_or, d_or = con.execute("SELECT count(*), count(DISTINCT s.doc_slug)" + q_from, args_or).fetchone()
                     if t_or > 0:
                         args = args_or
                         total, doc_hits = t_or, d_or
@@ -204,9 +182,7 @@ class FsaGlAdapter:
                     or_parts: list[str] = []
                     or_args: list[Any] = []
                     if kw_fts_clauses:
-                        or_parts.append(
-                            "s.rid IN (SELECT rowid FROM section_fts WHERE section_fts MATCH ?)"
-                        )
+                        or_parts.append("s.rid IN (SELECT rowid FROM section_fts WHERE section_fts MATCH ?)")
                         or_args.append(" OR ".join(kw_fts_clauses))
                     if kw_instr_clauses:
                         or_parts.extend(kw_instr_clauses)
@@ -371,10 +347,7 @@ class FsaGlAdapter:
             if r["body_raw"]:
                 parts.append(r["body_raw"])
             elif children:
-                child_lines = [
-                    f"- {c['section_raw']} {c['heading']} [{c['uri']}]"
-                    for c in children
-                ]
+                child_lines = [f"- {c['section_raw']} {c['heading']} [{c['uri']}]" for c in children]
                 parts.append("【配下セクション】\n" + "\n".join(child_lines))
             full_text = "\n\n".join(parts)
 

@@ -105,31 +105,65 @@ def extract_statute_mentions_via_local_llm(
         f"{answer_text[:9000]}"
     )
 
-    payload: dict[str, Any] = {
+    prefix = '{"mentions": ['
+    prefill_payload: dict[str, Any] = {
         "model": model_id,
         "temperature": 0.0,
-        "max_tokens": 1200,
+        "max_tokens": 1000,
+        "messages": [
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+            {"role": "assistant", "content": prefix},
+        ],
+        # Assistant prefill skips verbose reasoning loops on reasoning-capable vLLM servers (e.g. nemochonk-nano)
+        # and returns pure JSON in ~2-4 seconds.
+        "continue_final_message": True,
+        "add_generation_prompt": False,
+    }
+    plain_payload: dict[str, Any] = {
+        "model": model_id,
+        "temperature": 0.0,
+        "max_tokens": 1500,
         "messages": [
             {"role": "system", "content": _SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
         ],
-        # Request fast non-thinking JSON extraction on reasoning-capable local vLLM servers (e.g. nemochonk-nano / Qwen3)
-        "chat_template_kwargs": {"enable_thinking": False},
     }
+
     url = cfg.llm.api_base.rstrip("/") + "/chat/completions"
     headers = {"Content-Type": "application/json"}
     if cfg.llm.api_key:
         headers["Authorization"] = f"Bearer {cfg.llm.api_key}"
 
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    try:
+    def _post(body_dict: dict[str, Any]) -> dict[str, Any]:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body_dict, ensure_ascii=False).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            raw_body = json.loads(resp.read().decode("utf-8"))
+            return json.loads(resp.read().decode("utf-8"))
+
+    used_prefill = True
+    try:
+        raw_body = _post(prefill_payload)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 400:
+            used_prefill = False
+            try:
+                raw_body = _post(plain_payload)
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                json.JSONDecodeError,
+                OSError,
+            ) as exc2:
+                logger.debug("Structured statute extractor fallback failed: %s", exc2)
+                return None
+        else:
+            logger.debug("Structured statute extractor HTTP %s: %s", exc.code, exc)
+            return None
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
         logger.debug("Structured statute extractor unavailable: %s", exc)
         return None
@@ -139,6 +173,8 @@ def extract_statute_mentions_via_local_llm(
         return None
     msg = choices[0].get("message") or {}
     content = str(msg.get("content") or "").strip()
+    if used_prefill and content and not content.startswith("{"):
+        content = prefix + content
     parsed = _extract_json_dict(content)
     if not parsed or not isinstance(parsed.get("mentions"), list):
         return None

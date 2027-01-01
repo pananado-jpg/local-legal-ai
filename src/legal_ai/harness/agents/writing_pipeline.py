@@ -22,7 +22,7 @@ from typing import Any
 
 from google.adk.agents import BaseAgent, LlmAgent, LoopAgent, SequentialAgent
 from google.adk.agents.invocation_context import InvocationContext
-from google.adk.agents.run_config import RunConfig
+from google.adk.agents.run_config import RunConfig, StreamingMode
 from google.adk.events import Event, EventActions
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
@@ -1013,6 +1013,7 @@ class LegalWriterApp:
         use_llm: bool = True,
         user_id: str = "inhouse-user",
         on_step: Callable[[str, str, str], Awaitable[None]] | None = None,
+        on_thought: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> DraftingResult:
         """DraftingBundle を受け取り、構造化起案（＋Critic 2ループ）→ 決定論 Docx を返す。"""
         tpl = self.registry.get(bundle.template_hint)
@@ -1096,6 +1097,11 @@ class LegalWriterApp:
             ),
         }
         try:
+            run_cfg = (
+                RunConfig(streaming_mode=StreamingMode.SSE)
+                if on_thought is not None
+                else RunConfig()
+            )
             async for ev in runner.run_async(
                 user_id=user_id,
                 session_id=run_sid,
@@ -1103,8 +1109,15 @@ class LegalWriterApp:
                     role="user",
                     parts=[types.Part(text=bundle.instruction)],
                 ),
-                run_config=RunConfig(),
+                run_config=run_cfg,
             ):
+                is_partial = bool(getattr(ev, "partial", False))
+                if on_thought and is_partial and ev.content and ev.content.parts:
+                    for p in ev.content.parts:
+                        if getattr(p, "thought", False) and getattr(p, "text", None):
+                            await on_thought(ev.author or "writer", str(p.text))
+                if is_partial:
+                    continue
                 if on_step and ev.author in step_map:
                     st_id, st_state, st_lbl = step_map[ev.author]
                     ev_txt = ""

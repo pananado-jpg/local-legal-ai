@@ -2138,8 +2138,18 @@ async function consumeSessionSse(streamSessionId, fetchPromise, run, originalQue
           }
         } else if (evName === "thought_delta") {
           run.thoughtText += payload.delta || "";
+          run.autoCollapsed = false;
           if (isCurrent()) {
             const cardEl = ensureActiveLiveCard(run);
+            const det = cardEl.querySelector(".thinking-panel");
+            if (det) {
+              det.classList.remove("done");
+              if (!det.open) det.open = true;
+              const sum = det.querySelector(".thinking-summary-left");
+              if (sum) {
+                sum.innerHTML = `<span class="pulse-dot"></span><span class="thinking-label">推論中...（${run.thoughtText.length.toLocaleString()}文字）</span>`;
+              }
+            }
             const tb = cardEl.querySelector(".thinking-body");
             if (tb) {
               tb.textContent = run.thoughtText;

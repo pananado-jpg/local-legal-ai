@@ -1276,12 +1276,18 @@ def create_app(
                 "step_update", {"step": st_id, "status": st_state, "label": st_lbl}
             )
 
+        async def _on_thought(author: str, delta: str) -> None:
+            await _emit("thought_delta", {"author": author, "delta": delta})
+
         async def _run_draft_job() -> None:
             try:
                 used_llm = eff_llm
                 try:
                     draft_res = await writer_app.draft(
-                        bundle, use_llm=eff_llm, on_step=_on_step
+                        bundle,
+                        use_llm=eff_llm,
+                        on_step=_on_step,
+                        on_thought=_on_thought,
                     )
                     if eff_llm and not draft_res.docx_path:
                         fb_res = await writer_app.draft(
@@ -1538,10 +1544,16 @@ def create_app(
                             {"step": st_id, "status": st_state, "label": st_lbl},
                         )
 
+                    async def _w_thought(author: str, delta: str) -> None:
+                        await _emit("thought_delta", {"author": author, "delta": delta})
+
                     used_llm = eff_llm
                     try:
                         draft_res = await writer_app.draft(
-                            bundle, use_llm=eff_llm, on_step=_w_step
+                            bundle,
+                            use_llm=eff_llm,
+                            on_step=_w_step,
+                            on_thought=_w_thought,
                         )
                         if eff_llm and not draft_res.docx_path:
                             fb_res = await writer_app.draft(

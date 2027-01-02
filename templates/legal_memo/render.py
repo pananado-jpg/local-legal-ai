@@ -174,6 +174,14 @@ def _set_paragraph_bottom_border(paragraph: Any, color_hex: str = "C5D1DF", size
     ppr.append(pbdr)
 
 
+def _set_table_row_props(row: Any, *, is_header: bool = False) -> None:
+    """Prevent awkward mid-row page splits (`w:cantSplit`) and repeat header rows across pages (`w:tblHeader`)."""
+    tr_pr = row._tr.get_or_add_trPr()
+    tr_pr.append(OxmlElement("w:cantSplit"))
+    if is_header:
+        tr_pr.append(OxmlElement("w:tblHeader"))
+
+
 def _set_table_borders(
     table: Any,
     *,
@@ -277,8 +285,13 @@ def build_base_template_docx(output_path: pathlib.Path) -> None:
 def _format_footnote_text(
     cite: CitationRef,
     authority_resolver: Callable[[str], dict[str, Any]] | None,
+    *,
+    first_seen_uris: dict[str, tuple[int, str]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Resolve a CitationRef into formal Japanese legal footnote text + structured metadata."""
+    """Resolve a CitationRef into formal Japanese legal footnote text + structured metadata.
+    When `first_seen_uris` already holds `uri`, formats a concise cross-reference (`前掲注N（短縮名）`)
+    instead of repeating the full bibliographic entry and URL.
+    """
     uri = (cite.uri or "").strip() or None
     meta: dict[str, Any] = {
         "uri": uri,
@@ -286,6 +299,18 @@ def _format_footnote_text(
         "title": cite.label or uri or "",
         "source_url": None,
     }
+    if uri and first_seen_uris and uri in first_seen_uris:
+        first_id, short_title = first_seen_uris[uri]
+        meta["title"] = short_title
+        note_clean = _strip_internal_ids(cite.note.strip()) if (cite.note and cite.note.strip()) else ""
+        # Avoid repeating the title itself as note
+        if note_clean and note_clean in short_title:
+            note_clean = ""
+        ref_txt = f"前掲注{first_id}（{short_title}）"
+        body_fn = f"{ref_txt} {note_clean}".strip() if note_clean else ref_txt
+        meta["citation_text"] = body_fn
+        return body_fn, meta
+
     parts: list[str] = []
 
     if uri and authority_resolver is not None:
@@ -381,6 +406,7 @@ def _render_inline_text_with_footnotes(
     footnotes_log: list[dict[str, Any]],
     authority_resolver: Callable[[str], dict[str, Any]] | None,
     *,
+    first_seen_uris: dict[str, tuple[int, str]] | None = None,
     size_pt: float = 10.5,
     bold: bool = False,
     color: RGBColor = INK,
@@ -401,13 +427,22 @@ def _render_inline_text_with_footnotes(
             prev_was_fn = False
         uri_tok = (m.group(1) or m.group(2) or "").rstrip(".,、。の")
         if uri_tok:
-            fn_txt, meta = _format_footnote_text(CitationRef(uri=uri_tok), authority_resolver)
+            fn_txt, meta = _format_footnote_text(
+                CitationRef(uri=uri_tok),
+                authority_resolver,
+                first_seen_uris=first_seen_uris,
+            )
             fn_id = fn_mgr.add_reference(
                 p,
                 fn_txt,
                 url=meta.get("source_url"),
                 add_separator=prev_was_fn,
             )
+            if first_seen_uris is not None and uri_tok not in first_seen_uris:
+                first_seen_uris[uri_tok] = (
+                    fn_id,
+                    str(meta.get("title") or uri_tok)[:48],
+                )
             prev_was_fn = True
             footnotes_log.append({"index": fn_id, **meta})
             md_parts.append(f"[^{fn_id}]")
@@ -429,6 +464,8 @@ def _render_paragraph_with_footnotes(
     hanging_pt: float = 0.0,
     prefix: str = "",
     authority_resolver: Callable[[str], dict[str, Any]] | None,
+    first_seen_uris: dict[str, tuple[int, str]] | None = None,
+    dedup_uris: set[str] | None = None,
 ) -> str:
     """Render a body paragraph or bullet into `doc`, moving ALL inline URIs & citations into Word footnotes.
     Returns clean Markdown preview string with superscript footnote indices.
@@ -453,13 +490,18 @@ def _render_paragraph_with_footnotes(
 
     def _emit_fn(cite: CitationRef) -> int:
         nonlocal prev_was_fn
-        fn_txt, meta = _format_footnote_text(cite, authority_resolver)
+        fn_txt, meta = _format_footnote_text(cite, authority_resolver, first_seen_uris=first_seen_uris)
         fn_id = fn_mgr.add_reference(
             p,
             fn_txt,
             url=meta.get("source_url"),
             add_separator=prev_was_fn,
         )
+        if first_seen_uris is not None and cite.uri and cite.uri not in first_seen_uris:
+            first_seen_uris[cite.uri] = (
+                fn_id,
+                str(meta.get("title") or cite.uri)[:48],
+            )
         prev_was_fn = True
         footnotes_log.append({"index": fn_id, **meta})
         return fn_id
@@ -477,6 +519,8 @@ def _render_paragraph_with_footnotes(
         uri_tok = (m.group(1) or m.group(2) or "").rstrip(".,、。の")
         if uri_tok:
             emitted_uris.add(uri_tok)
+            if dedup_uris is not None:
+                dedup_uris.add(uri_tok)
             fn_id = _emit_fn(CitationRef(uri=uri_tok))
             md_parts.append(f"[^{fn_id}]")
         last_pos = m.end()
@@ -489,10 +533,14 @@ def _render_paragraph_with_footnotes(
 
     # 2. Append explicit structured citations as page-bottom footnotes at paragraph end
     for cite in mp.citations:
-        if cite.uri and cite.uri in emitted_uris and not cite.note:
+        if cite.uri and cite.uri in emitted_uris:
+            continue
+        if cite.uri and dedup_uris is not None and cite.uri in dedup_uris:
             continue
         if cite.uri:
             emitted_uris.add(cite.uri)
+            if dedup_uris is not None:
+                dedup_uris.add(cite.uri)
         fn_id = _emit_fn(cite)
         md_parts.append(f"[^{fn_id}]")
 
@@ -522,6 +570,7 @@ def render_docx(
 
     fn_mgr = FootnoteManager(font_name=FONT_NAME)
     footnotes_log: list[dict[str, Any]] = []
+    first_seen_uris: dict[str, tuple[int, str]] = {}
     md_lines: list[str] = []
 
     # ---- Header Block (Title + To / From / Date; NO 御中/拝啓/敬具) ----
@@ -595,6 +644,8 @@ def render_docx(
     ]
 
     def _render_section_body(sec: MemoSection, b_left: float) -> None:
+        # Deduplicate repeated citations of the same URI within the same section/bullet group
+        sec_dedup_uris: set[str] = set()
         for mp in sec.paragraphs:
             md_p = _render_paragraph_with_footnotes(
                 doc,
@@ -603,6 +654,8 @@ def render_docx(
                 mp,
                 left_indent_pt=b_left,
                 authority_resolver=authority_resolver,
+                first_seen_uris=first_seen_uris,
+                dedup_uris=sec_dedup_uris,
             )
             md_lines.append(md_p)
             md_lines.append("")
@@ -617,6 +670,8 @@ def render_docx(
                 hanging_pt=12.0,
                 prefix="・",
                 authority_resolver=authority_resolver,
+                first_seen_uris=first_seen_uris,
+                dedup_uris=sec_dedup_uris,
             )
             md_lines.append(f"- {md_b.lstrip('・')}")
         if sec.bullets:
@@ -635,6 +690,7 @@ def render_docx(
                     fn_mgr,
                     footnotes_log,
                     authority_resolver,
+                    first_seen_uris=first_seen_uris,
                     size_pt=9.5,
                     bold=True,
                     color=NAVY,
@@ -657,6 +713,7 @@ def render_docx(
                 )
                 r_ptr = 0
                 if sec.table.headers:
+                    _set_table_row_props(tbl.rows[0], is_header=True)
                     h_md_vals: list[str] = []
                     for c_i in range(ncols):
                         cell = tbl.rows[0].cells[c_i]
@@ -672,6 +729,7 @@ def render_docx(
                             fn_mgr,
                             footnotes_log,
                             authority_resolver,
+                            first_seen_uris=first_seen_uris,
                             size_pt=9.5,
                             bold=True,
                             color=WHITE,
@@ -681,6 +739,7 @@ def render_docx(
                     md_lines.append("| " + " | ".join(["---"] * ncols) + " |")
                     r_ptr = 1
                 for row_i, r_vals in enumerate(sec.table.rows):
+                    _set_table_row_props(tbl.rows[r_ptr + row_i], is_header=False)
                     row_md_vals: list[str] = []
                     for c_i in range(ncols):
                         cell = tbl.rows[r_ptr + row_i].cells[c_i]
@@ -698,6 +757,7 @@ def render_docx(
                             fn_mgr,
                             footnotes_log,
                             authority_resolver,
+                            first_seen_uris=first_seen_uris,
                             size_pt=9.5,
                             color=INK,
                         )

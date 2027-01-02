@@ -129,14 +129,84 @@ def _is_model_text_only(content: types.Content) -> bool:
     return has_txt and not has_fc
 
 
+_SEARCH_LIST_TOOLS = frozenset(
+    {
+        "pub_fsa_search",
+        "pub_fsa_gl_search",
+        "pub_fsa_qa_search",
+        "pub_reg_news_search",
+        "pub_hanrei_search",
+        "web_legal_search",
+    }
+)
+
+
+def _fold_stale_search_responses(contents: list[types.Content]) -> None:
+    """Context hygiene for local LLMs (zero behavioral rules):
+    Compact search-hit lists from earlier tool rounds into 1-line `{ref, uri, title}` summaries
+    while preserving the latest tool turn AND all deep-read full texts (`pub_get_text`,
+    `pub_law_get_article`, `pub_law_diff`, `web_fetch_page`) verbatim.
+    """
+    last_fr_idx = -1
+    for idx, c in enumerate(contents):
+        if c.parts and any(getattr(p, "function_response", None) for p in c.parts):
+            last_fr_idx = idx
+    if last_fr_idx <= 0:
+        return
+
+    for idx in range(last_fr_idx):
+        c = contents[idx]
+        if not c.parts:
+            continue
+        changed = False
+        new_parts: list[types.Part] = []
+        for p in c.parts:
+            fr = getattr(p, "function_response", None)
+            if (
+                fr is not None
+                and fr.name in _SEARCH_LIST_TOOLS
+                and isinstance(fr.response, dict)
+                and isinstance(fr.response.get("items"), list)
+                and len(fr.response["items"]) >= 2
+            ):
+                compact_items = [
+                    {
+                        k: v
+                        for k, v in (
+                            ("ref", it.get("ref")),
+                            ("uri", it.get("uri")),
+                            ("title", str(it.get("title") or "")[:64]),
+                        )
+                        if v
+                    }
+                    for it in fr.response["items"]
+                    if isinstance(it, dict)
+                ]
+                compact_resp = {
+                    "folded": True,
+                    "total": fr.response.get("total", len(compact_items)),
+                    "items": compact_items,
+                }
+                new_parts.append(
+                    types.Part(function_response=types.FunctionResponse(id=fr.id, name=fr.name, response=compact_resp))
+                )
+                changed = True
+            else:
+                new_parts.append(p)
+        if changed:
+            contents[idx] = types.Content(role=c.role, parts=new_parts)
+
+
 def make_before_model_guard(cfg: RuntimeConfig):
     """本番ローカルモードで外部LLM通信が設定ミスで発生しないよう呼び出し直前に物理検査する。
-    あわせて、引用チェック差し戻し（retry_needed）時に ADK 他エージェント発言の抗インジェクション柵を回避しつつ
-    Mistral/vLLM 互換の user ターンを差し戻しドラフト直後の固定位置へ挿入する (M2)。
+    あわせて、(1) 過去ラウンドの検索ヒット一覧を軽量サマリへ畳んでローカルLLMのコンテキスト肥大を防ぎ、
+    (2) 引用チェック差し戻し（retry_needed）時に固定位置へ日本語 user ターンを挿入する (M2)。
     """
 
     def _before_model(callback_context: CallbackContext, llm_request: LlmRequest) -> LlmResponse | None:
         assert_local_only_if_required(cfg)
+        if llm_request.contents:
+            _fold_stale_search_responses(llm_request.contents)
         if callback_context.state.get("gate:status") == "retry_needed":
             contents = llm_request.contents
             if not _has_retry_prompt(contents):
@@ -466,8 +536,18 @@ def _truncate_response(resp: dict[str, Any], cap: int) -> dict[str, Any]:
 
 
 def make_after_tool_guard(cfg: RuntimeConfig):
-    """KVキャッシュ圧迫防止（先にトリム）→ 表示に残った一次資料URIのみ証跡記録 (C1 / M9)。"""
-    cap = cfg.guards.max_tool_response_chars
+    """KVキャッシュ圧迫防止（ツール種別ごとの適正サイズで先にトリム）→ 表示に残った一次資料URIのみ証跡記録 (C1 / M9)。"""
+    base_cap = cfg.guards.max_tool_response_chars
+    is_local_openai = cfg.llm.provider == "openai"
+
+    def _effective_cap(tool_name: str) -> int:
+        if tool_name in _SEARCH_LIST_TOOLS:
+            return min(base_cap, 4500)
+        if tool_name == "web_fetch_page":
+            return min(base_cap, 3600)
+        if is_local_openai and tool_name in ("pub_law_get_article", "pub_get_text"):
+            return min(base_cap, 7500)
+        return base_cap
 
     def _after_tool(
         tool: BaseTool,
@@ -477,6 +557,7 @@ def make_after_tool_guard(cfg: RuntimeConfig):
     ) -> dict[str, Any] | None:
         if not isinstance(tool_response, dict):
             return None
+        cap = _effective_cap(tool.name)
         working = dict(tool_response)
         removed_blocks = working.pop("structured_blocks", None) is not None
         was_truncated = removed_blocks

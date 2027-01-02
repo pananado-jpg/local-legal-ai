@@ -55,9 +55,16 @@
           "type": "string"
         },
         "citations": {
-          "description": "この段落の根拠となる条文・監督指針・Q&A・パブコメ・判例（すべてページ下部脚注へ出力）",
+          "description": "この段落の根拠となる参照番号または統一URI（例: [\"S1\", \"S2\"] または [{\"uri\": \"S1\", \"note\": \"補足\"}]）",
           "items": {
-            "$ref": "#/$defs/CitationRef"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/$defs/CitationRef"
+              }
+            ]
           },
           "title": "Citations",
           "type": "array"

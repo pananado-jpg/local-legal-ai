@@ -85,12 +85,16 @@ _LAW_PRONOUNS = frozenset(
         "本法",
         "当該法",
         "法",
+        "同施行令",
+        "本施行令",
         "同令",
         "本令",
         "令",
         "同府令",
         "本府令",
         "府令",
+        "同施行規則",
+        "本施行規則",
         "同規則",
         "本規則",
         "規則",
@@ -582,9 +586,9 @@ def _scan_statute_article_citations(service: PublicLegalService, text: str) -> l
             )
             continue
 
-        # R4-A: 単独略称・代名詞（同法/同規則/規則/同令/令/同府令/府令）は直近の同種法令へ厳格帰属
+        # R4-A: 単独略称・代名詞（同法/同施行令/同施行規則/同規則/規則/同令/令/同府令/府令）は直近の同種法令へ厳格帰属
         pronoun_m = re.search(
-            r"(?:^|[、。・「」『』（）\(\)\[\]\|/,:;\sはがをにでとやもへ]|及び|および|並びに|ならびに|または|又は)(当該法|同府令|本府令|同規則|本規則|同法|本法|同令|本令|府令|規則|令|法)$",
+            r"(?:^|[、。・「」『』（）\(\)\[\]\|/,:;\sはがをにでとやもへ]|及び|および|並びに|ならびに|または|又は)(当該法|同施行規則|本施行規則|同施行令|本施行令|同府令|本府令|同規則|本規則|同法|本法|同令|本令|府令|規則|令|法)$",
             pre_stripped,
         )
         pronoun_hit = pronoun_m.group(1) if pronoun_m else None
@@ -648,9 +652,18 @@ def _scan_statute_article_citations(service: PublicLegalService, text: str) -> l
 
         # 代名詞／単独略称は種別ごとに厳密帰属（該当種別の先行法令が無ければ unattributed）
         if pronoun_hit:
-            if pronoun_hit in ("同規則", "本規則", "規則", "同府令", "本府令", "府令"):
+            if pronoun_hit in (
+                "同施行規則",
+                "本施行規則",
+                "同規則",
+                "本規則",
+                "規則",
+                "同府令",
+                "本府令",
+                "府令",
+            ):
                 target_law = last_sub_rule
-            elif pronoun_hit in ("同令", "本令", "令"):
+            elif pronoun_hit in ("同施行令", "本施行令", "同令", "本令", "令"):
                 target_law = last_sub_order
             else:
                 target_law = last_parent_law

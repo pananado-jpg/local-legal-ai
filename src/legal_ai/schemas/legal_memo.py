@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field
+from typing import Any
+
+from pydantic import BaseModel, Field, field_validator
 
 
 class CitationRef(BaseModel):
@@ -10,7 +12,7 @@ class CitationRef(BaseModel):
 
     uri: str | None = Field(
         default=None,
-        description="統一URI（law:... / fsa_gl:... / fsa_qa:... / fsa_pc:... / reg_news:... / web:... / hanrei:...）",
+        description="統一URIまたは参照番号（例: S1 / law:... / fsa_gl:... / fsa_qa:... / fsa_pc:... / reg_news:... / web:... / hanrei:...）",
     )
     label: str | None = Field(
         default=None,
@@ -18,7 +20,7 @@ class CitationRef(BaseModel):
     )
     note: str | None = Field(
         default=None,
-        description="脚注に添える簡潔な補足・条文趣旨（任意、120字以内目安）",
+        description="脚注に添える簡潔な補足・条文趣旨（任意、本当に必要な場合のみ簡潔に記載）",
     )
 
 
@@ -28,8 +30,23 @@ class MemoParagraph(BaseModel):
     text: str = Field(description="段落本文（生URIを羅列せず自然な法務文体で記述）")
     citations: list[CitationRef] = Field(
         default_factory=list,
-        description="この段落の根拠となる条文・監督指針・Q&A・パブコメ・判例（すべてページ下部脚注へ出力）",
+        description='この段落の根拠となる参照番号または統一URI（例: ["S1", "S2"] または [{"uri": "S1", "note": "補足"}]）',
     )
+
+    @field_validator("citations", mode="before")
+    @classmethod
+    def _coerce_shorthand_citations(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            return value
+        out: list[Any] = []
+        for item in value:
+            if isinstance(item, str):
+                s = item.strip()
+                if s:
+                    out.append({"uri": s})
+            else:
+                out.append(item)
+        return out
 
 
 class MemoTable(BaseModel):

@@ -85,7 +85,13 @@ def probe_local_openai_model(api_base: str | None, timeout_sec: float = 1.5) -> 
         return {"online": False, "model_id": None, "models": []}
 
 
-def build_model(cfg: RuntimeConfig, override_model: Any = None) -> Any:
+def build_model(
+    cfg: RuntimeConfig,
+    override_model: Any = None,
+    *,
+    reasoning_effort: str | None = None,
+    max_tokens_override: int | None = None,
+) -> Any:
     """ADK LlmAgent に渡すモデルオブジェクトを生成する。model='openai/auto' 時はローカル稼働モデルを自動検出。"""
     if override_model is not None:
         return override_model
@@ -104,10 +110,15 @@ def build_model(cfg: RuntimeConfig, override_model: Any = None) -> Any:
 
     from google.adk.models.lite_llm import LiteLlm
 
+    extra_kwargs: dict[str, Any] = {}
+    if reasoning_effort and cfg.llm.provider == "openai":
+        extra_kwargs["reasoning_effort"] = reasoning_effort
+
     return LiteLlm(
         model=model_name,
         api_base=cfg.llm.api_base,
         api_key=cfg.llm.api_key or "local-unused",
         temperature=cfg.llm.temperature,
-        max_tokens=cfg.llm.max_tokens,
+        max_tokens=max_tokens_override or cfg.llm.max_tokens,
+        **extra_kwargs,
     )

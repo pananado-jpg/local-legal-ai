@@ -383,7 +383,7 @@ def build_research_pipeline(
     override_model: Any = None,
 ) -> SequentialAgent:
     """仕様5の ①調査パイプライン（SequentialAgent）を組み立てる。"""
-    model = build_model(cfg, override_model=override_model)
+    model = build_model(cfg, override_model=override_model, reasoning_effort=cfg.llm.research_reasoning_effort)
     before_model = make_before_model_guard(cfg)
     before_tool = make_before_tool_guard(cfg)
     after_tool = make_after_tool_guard(cfg)
@@ -580,6 +580,7 @@ class TurnResetAgent(BaseAgent):
                     "research:search_executed": False,
                     "research:unavailable_sources": [],
                     "research:seen_uris": [],
+                    "research:deep_uris": [],
                     "research:handle_to_uri": {},
                     "research:uri_to_handle": {},
                     "research:any_hits": False,
@@ -619,7 +620,7 @@ def build_autonomous_research_workflow(
     ③ レポート執筆（MD・表・数式・Mermaid図）
     🛡 引用チェック（非AI）：全引用URIの取得実績・実在・条文根拠を機械検算
     """
-    model = build_model(cfg, override_model=override_model)
+    model = build_model(cfg, override_model=override_model, reasoning_effort=cfg.llm.research_reasoning_effort)
     before_model = make_before_model_guard(cfg)
     before_tool = make_before_tool_guard(cfg, max_tool_calls=18, retry_bonus_calls=6)
     after_tool = make_after_tool_guard(cfg)
@@ -642,10 +643,11 @@ def build_autonomous_research_workflow(
                 "### ② 効率的な自律調査（全体像 → 一次資料の裏取り・並列実行）\n"
                 "- 検索語は1〜2語の短い名詞で並列検索し（俗語があれば `pub_expand_synonyms` を併用）、不要な長文フレーズを避ける。\n"
                 "- 利用可能なツール群（法令条文・改正履歴・新旧対照 `pub_law_diff`・監督指針・公式Q&A・パブコメ・当局新着・判例・Web検索）から、問いの核心に最短で迫れる組み合わせを自律的に選べ。\n"
-                "- Web検索が有効な場合、全体像や最新実務の把握には `web_legal_search`＋`web_fetch_page`（公的解説・法律事務所解説等）で論点マップを掴み、重要論点は必ず一次資料（法令・当局見解・判例）で裏取りし、Web由来は「Web参考情報」と区別して明記せよ（OFF応答時はローカルDBとe-Govのみで完結）。\n"
-                "- 精読は核心となる上位3〜6件に絞り、同じ資料を重複取得せず、2ラウンド程度で速やかに執筆へ移ること。\n\n"
-                "### ③ レポート執筆（問いへの直球回答・厳格な根拠・自然な文体）\n"
-                "- 構成は問いに最も自然な形を設計せよ（冒頭に結論・全体像を置き、比較や変更点が中心なら新旧・比較表を積極活用し、末尾に実務上の留意点・未確認事項を添える）。\n"
+                "- Web検索が有効な場合、全体像や最新実務の把握には `web_legal_search`＋`web_fetch_page`（公的解説・法律事務所解説等の信頼できる上位1〜2件）で論点マップを掴み、残りの精読枠は必ず一次資料（`pub_law_diff`・`pub_law_get_article`・`pub_get_text` による条文・新旧対照・Q&A・パブコメ・監督指針・判例）の裏取りに充て、Web由来は「Web参考情報」と区別して明記せよ（OFF応答時はローカルDBとe-Govのみで完結）。\n"
+                "- 同じ資料を重複取得せず、全体像と一次資料の裏取りが揃い次第、執筆へ移ること。\n\n"
+                "### ③ レポート執筆（実務に使える充実度・厳格な根拠・自然な文体）\n"
+                "- チャットの短い一言要約で済ませず、そのまま社内法務メモの一次素材として使える充実した法務調査レポートを執筆せよ（冒頭に「おはよう」等の挨拶文は入れない）。\n"
+                "- 問いの核心に沿って自然な章立てを設計し、主要論点ごとに①結論・全体像と制度趣旨、②改正前後や制度間の具体的な差異（数値・閾値・対象範囲・手続）、③例外・適用除外の具体的な要件、④実務上の影響と未確認事項を、取得した一次資料・Web解説の具体情報を落とさず網羅的に整理せよ（比較や変更点が中心なら新旧・比較表を積極活用）。\n"
                 "- 根拠には必ずツール戻り値の短い参照番号（`[S1]`, `[S2]`）または統一URIを併記せよ（範囲表記 `#Q014-15` 等は自作せず個別に並べる）。\n"
                 "- システム内部の呼称（引用ゲート・関所・ResearchPacket・ツール名・メタ応答等）は一切書かず、未確認領域は推測せず正直に「未確認」と記載せよ。"
             ),

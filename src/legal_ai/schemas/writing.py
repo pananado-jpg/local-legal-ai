@@ -99,13 +99,33 @@ class DraftingBundle(BaseModel):
     ) -> DraftingBundle:
         """既存セッションの会話・ResearchPacket・引用一覧から非AIで決定論的に DraftingBundle を組み立てる。"""
         meta_obj = doc_meta if isinstance(doc_meta, DocMetaHints) else DocMetaHints.model_validate(doc_meta or {})
-        first_user_q = next(
-            (
-                str(m.get("text") or "").strip()
-                for m in messages
-                if m.get("role") == "user" and str(m.get("text") or "").strip()
-            ),
-            "",
+        # R7-M1: Identify user turns whose immediate assistant reply was purely conversational (`gate_status == 'chat'`)
+        chat_user_indices: set[int] = set()
+        for i, m in enumerate(messages):
+            if (
+                m.get("role") == "user"
+                and i + 1 < len(messages)
+                and messages[i + 1].get("role") != "user"
+                and str(messages[i + 1].get("gate_status") or "").strip() == "chat"
+            ):
+                chat_user_indices.add(i)
+
+        substantive_user_qs = [
+            str(m.get("text") or "").strip()
+            for i, m in enumerate(messages)
+            if m.get("role") == "user" and i not in chat_user_indices and str(m.get("text") or "").strip()
+        ]
+        first_user_q = (
+            substantive_user_qs[0]
+            if substantive_user_qs
+            else next(
+                (
+                    str(m.get("text") or "").strip()
+                    for m in reversed(messages)
+                    if m.get("role") == "user" and str(m.get("text") or "").strip()
+                ),
+                "",
+            )
         )
         eff_instruction = (
             instruction.strip()
@@ -129,8 +149,10 @@ class DraftingBundle(BaseModel):
             txt = str(m.get("text") or "").strip()
             at = m.get("at")
             gs = str(m.get("gate_status") or "").strip()
-            # R7-M1: Conversational chat replies (`gate_status == 'chat'`) are neither research results nor unverified warnings
+            # R7-M1: Conversational chat turns (`gate_status == 'chat'`) are neither research results nor memo materials
             if role != "user" and gs == "chat":
+                continue
+            if role == "user" and (idx - 1) in chat_user_indices:
                 continue
             if txt:
                 if role == "user":

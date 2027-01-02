@@ -393,6 +393,21 @@ def _build_source_digest(
         '### 引用可能な検証済み一次資料（citations には短い参照番号 `"S1"` 等または実URIを使用せよ）'
     ]
     web_ref_handles: list[str] = []
+    snippet_pool_used = 0
+    snippet_pool_cap = 9000
+    per_auth_snip = 480 if has_research_prose else 320
+
+    def _format_primary_line(h: str, uri: str, title: str, as_of_s: str, raw_snip: str) -> str:
+        nonlocal snippet_pool_used
+        clean_snip = " ".join((raw_snip or "").split())
+        if clean_snip and snippet_pool_used < snippet_pool_cap:
+            take = min(per_auth_snip, snippet_pool_cap - snippet_pool_used)
+            if take >= 60:
+                clipped = clean_snip[:take]
+                snippet_pool_used += len(clipped)
+                return f"- `[{h}]` | `{uri}` | {title}{as_of_s} | {clipped}"
+        return f"- `[{h}]` | `{uri}` | {title}{as_of_s}"
+
     for a in bundle.authorities:
         if a.uri in seen_u:
             continue
@@ -404,15 +419,12 @@ def _build_source_digest(
         if a.uri.startswith("web:") or str(a.source_type or "") == "web":
             web_ref_handles.append(f"- `[{h}]` `{a.uri}`")
         else:
-            if has_research_prose:
-                auth_lines.append(f"- `[{h}]` | `{a.uri}` | {a.title}{as_of_s}")
-            else:
-                snippet = (a.excerpt or a.full_text or "")[:160].replace("\n", " ")
-                if not snippet:
-                    doc = service.get_text(a.uri, context_window=0)
-                    if doc.get("found"):
-                        snippet = str(doc.get("full_text") or "")[:160].replace("\n", " ")
-                auth_lines.append(f"- `[{h}]` | `{a.uri}` | {a.title}{as_of_s} | {snippet}")
+            snippet = a.excerpt or a.full_text or ""
+            if not snippet:
+                doc = service.get_text(a.uri, context_window=0)
+                if doc.get("found"):
+                    snippet = str(doc.get("full_text") or "")
+            auth_lines.append(_format_primary_line(h, a.uri, a.title, as_of_s, snippet))
     for m in bundle.materials:
         for cand in extract_uri_candidates(m.text):
             if cand in seen_u:
@@ -426,11 +438,12 @@ def _build_source_digest(
                     h = _alloc_handle(cand)
                     if scheme == "web":
                         web_ref_handles.append(f"- `[{h}]` `{cand}`")
-                    elif has_research_prose:
-                        auth_lines.append(f"- `[{h}]` | `{cand}` | {doc.get('title', cand)}")
                     else:
-                        snip = str(doc.get("full_text") or "")[:160].replace("\n", " ")
-                        auth_lines.append(f"- `[{h}]` | `{cand}` | {doc.get('title', cand)} | {snip}")
+                        auth_lines.append(
+                            _format_primary_line(
+                                h, cand, str(doc.get("title") or cand), "", str(doc.get("full_text") or "")
+                            )
+                        )
     if len(auth_lines) > 1:
         priority_parts.append("\n".join(auth_lines))
     else:
@@ -491,11 +504,11 @@ def _build_untrusted_web_references(
         if a.uri in seen:
             continue
         seen.add(a.uri)
-        snip = (a.excerpt or a.full_text or "")[:200].replace("\n", " ")
+        snip = (a.excerpt or a.full_text or "")[:600].replace("\n", " ")
         if not snip:
             doc = service.get_text(a.uri, context_window=0)
             if doc.get("found"):
-                snip = str(doc.get("full_text") or "")[:200].replace("\n", " ")
+                snip = str(doc.get("full_text") or "")[:600].replace("\n", " ")
         as_of_s = f" ({a.as_of})" if a.as_of else ""
         h_prefix = f"`[{u2h[a.uri]}]` " if a.uri in u2h else ""
         lines.append(f"- {h_prefix}`{a.uri}` | {a.title}{as_of_s} | {snip}")
@@ -952,7 +965,7 @@ def build_writing_workflow(
                 "### 必須ルール\n"
                 "1. 標題は `title` / `to`（御中不要） / `from` / `date` を設定する。\n"
                 "2. `sections` は `1. -> (1) -> (i) -> (a)` の4階層（必要な深さまで）で構成し、各階層に分かりやすい小見出し（`heading`）を付ける（先頭に `1.` や `(1)` の番号文字は書かないこと。レンダラーが自動採番する）。**子項目（`subsections`）を立てる場合は必ず2項目以上**とし、`(2)` のない `(1)` や `(ii)` のない `(i)` のような単独子項目は絶対に作らないこと。\n"
-                "3. **章立て・見出し名は固定しないこと**：冒頭に結論・要旨（Conclusion First）を置くのを基本としつつ、それ以降の章構成や見出し文言（「要旨」「制度概要」「主な改正点」「論点別検討」「比較整理」「実務上の留意点」等）はテンプレート文字列を機械的に使い回さず、今回のテーマ・素材に最も自然で分かりやすい見出しと章数（3〜6章程度）を自律的に設計せよ。\n"
+                "3. **章立て・見出し名と記述の充実度**：冒頭に結論・要旨（Conclusion First）を置くのを基本としつつ、それ以降の章構成や見出し文言はテーマ・素材に最も自然な構成（3〜6章程度、必要に応じて `(1)(2)...` の小見出し・比較表を活用）を自律的に設計せよ。**「簡潔」とは冗長な前置きを省くことであり、法的な中身を削ることではない**。提供素材・一次資料（およびWeb参考資料）に含まれる主要論点、改正前後の対比、具体的な数値・閾値、例外・適用除外の各要件、手続変更及び実務上の留意点を省略せず、法務担当者・経営層がそのまま実務判断に使える十分な情報量で展開すること。\n"
                 '4. **引用文献・条文引用はすべて脚注へ（簡潔に）**：本文 `text` に生URIを羅列せず、`citations` 配列に参照番号（例：`["S1", "S2"]`、補足が要る場合のみ `{"uri": "S1", "note": "補足"}`）を格納せよ。同一箇条書きや同一節内で同じ資料を毎行繰り返す必要はなく、代表箇所に簡潔に紐付ければよい。\n'
                 "5. 素材にない前提・事実は捏造せず、本文には `[[要確認: ...]]` 等のプレースホルダー記号を残さず自然な日本語（「個別取引の適用可否は取引類型・保有割合等を確認して判断する必要がある」等）で表現したうえで、確認が必要な項目を `missing_fields` へ列挙せよ。\n"
                 "6. もし下の「前回の敵対的レビュー指摘（`writing:critic_feedback`）」がある場合は、全指摘を反映した完全な改訂版JSON全文を出力せよ。"
@@ -990,7 +1003,7 @@ def build_writing_workflow(
                 "```\n\n"
                 "### 重点チェック項目（重箱の隅は指摘しない）\n"
                 "1. 冒頭の結論・要旨と本文の各論点に論理矛盾や結論の飛びがないか。\n"
-                "2. 提供素材に含まれる重要な法令・監督指針・公式Q&A・パブコメ・判例・論点が抜け落ちていないか。\n"
+                "2. 提供素材・一次資料に含まれる重要な法令・監督指針・公式Q&A・パブコメ・判例・論点（新旧比較、具体的な数値基準、例外・適用除外要件、実務上の留意点等）が抜け落ちていないか、**極端に要約・省略しすぎてメモの内容がスカスカになっていないか**。\n"
                 "3. 根拠となる一次資料URIが `citations` に適切に紐付けられ、素材にない事実や条文を捏造していないか。\n"
                 "4. 見出し階層（`1 -> (1) -> (i) -> (a)`）と小見出しが実務的に読みやすく整理されているか、**単独子項目（`(2)` のない `(1)`、`(ii)` のない `(i)`、`(b)` のない `(a)`）がないか**（「御中」等の儀礼語や内部システム用語が混入していないか）。\n"
                 "- `critical` または `major` の問題が1件もなければ `approved: true` とせよ。"

@@ -18,6 +18,7 @@ class LlmConfig(BaseModel):
     temperature: float = 0.1
     max_tokens: int = 16384
     reasoning_effort: str | None = "low"
+    research_reasoning_effort: str | None = None
     allow_external_llm: bool = False
 
 

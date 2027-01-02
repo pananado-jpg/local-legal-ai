@@ -243,6 +243,7 @@ _PRIMARY_RETRIEVAL_TOOLS = frozenset(
     }
 )
 _SEARCH_RETRIEVAL_TOOLS = _PRIMARY_RETRIEVAL_TOOLS | frozenset({"web_legal_search", "web_fetch_page"})
+_DEEP_READ_TOOLS = frozenset({"pub_get_text", "pub_law_get_article", "pub_law_diff", "web_fetch_page"})
 
 
 def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 12, retry_bonus_calls: int = 5):
@@ -399,6 +400,14 @@ def _record_tool_evidence(
     if added_any:
         tool_context.state["research:seen_uris"] = seen[:500]
         tool_context.state["research:any_hits"] = True
+    if tool.name in _DEEP_READ_TOOLS and resp.get("found") and cand_uris:
+        deep_uris: list[str] = list(tool_context.state.get("research:deep_uris") or [])
+        deep_set = set(deep_uris)
+        for u in cand_uris:
+            if u not in deep_set:
+                deep_set.add(u)
+                deep_uris.append(u)
+        tool_context.state["research:deep_uris"] = deep_uris[:40]
     if cand_uris:
         tool_context.state["research:handle_to_uri"] = handle_to_uri
         tool_context.state["research:uri_to_handle"] = uri_to_handle

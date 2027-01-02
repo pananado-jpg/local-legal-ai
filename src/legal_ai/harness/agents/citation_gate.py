@@ -38,6 +38,37 @@ from legal_ai.mcp_gateway.uri import extract_uri_candidates, parse_unified_uri
 from legal_ai.schemas.research import ResearchPacket
 
 
+def _merge_deep_read_authorities(
+    service: PublicLegalService,
+    base_auths: list[dict[str, Any]],
+    deep_uris: list[str],
+    *,
+    limit: int = 12,
+) -> list[dict[str, Any]]:
+    """調査本文で明示引用された検証済み資料(base_auths)を最優先しつつ、
+    同一ターン内で実際に本文精読(pub_get_text/pub_law_get_article/pub_law_diff/web_fetch_page)まで
+    完了した追加資料を上限範囲内で ResearchPacket へ補完し、後続の起案エージェントへの素材ドロップを防ぐ。
+    """
+    out: list[dict[str, Any]] = list(base_auths)
+    if not deep_uris or len(out) >= limit:
+        return out
+    seen = {str(a.get("uri") or "") for a in out if a.get("uri")}
+    primary_deep = [u for u in deep_uris if isinstance(u, str) and not u.startswith("web:")]
+    web_deep = [u for u in deep_uris if isinstance(u, str) and u.startswith("web:")]
+    for u in primary_deep + web_deep:
+        if len(out) >= limit:
+            break
+        if u in seen:
+            continue
+        doc = service.get_text(u, context_window=0)
+        if doc.get("found"):
+            if not doc.get("uri"):
+                doc = {**doc, "uri": u}
+            out.append(doc)
+            seen.add(u)
+    return out
+
+
 class AnswerCitationGateAgent(BaseAgent):
     """関所1（Neuro-Symbolic 引用検証）：
     - `[S1]` 参照ハンドルを実URIへ決定論展開（15桁ID誤記を構造的に根絶）
@@ -81,6 +112,7 @@ class AnswerCitationGateAgent(BaseAgent):
         unavailable_sources: list[str] = list(ctx.session.state.get("research:unavailable_sources") or [])
         any_hits = bool(ctx.session.state.get("research:any_hits"))
         seen_uris: list[str] = list(ctx.session.state.get("research:seen_uris") or [])
+        deep_uris: list[str] = list(ctx.session.state.get("research:deep_uris") or [])
         hydrated_auths: list[dict[str, Any]] = list(ctx.session.state.get("evidence:hydrated_authorities") or [])
         allowed_map = {a["uri"]: a for a in hydrated_auths}
         seen_set = set(seen_uris) | set(allowed_map.keys())
@@ -294,11 +326,12 @@ class AnswerCitationGateAgent(BaseAgent):
 
         # 捏造エラーは無いが、外部API通信障害・DB未接続等で検証不能なURIがある場合は `verification_unavailable` と明示
         if not errors and network_errors:
+            pkt_auths = _merge_deep_read_authorities(self._service, verified_auths or hydrated_auths, deep_uris)
             pkt = _build_packet_dict(
                 query_summary=query_summary,
                 gate_status="verification_unavailable",
                 traces=traces,
-                authorities=verified_auths or hydrated_auths,
+                authorities=pkt_auths,
                 missing_or_uncertain=network_errors,
                 hydrated=False,
             )
@@ -333,11 +366,12 @@ class AnswerCitationGateAgent(BaseAgent):
             else:
                 gate_st = "no_hits"
                 msg = "該当資料なし（未確認引用なし）を確認しました。"
+            pkt_auths = _merge_deep_read_authorities(self._service, verified_auths or hydrated_auths, deep_uris)
             pkt = _build_packet_dict(
                 query_summary=query_summary,
                 gate_status=gate_st,
                 traces=traces,
-                authorities=verified_auths or hydrated_auths,
+                authorities=pkt_auths,
                 missing_or_uncertain=[]
                 if primary_auths
                 else (
@@ -384,13 +418,14 @@ class AnswerCitationGateAgent(BaseAgent):
         resolved_errs = prev_errs if (collapsed_retry and prev_errs) else all_errs
         label = "要確認" if attempt >= self._max_iterations else "追加確認・再執筆"
         msg = f"（{label} {attempt}/{self._max_iterations}）" + " / ".join(resolved_errs)
+        pkt_auths = _merge_deep_read_authorities(self._service, resolved_auths, deep_uris)
         pkt_fallback = _build_packet_dict(
             query_summary=query_summary,
             gate_status=status,
             traces=traces,
-            authorities=resolved_auths,
+            authorities=pkt_auths,
             missing_or_uncertain=resolved_errs,
-            hydrated=bool(resolved_auths),
+            hydrated=bool(pkt_auths),
         )
         delta: dict[str, Any] = {
             "gate:attempt": attempt,

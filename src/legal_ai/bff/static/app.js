@@ -1038,7 +1038,7 @@ async function consumeSessionSse(streamSessionId, fetchPromise, run, originalQue
           run.steps.clear();
           run.autoCollapsed = false;
           run.thinkElapsedSec = null;
-          run.startedAt = Date.now();
+          run.startedAt = performance.now();
         } else if (evName === "draft_ready" && payload) {
           if (isCurrent()) renderDraftViewer(payload);
         } else if (evName === "viewer_suggest" && payload.uri) {

@@ -533,3 +533,76 @@ def test_statute_extractor_no_hallucinated_law_or_flattened_item_and_citation_no
     _walk_json_citations_and_strings(doc, citation_refs=cites, all_strings=all_s, prose_strings=prose_s)
     assert any("第80条－Q2" in s for s in all_s)
     assert all("第80条－Q2" not in s for s in prose_s)
+
+
+def test_footnote_one_source_per_note_and_title_free_cross_reference(tmp_path: pathlib.Path) -> None:
+    """Verify 1-source-per-footnote and title-free 前掲注N formatting."""
+    from legal_ai.writing.registry import TemplateRegistry
+
+    reg = TemplateRegistry(REPO_ROOT / "templates")
+    tpl = reg.get("legal_memo")
+    render_fn = tpl.load_renderer()
+    out_docx = tmp_path / "clean_zenkei.docx"
+
+    doc = {
+        "title": "前掲注フォーマット確認",
+        "to": "関係者各位",
+        "from": "法務部",
+        "date": "2027年1月2日",
+        "sections": [
+            {
+                "heading": "第1章",
+                "paragraphs": [
+                    {
+                        "text": "初出で2件のソースを引用する。",
+                        "citations": [
+                            {"uri": "fsa_pc:P0000762#Q116, fsa_pc:P0000779#Q044"},
+                        ],
+                    }
+                ],
+            },
+            {
+                "heading": "第2章",
+                "paragraphs": [
+                    {
+                        "text": "2回目は補足なしで再引用する。",
+                        "citations": [{"uri": "fsa_pc:P0000762#Q116"}],
+                    },
+                    {
+                        "text": "3回目はピンポイント補足付きで再引用する。",
+                        "citations": [{"uri": "fsa_pc:P0000762#Q116", "note": "第123条第1項第21号の5"}],
+                    },
+                ],
+            },
+        ],
+    }
+
+    def _resolver(uri: str) -> dict[str, Any]:
+        if uri == "fsa_pc:P0000762#Q116":
+            return {
+                "found": True,
+                "source_type": "fsa_pc",
+                "title": "「金融商品取引業等に関する内閣府令の一部を改正する内閣府令」等（案）に対する意見募集の結果",
+                "as_of": "2015-12-11",
+                "page_ref": "p21",
+                "source_url": "https://www.fsa.go.jp/news/27/syouken/20151211-1/01.pdf#page=21",
+            }
+        return {
+            "found": True,
+            "source_type": "fsa_pc",
+            "title": "証拠金預託の閾値に関するパブコメ結果",
+            "as_of": "2016-03-31",
+            "page_ref": "p13",
+            "source_url": "https://www.fsa.go.jp/news/27/syouken/20160331/01.pdf#page=13",
+        }
+
+    res = render_fn(tpl.validate_json(doc), tpl.docx_template_path, out_docx, authority_resolver=_resolver)
+    fns = res["footnotes"]
+    # 2 comma-joined URIs split cleanly into 2 separate 1-source footnotes (#1 and #2), followed by #3 and #4
+    assert len(fns) == 4
+    assert fns[0]["uri"] == "fsa_pc:P0000762#Q116"
+    assert fns[1]["uri"] == "fsa_pc:P0000779#Q044"
+    assert fns[2]["citation_text"] == "前掲注1"
+    assert fns[3]["citation_text"] == "前掲注1（第123条第1項第21号の5）"
+    assert "内閣府令" not in fns[2]["citation_text"]
+    assert "内閣府令" not in fns[3]["citation_text"]

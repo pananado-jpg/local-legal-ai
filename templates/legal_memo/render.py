@@ -302,8 +302,12 @@ def _format_footnote_text(
     first_seen_uris: dict[str, tuple[int, str]] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Resolve a CitationRef into formal Japanese legal footnote text + structured metadata.
-    When `first_seen_uris` already holds `uri`, formats a concise cross-reference (`前掲注N（短縮名）`)
-    instead of repeating the full bibliographic entry and URL.
+
+    Strictly 1 source per footnote:
+      - First occurrence: full bibliographic citation + source URL.
+      - Subsequent occurrences (`uri in first_seen_uris`): concise `前掲注N` (or `前掲注N（補足）`
+        when a distinct pinpoint note exists), NEVER repeating the source title or URL so the reader
+        can immediately see how many distinct sources exist and where each original citation lives.
     """
     uri = (cite.uri or "").strip() or None
     meta: dict[str, Any] = {
@@ -320,8 +324,7 @@ def _format_footnote_text(
         # Suppress redundant boilerplate notes ("参考情報" etc.) and title-echo notes
         if note_clean and (note_clean in short_title or _REDUNDANT_WEB_NOTE_RE.match(note_clean)):
             note_clean = ""
-        ref_txt = f"前掲注{first_id}（{short_title}）"
-        body_fn = f"{ref_txt} {note_clean}".strip() if note_clean else ref_txt
+        body_fn = f"前掲注{first_id}（{note_clean}）" if note_clean else f"前掲注{first_id}"
         meta["citation_text"] = body_fn
         return body_fn, meta
 
@@ -555,8 +558,17 @@ def _render_paragraph_with_footnotes(
         md_parts.append(tail)
         prev_was_fn = False
 
-    # 2. Append explicit structured citations as page-bottom footnotes at paragraph end (M-3: preserve distinct pinpoint notes!)
-    for cite in mp.citations:
+    # 2. Append explicit structured citations as page-bottom footnotes at paragraph end (strictly 1 source per footnote)
+    expanded_cites: list[CitationRef] = []
+    for raw_cite in mp.citations:
+        if raw_cite.uri and re.search(r"[,、;；]", raw_cite.uri):
+            parts = [u.strip() for u in re.split(r"[,、;；]+", raw_cite.uri) if u.strip()]
+            for p_u in parts:
+                expanded_cites.append(CitationRef(uri=p_u, label=raw_cite.label, note=raw_cite.note))
+        else:
+            expanded_cites.append(raw_cite)
+
+    for cite in expanded_cites:
         if cite.uri:
             n_note = _norm_note(cite.note)
             key = (cite.uri, n_note)

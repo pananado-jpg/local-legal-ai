@@ -576,14 +576,17 @@ class CitationGateAgent(BaseAgent):
             status = "retry_needed"
             msg = f"[関所1 差し戻し (試行{attempt}/{self._max_iterations})] エラー: " + " / ".join(errors)
 
+        delta_legacy: dict[str, Any] = {
+            "gate:attempt": attempt,
+            "gate:errors": errors,
+            "gate:status": status,
+        }
+        if status == "retry_needed":
+            # R9-L5: Allow legacy DeepReader to re-fetch rejected URIs on retry
+            delta_legacy["research:called_sigs"] = []
+            delta_legacy["research:full_read_uris"] = []
         yield Event(
             author=self.name,
             content=types.Content(role="model", parts=[types.Part(text=msg)]),
-            actions=EventActions(
-                state_delta={
-                    "gate:attempt": attempt,
-                    "gate:errors": errors,
-                    "gate:status": status,
-                }
-            ),
+            actions=EventActions(state_delta=delta_legacy),
         )

@@ -21,12 +21,12 @@ import {
   persistActiveSessionPointer,
   getInitialSessionIdFromLocation,
   switchMobilePane,
-} from "./js/core.js?v=39";
+} from "./js/core.js?v=40";
 import {
   renderMarkdownWithCitations,
   renderMermaidDiagrams,
-} from "./js/markdown.js?v=39";
-import { openViewer } from "./js/viewer.js?v=39";
+} from "./js/markdown.js?v=40";
+import { openViewer } from "./js/viewer.js?v=40";
 import {
   buildHighlightTerms,
   renderFsaGlHitCardsHtml,
@@ -36,13 +36,13 @@ import {
   renderHanreiHitCardsHtml,
   renderLawCardsHtml,
   attachDirectSearchControls,
-} from "./js/direct_cards.js?v=39";
+} from "./js/direct_cards.js?v=40";
 import {
   openDraftModal,
   closeDraftModal,
   renderDraftViewer,
   submitSessionDraft as submitSessionDraftCore,
-} from "./js/writing.js?v=39";
+} from "./js/writing.js?v=40";
 
 function submitSessionDraft(e) {
   return submitSessionDraftCore(e, {
@@ -1121,11 +1121,12 @@ async function sendQuery(text) {
   if (state.creatingSession) return;
   if (state.activeSessionId && isSessionRunning(state.activeSessionId)) return;
 
-  // H-C & R8-H6: Capture mode, sort, and webSearch choice BEFORE any await so session switching mid-creation can never flip Web Search ON
+  // H-C, R8-H6 & R9-M4: Capture mode, sort, and user's webSearch preference BEFORE any await; never let direct-mode queries overwrite the session's ADK Web Search preference with false!
   const startGen = ++state.viewGen;
   const reqMode = state.mode;
   const reqSort = state.sort;
-  const reqWebSearch = Boolean(state.webSearch && state.webSearchSupported && reqMode === "adk");
+  const webPref = Boolean(state.webSearch);
+  const reqWebSearch = Boolean(webPref && state.webSearchSupported && reqMode === "adk");
   let streamSessionId = state.activeSessionId;
 
   if (!streamSessionId) {
@@ -1133,10 +1134,15 @@ async function sendQuery(text) {
     try {
       const rec = await createSession(q.slice(0, 28));
       streamSessionId = rec.session_id;
-      // Copy explicit __new__ preference onto the newly created session and clear __new__ for future drafts
-      state.sessionWebSearch[streamSessionId] = reqWebSearch;
-      delete state.sessionWebSearch[DRAFT_NEW_KEY];
-      saveWebSearchPrefs();
+      if (reqMode === "adk") {
+        state.sessionWebSearch[streamSessionId] = webPref;
+        delete state.sessionWebSearch[DRAFT_NEW_KEY];
+        saveWebSearchPrefs();
+      } else if (Object.prototype.hasOwnProperty.call(state.sessionWebSearch, DRAFT_NEW_KEY)) {
+        state.sessionWebSearch[streamSessionId] = Boolean(state.sessionWebSearch[DRAFT_NEW_KEY]);
+        delete state.sessionWebSearch[DRAFT_NEW_KEY];
+        saveWebSearchPrefs();
+      }
       if (state.viewGen === startGen) {
         state.activeSessionId = rec.session_id;
         state.activeUpdatedAt = rec.updated_at;
@@ -1180,8 +1186,8 @@ async function sendQuery(text) {
   }
   refreshSessions();
 
-  if (streamSessionId) {
-    state.sessionWebSearch[streamSessionId] = reqWebSearch;
+  if (streamSessionId && reqMode === "adk") {
+    state.sessionWebSearch[streamSessionId] = webPref;
     saveWebSearchPrefs();
   }
   const fetchPromise = apiFetch(`/api/sessions/${encodeURIComponent(streamSessionId)}/stream`, {

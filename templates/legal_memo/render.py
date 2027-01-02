@@ -282,6 +282,19 @@ def build_base_template_docx(output_path: pathlib.Path) -> None:
     doc.save(str(output_path))
 
 
+_WEB_TITLE_PDF_PREFIX_RE = re.compile(r"^(?:(?:\[PDF\]|\(PDF\)|【PDF】)\s*|PDF\s+)+", re.IGNORECASE)
+_REDUNDANT_WEB_NOTE_RE = re.compile(
+    r"^(?:(?:Web|ウェブ)?参考情報|参考資料|参考情報としてのみ参照|金融庁公表資料の参考情報|制度解説の参考情報|提出に関する参考情報)$"
+)
+
+
+def _clean_web_title(raw_title: str) -> str:
+    s = _strip_internal_ids(raw_title or "")
+    s = _WEB_TITLE_PDF_PREFIX_RE.sub("", s).strip()
+    s = re.sub(r"\s+", " ", s).strip()
+    return s or "Web資料"
+
+
 def _format_footnote_text(
     cite: CitationRef,
     authority_resolver: Callable[[str], dict[str, Any]] | None,
@@ -304,8 +317,8 @@ def _format_footnote_text(
         first_id, short_title = first_seen_uris[uri]
         meta["title"] = short_title
         note_clean = _strip_internal_ids(cite.note.strip()) if (cite.note and cite.note.strip()) else ""
-        # Avoid repeating the title itself as note
-        if note_clean and note_clean in short_title:
+        # Suppress redundant boilerplate notes ("参考情報" etc.) and title-echo notes
+        if note_clean and (note_clean in short_title or _REDUNDANT_WEB_NOTE_RE.match(note_clean)):
             note_clean = ""
         ref_txt = f"前掲注{first_id}（{short_title}）"
         body_fn = f"{ref_txt} {note_clean}".strip() if note_clean else ref_txt
@@ -367,11 +380,10 @@ def _format_footnote_text(
                 meta["title"] = label
                 parts.append(f"{label}{as_of}")
             elif src_type == "web":
-                tier_lbl = str(doc.get("tier_label") or "Web参考情報")
-                domain = str(doc.get("domain") or "").strip()
-                title = _strip_internal_ids(str(doc.get("title") or "")) or "Web記事"
-                dom_str = f"（{domain}）" if domain else ""
-                label = f"【{tier_lbl}】「{title}」{dom_str}"
+                # R9-M3: Put domain first so web provenance survives [:48] shortening in 前掲注 without ugly 【公的機関Web】 brackets
+                domain = str(doc.get("domain") or "").strip() or "外部Web"
+                title = _clean_web_title(str(doc.get("title") or ""))
+                label = f"{domain}「{title}」"
                 meta["title"] = label
                 parts.append(label)
             elif src_type == "hanrei":
@@ -393,7 +405,10 @@ def _format_footnote_text(
             parts.append(f"【未確認】{uri}")
 
     if cite.note and cite.note.strip():
-        parts.append(_strip_internal_ids(cite.note.strip()))
+        note_clean = _strip_internal_ids(cite.note.strip())
+        # R9-L2: Suppress boilerplate filler notes across all source types (not just web)
+        if note_clean and not _REDUNDANT_WEB_NOTE_RE.match(note_clean):
+            parts.append(note_clean)
 
     # Never print internal URI hashes in footnotes; source_url is rendered as a clickable OOXML hyperlink
     body_fn = " ".join(p for p in parts if p).strip()
@@ -492,7 +507,8 @@ def _render_paragraph_with_footnotes(
     prev_was_fn = False
 
     def _norm_note(note: str | None) -> str:
-        return " ".join((note or "").strip().split())
+        s = " ".join(_strip_internal_ids((note or "").strip()).split())
+        return "" if (not s or _REDUNDANT_WEB_NOTE_RE.match(s)) else s
 
     def _emit_fn(cite: CitationRef) -> int:
         nonlocal prev_was_fn

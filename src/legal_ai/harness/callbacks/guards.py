@@ -275,6 +275,7 @@ _PRIMARY_RETRIEVAL_TOOLS = frozenset(
 )
 _SEARCH_RETRIEVAL_TOOLS = _PRIMARY_RETRIEVAL_TOOLS | frozenset({"web_legal_search", "web_fetch_page"})
 _DEEP_READ_TOOLS = frozenset({"pub_get_text", "pub_law_get_article", "pub_law_diff", "web_fetch_page"})
+_DEDUP_ELIGIBLE_TOOLS = _SEARCH_RETRIEVAL_TOOLS | _DEEP_READ_TOOLS
 
 
 def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 12, retry_bonus_calls: int = 5):
@@ -321,15 +322,41 @@ def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 12, retry_b
                 "blocked": True,
                 "error": f"ツール呼び出し上限({effective_limit}回)に達しました。これまでに取得した一次資料のみで完全な回答レポートを執筆してください。",
             }
-        # Pure cache-dedup (R8-H4): check ONLY cleanly succeeded calls recorded in _after_tool
-        if args and tool.name in _SEARCH_RETRIEVAL_TOOLS:
+        # Pure cache-dedup (R8-H4 + R9-H1/H2/M1/L4): avoid wasting tool budget re-fetching already-shown full text; charge budget after 5 stubs
+        if args and tool.name in _DEDUP_ELIGIBLE_TOOLS:
             sig = _make_tool_sig(tool.name, args)
             called_sigs: list[str] = list(tool_context.state.get("research:called_sigs") or [])
-            if sig in called_sigs:
-                return {
-                    "already_fetched": True,
-                    "note": "同一条件で本ターン取得済みです。すでに取得済みの結果を参照して次の調査または執筆へ進んでください。",
-                }
+            is_dup = sig in called_sigs
+            dup_note = (
+                "同一条件で本ターン取得済みです。すでに取得済みの結果を参照して次の調査または執筆へ進んでください。"
+            )
+            if not is_dup and tool.name in ("pub_get_text", "web_fetch_page"):
+                raw_target = str(args.get("uri") or args.get("web_id") or "").strip()
+                norm_uri = (
+                    raw_target
+                    if ":" in raw_target
+                    else (f"web:{raw_target}" if tool.name == "web_fetch_page" and raw_target else "")
+                )
+                if tool.name == "pub_get_text":
+                    default_cw = 1 if norm_uri.startswith("hanrei:") else 0
+                    try:
+                        raw_cw = args.get("context_window")
+                        ctx_win = default_cw if (raw_cw is None or raw_cw == "") else int(raw_cw)
+                    except (TypeError, ValueError):
+                        ctx_win = 1
+                        args["context_window"] = 1
+                else:
+                    ctx_win = 0
+                full_read_uris: list[str] = list(tool_context.state.get("research:full_read_uris") or [])
+                if norm_uri and ctx_win == 0 and norm_uri in full_read_uris:
+                    is_dup = True
+                    dup_note = "このURIの本文は本ターンですでに全文取得済みです。未読の一次資料（施行令・府令・パブコメ・Q&A等）の確認または執筆へ進んでください。"
+            if is_dup:
+                stubs = int(tool_context.state.get("research:dup_stubs") or 0) + 1
+                tool_context.state["research:dup_stubs"] = stubs
+                if stubs > 5:
+                    tool_context.state["research:tool_calls"] = cur_cnt + 1
+                return {"already_fetched": True, "note": dup_note}
         tool_context.state["research:tool_calls"] = cur_cnt + 1
         return None
 
@@ -359,7 +386,7 @@ def _record_tool_evidence(
     # R8-H4: Record dedup signature ONLY after a clean successful execution (never cache network/blocked/warning failures!)
     if (
         args
-        and tool.name in _SEARCH_RETRIEVAL_TOOLS
+        and tool.name in _DEDUP_ELIGIBLE_TOOLS
         and not resp.get("blocked")
         and not resp.get("error_kind")
         and not resp.get("fetch_warning")
@@ -448,7 +475,13 @@ def _record_tool_evidence(
     if added_any:
         tool_context.state["research:seen_uris"] = seen[:500]
         tool_context.state["research:any_hits"] = True
-    if tool.name in _DEEP_READ_TOOLS and resp.get("found") and cand_uris:
+    if (
+        tool.name in _DEEP_READ_TOOLS
+        and resp.get("found")
+        and not resp.get("fetch_warning")
+        and resp.get("body_source") != "snippet_only"
+        and cand_uris
+    ):
         deep_uris: list[str] = list(tool_context.state.get("research:deep_uris") or [])
         deep_set = set(deep_uris)
         for u in cand_uris:
@@ -456,6 +489,19 @@ def _record_tool_evidence(
                 deep_set.add(u)
                 deep_uris.append(u)
         tool_context.state["research:deep_uris"] = deep_uris[:40]
+    # R9-H1 & H2: Record `full_read_uris` ONLY when the complete text was actually returned (excludes pub_law_diff unified-only, truncated, and snippet_only)
+    if (
+        tool.name in {"pub_get_text", "pub_law_get_article", "web_fetch_page"}
+        and resp.get("found")
+        and resp.get("uri")
+        and not resp.get("fetch_warning")
+        and not resp.get("truncated")
+        and resp.get("body_source") != "snippet_only"
+    ):
+        full_reads: list[str] = list(tool_context.state.get("research:full_read_uris") or [])
+        u_full = str(resp["uri"])
+        if u_full not in full_reads:
+            tool_context.state["research:full_read_uris"] = (full_reads + [u_full])[-40:]
     if cand_uris:
         tool_context.state["research:handle_to_uri"] = handle_to_uri
         tool_context.state["research:uri_to_handle"] = uri_to_handle

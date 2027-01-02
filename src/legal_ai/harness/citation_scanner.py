@@ -266,6 +266,8 @@ def _normalize_for_legal_scan(text: str) -> str:
         "",
         s,
     )
+    # R9-H4: Preserve a separator between branch articles and following captions ("第327条の2 社外取締役" -> "第327条の2、社外取締役") before stripping spaces
+    s = re.sub(r"(条(?:の[0-9〇○一二三四五六七八九十百千]+)+)[ \t\u3000]+(?=[^\sの0-9])", r"\1、", s)
     s = re.sub(r"[ \t\u3000]+", "", s)
     return s
 
@@ -391,6 +393,13 @@ def _strip_statute_clause_modifiers(raw_label: str) -> str:
     return re.sub(r"^[ぁ-ん]+", "", s).strip()
 
 
+_MINISTRY_ORD_PREFIX = r"(?:法?務|総務|財務|文部科学|厚生労働|農林水産|経済産業|国土交通|環境|防衛|主務|外務)"
+# R9-H3: Require a grammatical boundary (start or hiragana particle like その他の/所定の/に) before generic delegation nouns so fabricated laws like 架空金融統制政令 / ドイツ政令 / 架空金融関係規則 are NEVER exempted
+_DELEGATION_PHRASE_RE = re.compile(
+    rf"(?:^|[ぁ-ん])(?:(?:関係|該当|当該)?(?:政令|内閣府令|府令|省令|規則|命令)|{_MINISTRY_ORD_PREFIX}省令|(?:公正取引|国家公安|個人情報保護)委員会規則)$|^年法律$"
+)
+
+
 def _extract_law_mentions_in_span(
     service: PublicLegalService, span_text: str
 ) -> list[tuple[int, dict[str, Any] | None, str]]:
@@ -407,9 +416,11 @@ def _extract_law_mentions_in_span(
             # 境界分割した末尾の候補語が未登録法令名（例: 架空金融統制法 / デジタル資産管理法施行規則 / ドイツ民法）か判定
             parts = re.split(r"[はがをにでとやもへ、。・「」『』（）\(\)\[\]\|/,:;\s]", raw)
             cand = _strip_statute_clause_modifiers(parts[-1] if parts else raw)
+            is_delegation = bool(_DELEGATION_PHRASE_RE.search(cand))
             if (
                 cand
                 and len(cand) >= 3
+                and not is_delegation
                 and cand not in _LAW_PRONOUNS
                 and not _SUBORDINATE_PRONOUN_RE.search(cand)
                 and not cand.endswith(_NON_STATUTE_SUFFIXES)

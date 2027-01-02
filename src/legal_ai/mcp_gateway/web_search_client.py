@@ -222,6 +222,23 @@ def _extract_html_text(raw_bytes: bytes, content_type: str = "") -> str:
     return extracted
 
 
+_PDF_TITLE_PREFIX_RE = re.compile(r"^(?:(?:\[PDF\]|\(PDF\)|【PDF】)\s*|PDF\s+)+", re.IGNORECASE)
+
+
+def _clean_fetched_pdf_title(existing_title: str, extracted_text: str) -> str:
+    """R9-M2 & L-3: Strip only bracketed [PDF] or 'PDF ' prefix (never 'PDFによる...'), and accept a PDF line ONLY if it extends the truncated title stem."""
+    cur = _PDF_TITLE_PREFIX_RE.sub("", (existing_title or "").strip()).strip()
+    cur = re.sub(r"\s+", " ", cur)
+    if cur.endswith(("...", "…", "..")) and extracted_text:
+        stem = cur.rstrip(".… ").strip()
+        if len(stem) >= 6:
+            for raw_line in extracted_text.splitlines()[:12]:
+                line = re.sub(r"\s+", " ", raw_line).strip(" ・|-―—\u3000")
+                if len(stem) <= len(line) <= 90 and line.startswith(stem):
+                    return line
+    return cur or existing_title or ""
+
+
 def _extract_pdf_bytes(raw_bytes: bytes, max_pages: int = 8, max_chars: int = 6000) -> str:
     if not raw_bytes.startswith(b"%PDF"):
         return ""
@@ -319,6 +336,8 @@ class WebSearchClient:
             cols = {str(r[1]) for r in con.execute("PRAGMA table_info(web_item)").fetchall()}
             if "body_fetched_at" not in cols:
                 con.execute("ALTER TABLE web_item ADD COLUMN body_fetched_at TEXT")
+            if "final_url" not in cols:
+                con.execute("ALTER TABLE web_item ADD COLUMN final_url TEXT")
 
     def probe_online(self, timeout: float = 1.0) -> bool:
         if not self.enabled:
@@ -660,20 +679,27 @@ class WebSearchClient:
             if not extracted:
                 fetch_warning = "html_extract_empty"
 
+        cleaned_title = (
+            _clean_fetched_pdf_title(str(row["title"] or ""), extracted)
+            if (is_pdf and extracted)
+            else str(row["title"] or "")
+        )
         now_iso = dt.datetime.now(dt.UTC).isoformat()
         try:
             with self._connect() as con:
                 if extracted:
+                    # R9-M5: Keep `url` as original identity key and store redirected destination in `final_url` so redirected pages never vanish from later searches
                     con.execute(
                         """
                         UPDATE web_item
-                        SET url = ?, domain = ?, source_tier = ?, tier_label = ?,
+                        SET final_url = ?, domain = ?, title = ?, source_tier = ?, tier_label = ?,
                             body_text = ?, body_source = ?, body_fetched_at = ?, fetched_at = ?
                         WHERE web_id = ?
                         """,
                         (
                             final_url,
                             final_domain,
+                            cleaned_title,
                             final_tier,
                             final_tier_label,
                             extracted,
@@ -683,11 +709,11 @@ class WebSearchClient:
                             wid,
                         ),
                     )
-                elif final_domain != orig_domain:
+                elif final_domain != orig_domain or final_url != str(row["url"] or ""):
                     con.execute(
                         """
                         UPDATE web_item
-                        SET url = ?, domain = ?, source_tier = ?, tier_label = ?, fetched_at = ?
+                        SET final_url = ?, domain = ?, source_tier = ?, tier_label = ?, fetched_at = ?
                         WHERE web_id = ?
                         """,
                         (
@@ -724,14 +750,15 @@ class WebSearchClient:
             }
         body = (r["body_text"] or "").strip()
         snip = (r["snippet"] or "").strip()
-        parts = [f"【{r['tier_label']}】{r['title']} ({r['domain']})"]
+        parts = [f"{r['title']} ({r['domain']})"]
         if r["published_date"]:
             parts.append(f"公表日: {r['published_date']}")
         if body:
             parts.append(f"【本文抜粋】\n{body}")
         elif snip:
             parts.append(f"【検索スニペット】\n{snip}")
-        parts.append(f"URL: {r['url']}")
+        eff_url = (r["final_url"] if "final_url" in r.keys() and r["final_url"] else None) or r["url"]
+        parts.append(f"URL: {eff_url}")
         return {
             "found": True,
             "uri": f"web:{r['web_id']}",
@@ -745,6 +772,6 @@ class WebSearchClient:
             "snippet": snip,
             "body_text": body,
             "body_source": r["body_source"],
-            "source_url": safe_external_url(r["url"]),
+            "source_url": safe_external_url(eff_url),
             "full_text": "\n\n".join(parts),
         }

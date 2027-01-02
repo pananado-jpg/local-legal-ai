@@ -898,6 +898,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                                 # Auto-upgrade sidebar title when a session started with a chat greeting ("おはよう。"/"こんにちは。") and now has its first substantive research query
                                 if (
                                     prior_messages
+                                    and any(str(m.get("gate_status") or "") == "chat" for m in prior_messages)
                                     and all(
                                         (m.get("role") == "user") or (str(m.get("gate_status") or "") == "chat")
                                         for m in prior_messages

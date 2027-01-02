@@ -1,7 +1,7 @@
 /* Legal Memorandum (.docx) drafting modal, template loader, and preview viewer */
-import { state, $, ico, escapeHtml, safeExternalUrl, apiFetch, showToast, switchMobilePane } from "./core.js?v=39";
-import { renderMarkdownWithCitations } from "./markdown.js?v=39";
-import { openViewer } from "./viewer.js?v=39";
+import { state, $, ico, escapeHtml, safeExternalUrl, apiFetch, showToast, switchMobilePane } from "./core.js?v=40";
+import { renderMarkdownWithCitations } from "./markdown.js?v=40";
+import { openViewer } from "./viewer.js?v=40";
 
 export function openDraftModal() {
   if (!state.activeSessionId) {

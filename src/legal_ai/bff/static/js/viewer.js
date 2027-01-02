@@ -1,5 +1,5 @@
 /* Right-pane Evidence Viewer across all 7 primary & reference legal sources */
-import { state, $, GL_ROLE_LABELS, ico, escapeHtml, safeExternalUrl, apiFetch, switchMobilePane } from "./core.js?v=39";
+import { state, $, GL_ROLE_LABELS, ico, escapeHtml, safeExternalUrl, apiFetch, switchMobilePane } from "./core.js?v=40";
 
 export async function openViewer(uri) {
   if (!uri) return;

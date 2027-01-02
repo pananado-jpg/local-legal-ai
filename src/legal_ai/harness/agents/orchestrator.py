@@ -419,16 +419,12 @@ def build_orchestrator(
         allowed = {"domain/research/fsa_regulation", "domain/research/civil_precedent"}
         chosen = domain_skill if domain_skill in allowed else "domain/research/fsa_regulation"
         if tool_context is not None:
+            from legal_ai.harness.agents.research_pipeline import make_turn_reset_state
+
             tool_context.state["active_domain_skill"] = chosen
             tool_context.state["matter_id"] = matter_id
-            tool_context.state["research:tool_calls"] = 0
-            tool_context.state["research:used_tools"] = False
-            tool_context.state["research:seen_uris"] = []
-            tool_context.state["research:any_hits"] = False
-            tool_context.state["research:search_traces"] = []
-            tool_context.state["gate:attempt"] = 0
-            tool_context.state["gate:errors"] = []
-            tool_context.state["gate:status"] = "pending"
+            for k, v in make_turn_reset_state().items():
+                tool_context.state[k] = v
         return {"active_domain_skill": chosen, "matter_id": matter_id}
 
     def get_verified_research_packet(

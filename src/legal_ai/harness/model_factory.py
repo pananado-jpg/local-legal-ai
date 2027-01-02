@@ -111,9 +111,9 @@ def build_model(
     from google.adk.models.lite_llm import LiteLlm
 
     extra_kwargs: dict[str, Any] = {}
-    eff_reasoning = reasoning_effort if reasoning_effort is not None else cfg.llm.reasoning_effort
-    if eff_reasoning and cfg.llm.provider == "openai":
-        extra_kwargs["reasoning_effort"] = eff_reasoning
+    eff_reasoning = cfg.llm.reasoning_effort if reasoning_effort is None else reasoning_effort
+    if eff_reasoning and str(eff_reasoning).strip() and cfg.llm.provider == "openai":
+        extra_kwargs["reasoning_effort"] = str(eff_reasoning).strip()
 
     return LiteLlm(
         model=model_name,

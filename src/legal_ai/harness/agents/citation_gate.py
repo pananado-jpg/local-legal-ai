@@ -38,35 +38,55 @@ from legal_ai.mcp_gateway.uri import extract_uri_candidates, parse_unified_uri
 from legal_ai.schemas.research import ResearchPacket
 
 
-def _merge_deep_read_authorities(
+def _build_authority_dict(doc: dict[str, Any], uri: str) -> dict[str, Any]:
+    """H-3: Single canonical authority-dict builder for cited and supplementary items (never mislabels web as DB-verified)."""
+    st = str(doc.get("source_type") or (uri.split(":", 1)[0] if ":" in uri else "law"))
+    full_txt = str(doc.get("full_text") or "")
+    return {
+        "uri": str(doc.get("uri") or uri),
+        "source_type": st,
+        "title": str(doc.get("title") or uri),
+        "court_name": doc.get("court_name"),
+        "as_of": doc.get("as_of"),
+        "law_revision_id": doc.get("law_revision_id"),
+        "page_ref": doc.get("page_ref"),
+        "excerpt": full_txt[:140],
+        "full_text": full_txt,
+        "statute_refs": [] if st == "web" else (doc.get("statute_refs") or []),
+        "relevance": ("Web参考情報（外部サイト・一次資料外）" if st == "web" else "実DBで実在確認・原文添付済"),
+    }
+
+
+def _collect_supplementary_authorities(
     service: PublicLegalService,
-    base_auths: list[dict[str, Any]],
+    cited_auths: list[dict[str, Any]],
     deep_uris: list[str],
     *,
     limit: int = 12,
 ) -> list[dict[str, Any]]:
-    """調査本文で明示引用された検証済み資料(base_auths)を最優先しつつ、
-    同一ターン内で実際に本文精読(pub_get_text/pub_law_get_article/pub_law_diff/web_fetch_page)まで
-    完了した追加資料を上限範囲内で ResearchPacket へ補完し、後続の起案エージェントへの素材ドロップを防ぐ。
+    """H-2 & M-2: 同一ターン内で精読完了した未引用資料を `supplementary_authorities` として別枠収集する。
+    `authorities`・引用件数・`has_primary`・`hydrated` には絶対に混入させず、個別取得エラーも安全にスキップする。
     """
-    out: list[dict[str, Any]] = list(base_auths)
-    if not deep_uris or len(out) >= limit:
-        return out
-    seen = {str(a.get("uri") or "") for a in out if a.get("uri")}
+    remaining = limit - len(cited_auths)
+    if not deep_uris or remaining <= 0:
+        return []
+    seen = {str(a.get("uri") or "") for a in cited_auths if a.get("uri")}
     primary_deep = [u for u in deep_uris if isinstance(u, str) and not u.startswith("web:")]
     web_deep = [u for u in deep_uris if isinstance(u, str) and u.startswith("web:")]
+    supp: list[dict[str, Any]] = []
     for u in primary_deep + web_deep:
-        if len(out) >= limit:
+        if len(supp) >= remaining:
             break
         if u in seen:
             continue
-        doc = service.get_text(u, context_window=0)
-        if doc.get("found"):
-            if not doc.get("uri"):
-                doc = {**doc, "uri": u}
-            out.append(doc)
+        try:
+            doc = service.get_text(u, context_window=0)
+        except Exception:
+            continue
+        if isinstance(doc, dict) and doc.get("found"):
+            supp.append(_build_authority_dict(doc, u))
             seen.add(u)
-    return out
+    return supp
 
 
 class AnswerCitationGateAgent(BaseAgent):
@@ -215,24 +235,7 @@ class AnswerCitationGateAgent(BaseAgent):
                 continue
             doc = await asyncio.to_thread(self._service.get_text, uri, 1)
             if doc.get("found"):
-                st = doc.get("source_type", uri.split(":", 1)[0])
-                verified_auths.append(
-                    {
-                        "uri": doc.get("uri", uri),
-                        "source_type": st,
-                        "title": doc.get("title", uri),
-                        "court_name": doc.get("court_name"),
-                        "as_of": doc.get("as_of"),
-                        "law_revision_id": doc.get("law_revision_id"),
-                        "page_ref": doc.get("page_ref"),
-                        "excerpt": (doc.get("full_text") or "")[:140],
-                        "full_text": doc.get("full_text") or "",
-                        "statute_refs": [] if st == "web" else (doc.get("statute_refs") or []),
-                        "relevance": (
-                            "Web参考情報（外部サイト・一次資料外）" if st == "web" else "実DBで実在確認・原文添付済"
-                        ),
-                    }
-                )
+                verified_auths.append(_build_authority_dict(doc, uri))
             elif doc.get("error_kind") in ("network", "offline", "db_unavailable"):
                 network_errors.append(
                     f"検証不能（ソース未接続/通信エラー）: `{uri}` ({doc.get('error', doc.get('error_kind'))})"
@@ -326,12 +329,16 @@ class AnswerCitationGateAgent(BaseAgent):
 
         # 捏造エラーは無いが、外部API通信障害・DB未接続等で検証不能なURIがある場合は `verification_unavailable` と明示
         if not errors and network_errors:
-            pkt_auths = _merge_deep_read_authorities(self._service, verified_auths or hydrated_auths, deep_uris)
+            base_auths = verified_auths or hydrated_auths
+            supp_auths = await asyncio.to_thread(
+                _collect_supplementary_authorities, self._service, base_auths, deep_uris
+            )
             pkt = _build_packet_dict(
                 query_summary=query_summary,
                 gate_status="verification_unavailable",
                 traces=traces,
-                authorities=pkt_auths,
+                authorities=base_auths,
+                supplementary_authorities=supp_auths,
                 missing_or_uncertain=network_errors,
                 hydrated=False,
             )
@@ -366,12 +373,16 @@ class AnswerCitationGateAgent(BaseAgent):
             else:
                 gate_st = "no_hits"
                 msg = "該当資料なし（未確認引用なし）を確認しました。"
-            pkt_auths = _merge_deep_read_authorities(self._service, verified_auths or hydrated_auths, deep_uris)
+            base_auths = verified_auths or hydrated_auths
+            supp_auths = await asyncio.to_thread(
+                _collect_supplementary_authorities, self._service, base_auths, deep_uris
+            )
             pkt = _build_packet_dict(
                 query_summary=query_summary,
                 gate_status=gate_st,
                 traces=traces,
-                authorities=pkt_auths,
+                authorities=base_auths,
+                supplementary_authorities=supp_auths,
                 missing_or_uncertain=[]
                 if primary_auths
                 else (
@@ -418,14 +429,17 @@ class AnswerCitationGateAgent(BaseAgent):
         resolved_errs = prev_errs if (collapsed_retry and prev_errs) else all_errs
         label = "要確認" if attempt >= self._max_iterations else "追加確認・再執筆"
         msg = f"（{label} {attempt}/{self._max_iterations}）" + " / ".join(resolved_errs)
-        pkt_auths = _merge_deep_read_authorities(self._service, resolved_auths, deep_uris)
+        supp_auths = await asyncio.to_thread(
+            _collect_supplementary_authorities, self._service, resolved_auths, deep_uris
+        )
         pkt_fallback = _build_packet_dict(
             query_summary=query_summary,
             gate_status=status,
             traces=traces,
-            authorities=pkt_auths,
+            authorities=resolved_auths,
+            supplementary_authorities=supp_auths,
             missing_or_uncertain=resolved_errs,
-            hydrated=bool(pkt_auths),
+            hydrated=bool(resolved_auths),
         )
         delta: dict[str, Any] = {
             "gate:attempt": attempt,

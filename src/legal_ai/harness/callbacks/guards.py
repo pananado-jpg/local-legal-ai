@@ -141,17 +141,42 @@ _SEARCH_LIST_TOOLS = frozenset(
 )
 
 
-def _fold_stale_search_responses(contents: list[types.Content]) -> None:
-    """Context hygiene for local LLMs (zero behavioral rules):
-    Compact search-hit lists from earlier tool rounds into 1-line `{ref, uri, title}` summaries
-    while preserving the latest tool turn AND all deep-read full texts (`pub_get_text`,
-    `pub_law_get_article`, `pub_law_diff`, `web_fetch_page`) verbatim.
+def _is_substantive_tool_part(p: types.Part) -> bool:
+    """H-5: Exclude stubs (already_fetched/blocked/disabled) and exempt meta tools when finding the latest round."""
+    fr = getattr(p, "function_response", None)
+    if fr is None:
+        return False
+    if fr.name in _EXEMPT_META_TOOLS:
+        return False
+    resp = fr.response
+    if isinstance(resp, dict) and (resp.get("already_fetched") or resp.get("blocked") or resp.get("disabled")):
+        return False
+    return True
+
+
+def _fold_stale_search_responses(contents: list[types.Content], *, min_total_chars: int = 6000) -> None:
+    """Context hygiene for local LLMs (H-5 safe):
+    Compact search-hit lists from earlier substantive tool rounds into concise summaries
+    (preserving ref, uri, title, date/as_of, and a compact 120-char snippet) ONLY when total
+    tool content exceeds `min_total_chars`, while ignoring stub/blocked/meta responses and
+    preserving the latest substantive tool turn AND all deep-read full texts verbatim.
     """
     last_fr_idx = -1
+    total_tool_chars = 0
     for idx, c in enumerate(contents):
-        if c.parts and any(getattr(p, "function_response", None) for p in c.parts):
+        if not c.parts:
+            continue
+        has_substantive = False
+        for p in c.parts:
+            fr = getattr(p, "function_response", None)
+            if fr is not None:
+                if isinstance(fr.response, dict):
+                    total_tool_chars += len(json.dumps(fr.response, ensure_ascii=False))
+                if _is_substantive_tool_part(p):
+                    has_substantive = True
+        if has_substantive:
             last_fr_idx = idx
-    if last_fr_idx <= 0:
+    if last_fr_idx <= 0 or total_tool_chars < min_total_chars:
         return
 
     for idx in range(last_fr_idx):
@@ -168,20 +193,26 @@ def _fold_stale_search_responses(contents: list[types.Content]) -> None:
                 and isinstance(fr.response, dict)
                 and isinstance(fr.response.get("items"), list)
                 and len(fr.response["items"]) >= 2
+                and not fr.response.get("folded")
             ):
-                compact_items = [
-                    {
-                        k: v
-                        for k, v in (
-                            ("ref", it.get("ref")),
-                            ("uri", it.get("uri")),
-                            ("title", str(it.get("title") or "")[:64]),
-                        )
-                        if v
-                    }
-                    for it in fr.response["items"]
-                    if isinstance(it, dict)
-                ]
+                compact_items = []
+                for it in fr.response["items"]:
+                    if not isinstance(it, dict):
+                        continue
+                    ci: dict[str, Any] = {}
+                    if it.get("ref"):
+                        ci["ref"] = it["ref"]
+                    if it.get("uri"):
+                        ci["uri"] = it["uri"]
+                    if it.get("title"):
+                        ci["title"] = str(it["title"])[:80]
+                    for dk in ("as_of", "published_date", "date"):
+                        if it.get(dk):
+                            ci[dk] = it[dk]
+                    raw_snip = str(it.get("snippet") or it.get("excerpt") or "").strip()
+                    if raw_snip:
+                        ci["snippet"] = raw_snip[:120]
+                    compact_items.append(ci)
                 compact_resp = {
                     "folded": True,
                     "total": fr.response.get("total", len(compact_items)),
@@ -290,24 +321,26 @@ def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 12, retry_b
                 "blocked": True,
                 "error": f"ツール呼び出し上限({effective_limit}回)に達しました。これまでに取得した一次資料のみで完全な回答レポートを執筆してください。",
             }
-        # Pure cache-dedup: avoid re-executing identical parameterized retrieval calls in the same turn (saves tool budget & KV tokens)
+        # Pure cache-dedup (R8-H4): check ONLY cleanly succeeded calls recorded in _after_tool
         if args and tool.name in _SEARCH_RETRIEVAL_TOOLS:
-            try:
-                sig = f"{tool.name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
-            except TypeError:
-                sig = f"{tool.name}:{args!r}"
+            sig = _make_tool_sig(tool.name, args)
             called_sigs: list[str] = list(tool_context.state.get("research:called_sigs") or [])
             if sig in called_sigs:
                 return {
                     "already_fetched": True,
                     "note": "同一条件で本ターン取得済みです。すでに取得済みの結果を参照して次の調査または執筆へ進んでください。",
                 }
-            called_sigs.append(sig)
-            tool_context.state["research:called_sigs"] = called_sigs[-60:]
         tool_context.state["research:tool_calls"] = cur_cnt + 1
         return None
 
     return _before_tool
+
+
+def _make_tool_sig(tool_name: str, args: dict[str, Any]) -> str:
+    try:
+        return f"{tool_name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+    except TypeError:
+        return f"{tool_name}:{args!r}"
 
 
 def _record_tool_evidence(
@@ -319,9 +352,24 @@ def _record_tool_evidence(
     """関所1がツール経由で実在URI・ヒット有無・短い参照ハンドル([S1],[S2]...)を判定できるよう session.state へ決定論的に記録する。"""
     if not isinstance(resp, dict):
         return None
-    # H4: Disabled/off-toggle responses must never affect search_executed, unavailable_sources, or search_traces
-    if resp.get("disabled") is True:
+    # H4 & R8-H4: Disabled/off-toggle and already_fetched stub responses must never affect search_executed, unavailable_sources, or traces
+    if resp.get("disabled") is True or resp.get("already_fetched") is True:
         return None
+
+    # R8-H4: Record dedup signature ONLY after a clean successful execution (never cache network/blocked/warning failures!)
+    if (
+        args
+        and tool.name in _SEARCH_RETRIEVAL_TOOLS
+        and not resp.get("blocked")
+        and not resp.get("error_kind")
+        and not resp.get("fetch_warning")
+        and resp.get("available") is not False
+    ):
+        sig = _make_tool_sig(tool.name, args)
+        called_sigs: list[str] = list(tool_context.state.get("research:called_sigs") or [])
+        if sig not in called_sigs:
+            called_sigs.append(sig)
+            tool_context.state["research:called_sigs"] = called_sigs[-60:]
 
     seen: list[str] = list(tool_context.state.get("research:seen_uris") or [])
     seen_set = set(seen)

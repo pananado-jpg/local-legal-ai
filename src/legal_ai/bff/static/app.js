@@ -1,6 +1,7 @@
 /* Antigravity-style 3-Pane Legal Workbench Frontend (Browser-Native ES Modules, Zero CDN) */
 import {
   state,
+  saveWebSearchPrefs,
   DRAFT_NEW_KEY,
   STORAGE_THEME,
   STORAGE_MODE,
@@ -20,12 +21,12 @@ import {
   persistActiveSessionPointer,
   getInitialSessionIdFromLocation,
   switchMobilePane,
-} from "./js/core.js?v=38";
+} from "./js/core.js?v=39";
 import {
   renderMarkdownWithCitations,
   renderMermaidDiagrams,
-} from "./js/markdown.js?v=38";
-import { openViewer } from "./js/viewer.js?v=38";
+} from "./js/markdown.js?v=39";
+import { openViewer } from "./js/viewer.js?v=39";
 import {
   buildHighlightTerms,
   renderFsaGlHitCardsHtml,
@@ -35,13 +36,13 @@ import {
   renderHanreiHitCardsHtml,
   renderLawCardsHtml,
   attachDirectSearchControls,
-} from "./js/direct_cards.js?v=38";
+} from "./js/direct_cards.js?v=39";
 import {
   openDraftModal,
   closeDraftModal,
   renderDraftViewer,
   submitSessionDraft as submitSessionDraftCore,
-} from "./js/writing.js?v=38";
+} from "./js/writing.js?v=39";
 
 function submitSessionDraft(e) {
   return submitSessionDraftCore(e, {
@@ -72,7 +73,13 @@ async function fetchStatus() {
   const webSearch = data.sources.web_search || { enabled: false, available: false };
   const hanrei = data.sources.hanrei;
   state.webSearchSupported = Boolean(webSearch.enabled);
-  syncWebSearchForSession(state.activeSessionId);
+  // R8-H6: Only disable toggle if server lacks support; never overwrite user's explicit OFF choice in __new__ or active session
+  if (!state.webSearchSupported) {
+    state.webSearch = false;
+    updateWebSearchToggleUi();
+  } else {
+    syncWebSearchForSession(state.activeSessionId);
+  }
   const egov = data.sources.egov;
   const llm = data.llm || {};
 
@@ -254,17 +261,18 @@ function updateWebSearchToggleUi() {
 
 function setWebSearch(enabled, opts = {}) {
   const { sid = state.activeSessionId } = opts;
+  const key = sid || DRAFT_NEW_KEY;
   state.webSearch = Boolean(enabled);
-  if (sid) {
-    state.sessionWebSearch[sid] = state.webSearch;
-  }
+  state.sessionWebSearch[key] = state.webSearch;
+  saveWebSearchPrefs();
   updateWebSearchToggleUi();
 }
 
 function syncWebSearchForSession(sid) {
-  // Default to ON when server Web Search is enabled, while preserving explicit per-session OFF/ON choices
-  if (sid && Object.prototype.hasOwnProperty.call(state.sessionWebSearch, sid)) {
-    state.webSearch = Boolean(state.sessionWebSearch[sid]);
+  // R8-H6: Persist explicit OFF/ON choices for both existing sessions and pending "__new__" chats across reloads & status checks
+  const key = sid || DRAFT_NEW_KEY;
+  if (Object.prototype.hasOwnProperty.call(state.sessionWebSearch, key)) {
+    state.webSearch = Boolean(state.webSearchSupported && state.sessionWebSearch[key]);
   } else {
     state.webSearch = Boolean(state.webSearchSupported);
   }
@@ -1113,10 +1121,11 @@ async function sendQuery(text) {
   if (state.creatingSession) return;
   if (state.activeSessionId && isSessionRunning(state.activeSessionId)) return;
 
-  // H-C: 送信開始時に viewGen を進め、進行中の silent 再読込や新規作成中のセッション切替との混線を物理防止
+  // H-C & R8-H6: Capture mode, sort, and webSearch choice BEFORE any await so session switching mid-creation can never flip Web Search ON
   const startGen = ++state.viewGen;
   const reqMode = state.mode;
   const reqSort = state.sort;
+  const reqWebSearch = Boolean(state.webSearch && state.webSearchSupported && reqMode === "adk");
   let streamSessionId = state.activeSessionId;
 
   if (!streamSessionId) {
@@ -1124,6 +1133,10 @@ async function sendQuery(text) {
     try {
       const rec = await createSession(q.slice(0, 28));
       streamSessionId = rec.session_id;
+      // Copy explicit __new__ preference onto the newly created session and clear __new__ for future drafts
+      state.sessionWebSearch[streamSessionId] = reqWebSearch;
+      delete state.sessionWebSearch[DRAFT_NEW_KEY];
+      saveWebSearchPrefs();
       if (state.viewGen === startGen) {
         state.activeSessionId = rec.session_id;
         state.activeUpdatedAt = rec.updated_at;
@@ -1167,9 +1180,9 @@ async function sendQuery(text) {
   }
   refreshSessions();
 
-  const reqWebSearch = Boolean(state.webSearch && state.webSearchSupported && reqMode === "adk");
   if (streamSessionId) {
     state.sessionWebSearch[streamSessionId] = reqWebSearch;
+    saveWebSearchPrefs();
   }
   const fetchPromise = apiFetch(`/api/sessions/${encodeURIComponent(streamSessionId)}/stream`, {
     method: "POST",

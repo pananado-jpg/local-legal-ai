@@ -501,9 +501,10 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
             elif event == "answer_reset":
                 job_state["answer_text"] = ""
             elif event == "assistant_message":
-                # R7-L6: Clear live streaming buffers once a finalized message is committed (avoids duplicate replay on reconnect during chained write)
+                # R7-L6: Clear live streaming buffers and steps once a finalized message is committed (avoids stale replay on reconnect during chained write)
                 job_state["answer_text"] = ""
                 job_state["thought_text"] = ""
+                job_state["steps"].clear()
             packed = _pack(event, payload)
             for sub_q in list(job_state["subscribers"]):
                 await sub_q.put(packed)
@@ -515,11 +516,22 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                     source_messages: list[dict[str, Any]],
                 ) -> AgentResult:
                     writer_app, eff_llm = await _get_writer_app(use_llm=True)
+                    # R8-L3: Let DraftingBundle derive title from the substantive query instead of a greeting session title like "おはよう。"
+                    chat_user_prefix = (
+                        str(source_messages[0].get("text") or "").strip()[:32]
+                        if (
+                            len(source_messages) >= 2
+                            and source_messages[0].get("role") == "user"
+                            and str(source_messages[1].get("gate_status") or "") == "chat"
+                        )
+                        else None
+                    )
+                    explicit_title = None if (chat_user_prefix and rec.title == chat_user_prefix) else rec.title
                     bundle = DraftingBundle.from_session_messages(
                         source_messages,
                         instruction=req.message,
                         template_hint="legal_memo",
-                        doc_meta=DocMetaHints(title=rec.title),
+                        doc_meta=DocMetaHints(title=explicit_title),
                         session_id=session_id,
                         matter_id=rec.matter_id,
                     )
@@ -883,6 +895,16 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
                                 "research_packet": pkt,
                             }
                             if session_id not in deleted_sessions:
+                                # Auto-upgrade sidebar title when a session started with a chat greeting ("おはよう。"/"こんにちは。") and now has its first substantive research query
+                                if (
+                                    prior_messages
+                                    and all(
+                                        (m.get("role") == "user") or (str(m.get("gate_status") or "") == "chat")
+                                        for m in prior_messages
+                                    )
+                                    and rec.title == str(prior_messages[0].get("text") or "").strip()[:32]
+                                ):
+                                    rec.title = req.message[:32]
                                 rec.messages.append(assistant_msg)
                                 ws.messages = list(rec.messages)
                                 rec.updated_at = _now_iso()

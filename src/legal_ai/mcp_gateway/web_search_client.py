@@ -44,7 +44,7 @@ _SRO_DOMAINS = (
     "flb.gr.jp",
     "caml.co.jp",
 )
-_LAW_FIRM_HINTS = (
+_LAW_FIRM_DOMAINS = (
     "nishimura.com",
     "amt-law.com",
     "morihamada.com",
@@ -54,15 +54,13 @@ _LAW_FIRM_HINTS = (
     "ohebashi.com",
     "city-yuwa.com",
     "atsumilaw.com",
-    "nagashima",
-    "miura-partners",
-    "zelo",
-    "shojihomu",
-    "law.co.jp",
-    "legal",
-    "法律事務所",
-    "弁護士",
-    "法務",
+    "nagashima.com",
+    "miura-partners.com",
+    "zelojapan.com",
+    "shojihomu.co.jp",
+    "shojihomu-portal.jp",
+    "jurist.co.jp",
+    "businesslawyers.jp",
 )
 
 _TIER_PRIORITY = {
@@ -89,17 +87,21 @@ def make_web_id(url: str) -> str:
 
 
 def classify_web_tier(url: str, title: str = "") -> tuple[str, str]:
-    """Classify a web URL into a soft informational tier (NO hard whitelist blocking)."""
+    """Classify a web URL into a soft informational tier strictly by validated hostname (M-7 & L-1)."""
+    safe = safe_external_url(url)
+    if not safe:
+        return "web_general", "Web参考情報"
     try:
-        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        host = (urllib.parse.urlparse(safe).hostname or "").lower().rstrip(".")
     except ValueError:
         host = ""
+    if not host:
+        return "web_general", "Web参考情報"
     if any(host == s.lstrip(".") or host.endswith(s) for s in _OFFICIAL_SUFFIXES):
         return "official_gov", "公的機関Web"
     if any(host == d or host.endswith("." + d) for d in _SRO_DOMAINS):
         return "sro_exchange", "自主規制・取引所Web"
-    blob = f"{host} {title}".lower()
-    if any(h.lower() in blob for h in _LAW_FIRM_HINTS):
+    if any(host == d or host.endswith("." + d) for d in _LAW_FIRM_DOMAINS):
         return "law_firm_or_pro", "法律事務所・実務解説"
     return "web_general", "Web参考情報"
 

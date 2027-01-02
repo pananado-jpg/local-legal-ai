@@ -98,5 +98,9 @@ class ResearchPacket(BaseModel):
     )
     search_trace: list[SearchTraceItem] = Field(default_factory=list)
     authorities: list[AuthorityItem] = Field(default_factory=list)
+    supplementary_authorities: list[AuthorityItem] = Field(
+        default_factory=list,
+        description="回答本文では未明示引用だが同一ターン内で精読完了した補助資料（起案素材補完用・検証件数には含めない）",
+    )
     missing_or_uncertain: list[str] = Field(default_factory=list)
     hydrated: bool = Field(default=False, description="関所1による実在検証＋原文自動添付が完了したか")

@@ -1,6 +1,6 @@
 /* Direct 0.1s cross-DB hit cards, highlighting, and inline filter/sort/pagination controls */
-import { state, SORT_LABELS, GL_ROLE_LABELS, ico, escapeHtml, apiFetch, showToast } from "./core.js?v=38";
-import { openViewer } from "./viewer.js?v=38";
+import { state, SORT_LABELS, GL_ROLE_LABELS, ico, escapeHtml, apiFetch, showToast } from "./core.js?v=39";
+import { openViewer } from "./viewer.js?v=39";
 
 export function buildHighlightTerms(query, synonymsExpanded = []) {
   const raw = [];

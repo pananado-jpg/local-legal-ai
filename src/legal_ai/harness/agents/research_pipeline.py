@@ -558,6 +558,42 @@ def build_research_pipeline(
     )
 
 
+def make_turn_reset_state() -> dict[str, Any]:
+    """L-6: Single shared per-turn reset dictionary for both autonomous & legacy pipelines."""
+    return {
+        "_handle_scope_id": "",
+        "research:tool_calls": 0,
+        "research:called_sigs": [],
+        "research:used_tools": False,
+        "research:search_executed": False,
+        "research:unavailable_sources": [],
+        "research:seen_uris": [],
+        "research:deep_uris": [],
+        "research:handle_to_uri": {},
+        "research:uri_to_handle": {},
+        "research:any_hits": False,
+        "research:search_traces": [],
+        "gate:attempt": 0,
+        "gate:errors": [],
+        "gate:status": "pending",
+        "gate:ui_notice": "",
+        "gate:first_draft": "",
+        "gate:first_authorities": [],
+        "gate:first_errors": [],
+        "artifact:final_answer_draft": "",
+        "artifact:final_answer": "",
+        "artifact:research_packet": None,
+        "artifact:research_packet_raw": None,
+        "plan:raw_notes": "",
+        "plan:search_plan": None,
+        "hits:candidates": [],
+        "hits:search_trace": [],
+        "triage:list": None,
+        "evidence:deep_notes": "",
+        "evidence:hydrated_authorities": [],
+    }
+
+
 class TurnResetAgent(BaseAgent):
     """各ターンの開始時にツール呼び出し回数・成果物・検証状態を完全リセットする非AIエージェント（H-2）。"""
 
@@ -571,40 +607,7 @@ class TurnResetAgent(BaseAgent):
             reset_turn_handle_map(old_scope)
         yield Event(
             author=self.name,
-            actions=EventActions(
-                state_delta={
-                    "_handle_scope_id": "",
-                    "research:tool_calls": 0,
-                    "research:called_sigs": [],
-                    "research:used_tools": False,
-                    "research:search_executed": False,
-                    "research:unavailable_sources": [],
-                    "research:seen_uris": [],
-                    "research:deep_uris": [],
-                    "research:handle_to_uri": {},
-                    "research:uri_to_handle": {},
-                    "research:any_hits": False,
-                    "research:search_traces": [],
-                    "gate:attempt": 0,
-                    "gate:errors": [],
-                    "gate:status": "pending",
-                    "gate:ui_notice": "",
-                    "gate:first_draft": "",
-                    "gate:first_authorities": [],
-                    "gate:first_errors": [],
-                    "artifact:final_answer_draft": "",
-                    "artifact:final_answer": "",
-                    "artifact:research_packet": None,
-                    "artifact:research_packet_raw": None,
-                    "plan:raw_notes": "",
-                    "plan:search_plan": None,
-                    "hits:candidates": [],
-                    "hits:search_trace": [],
-                    "triage:list": None,
-                    "evidence:deep_notes": "",
-                    "evidence:hydrated_authorities": [],
-                }
-            ),
+            actions=EventActions(state_delta=make_turn_reset_state()),
         )
 
 

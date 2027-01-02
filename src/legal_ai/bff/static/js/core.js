@@ -1,5 +1,23 @@
 /* Antigravity-style 3-Pane Legal Workbench Frontend (Zero External CDN, Offline-Ready PWA) */
 
+function _loadSavedWebSearchPrefs() {
+  try {
+    const raw = localStorage.getItem("legal_ai_web_search_prefs");
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveWebSearchPrefs() {
+  try {
+    localStorage.setItem("legal_ai_web_search_prefs", JSON.stringify(state.sessionWebSearch || {}));
+  } catch {
+    // ignore storage quota / private mode
+  }
+}
+
 export const state = {
   mode: "direct", // "direct" | "adk"
   sort: "relevance", // "relevance" | "newest" | "oldest"
@@ -11,7 +29,7 @@ export const state = {
   knownSchemes: ["law", "fsa_gl", "fsa_qa", "fsa_pc", "reg_news", "web", "hanrei"],
   webSearch: false,
   webSearchSupported: false,
-  sessionWebSearch: {},
+  sessionWebSearch: _loadSavedWebSearchPrefs(),
   liveRuns: new Map(), // sessionId -> { controller, steps: Map, thoughtText, answerText, startedAt, autoCollapsed, thinkElapsedSec }
   drafts: new Map(), // sessionId | "__new__" -> unsent textarea text
   unreadDone: new Set(), // background sessions that completed while viewing another session

@@ -23,9 +23,10 @@ from legal_ai.schemas.research import AuthorityItem, ResearchPacket, SearchTrace
 _LAW_SUFFIX_PAT = (
     r"(?:(?:法律|法)(?:施行規則|施行令|施行細則)?|施行規則|施行令|施行細則|内閣府令|府令|省令|政令|規則|条例|憲法|令)"
 )
+_ART_COUNTER_PAT = r"年|月|日(?!本)|%|％|割(?!当)|倍|円|名(?!義)|人|社(?!債)|件|個(?!別|人)|回|項|号|分(?!割|配|離)|週|時(?!点)|頁|つ|[かヶ箇](?:月|国|所|年|条)"
 _ART_NUM_PAT = (
     r"([0-9〇○一二三四五六七八九十百千]+(?:の[0-9〇○一二三四五六七八九十百千]+)*)条"
-    r"((?:の[0-9〇○一二三四五六七八九十百千]+(?![0-9〇○一二三四五六七八九十百千年月日%％割倍円名人社件個回項号分週時頁かヶ箇]))*)"
+    rf"((?:の[0-9〇○一二三四五六七八九十百千]+(?![0-9〇○一二三四五六七八九十百千]|{_ART_COUNTER_PAT}))*)"
 )
 _STATUTE_ARTICLE_RE = re.compile(
     rf"([\u4e00-\u9fff\u3040-\u309f\u30a0-\u30ff]{{1,28}}?{_LAW_SUFFIX_PAT})第?{_ART_NUM_PAT}"
@@ -830,12 +831,43 @@ def _resolve_statute_mention(service: PublicLegalService, raw_prefix: str, art_j
     return {**law_res, "article": ak}
 
 
+def _coerce_authority_items(items: list[dict[str, Any]] | None) -> list[AuthorityItem]:
+    out: list[AuthorityItem] = []
+    for a in items or []:
+        if isinstance(a, AuthorityItem):
+            out.append(a)
+        elif isinstance(a, dict):
+            st = str(
+                a.get("source_type")
+                or (str(a.get("uri") or "").split(":", 1)[0] if ":" in str(a.get("uri") or "") else "law")
+            )
+            default_rel = "Web参考情報（外部サイト・一次資料外）" if st == "web" else "実DBで実在確認・原文添付済"
+            try:
+                out.append(
+                    AuthorityItem(
+                        uri=str(a.get("uri") or ""),
+                        source_type=st,
+                        title=str(a.get("title") or a.get("uri") or ""),
+                        as_of=a.get("as_of"),
+                        law_revision_id=a.get("law_revision_id"),
+                        page_ref=a.get("page_ref"),
+                        excerpt=str(a.get("excerpt") or ""),
+                        relevance=str(a.get("relevance") or default_rel),
+                        full_text=a.get("full_text"),
+                    )
+                )
+            except ValidationError:
+                pass
+    return out
+
+
 def _build_packet_dict(
     *,
     query_summary: str,
     gate_status: str,
     traces: list[dict[str, Any]],
     authorities: list[dict[str, Any]],
+    supplementary_authorities: list[dict[str, Any]] | None = None,
     missing_or_uncertain: list[str],
     hydrated: bool,
 ) -> dict[str, Any]:
@@ -849,33 +881,15 @@ def _build_packet_dict(
                 trace_models.append(SearchTraceItem.model_validate(t))
             except ValidationError:
                 pass
-    auth_models: list[AuthorityItem] = []
-    for a in authorities:
-        if isinstance(a, AuthorityItem):
-            auth_models.append(a)
-        elif isinstance(a, dict):
-            try:
-                auth_models.append(
-                    AuthorityItem(
-                        uri=str(a.get("uri") or ""),
-                        source_type=str(a.get("source_type") or "law"),
-                        title=str(a.get("title") or a.get("uri") or ""),
-                        as_of=a.get("as_of"),
-                        law_revision_id=a.get("law_revision_id"),
-                        page_ref=a.get("page_ref"),
-                        excerpt=str(a.get("excerpt") or ""),
-                        relevance=str(a.get("relevance") or "実DBで実在確認・原文添付済"),
-                        full_text=a.get("full_text"),
-                    )
-                )
-            except ValidationError:
-                pass
+    auth_models = _coerce_authority_items(authorities)
+    supp_models = _coerce_authority_items(supplementary_authorities)
     pkt = ResearchPacket(
         packet_id=f"PKT-{uuid.uuid4().hex[:8]}",
         query_summary=query_summary[:300],
         gate_status=gate_status,
         search_trace=trace_models,
         authorities=auth_models,
+        supplementary_authorities=supp_models,
         missing_or_uncertain=missing_or_uncertain,
         hydrated=hydrated,
     )

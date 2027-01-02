@@ -298,6 +298,7 @@ def _format_footnote_text(
         "source_type": uri.split(":", 1)[0] if uri and ":" in uri else None,
         "title": cite.label or uri or "",
         "source_url": None,
+        "resolved": False,
     }
     if uri and first_seen_uris and uri in first_seen_uris:
         first_id, short_title = first_seen_uris[uri]
@@ -316,6 +317,7 @@ def _format_footnote_text(
     if uri and authority_resolver is not None:
         doc = authority_resolver(uri) or {}
         if doc.get("found"):
+            meta["resolved"] = True
             src_type = doc.get("source_type") or meta["source_type"]
             meta["source_type"] = src_type
             meta["source_url"] = doc.get("source_url") or doc.get("page_url")
@@ -438,7 +440,7 @@ def _render_inline_text_with_footnotes(
                 url=meta.get("source_url"),
                 add_separator=prev_was_fn,
             )
-            if first_seen_uris is not None and uri_tok not in first_seen_uris:
+            if first_seen_uris is not None and meta.get("resolved") and uri_tok not in first_seen_uris:
                 first_seen_uris[uri_tok] = (
                     fn_id,
                     str(meta.get("title") or uri_tok)[:48],
@@ -465,7 +467,7 @@ def _render_paragraph_with_footnotes(
     prefix: str = "",
     authority_resolver: Callable[[str], dict[str, Any]] | None,
     first_seen_uris: dict[str, tuple[int, str]] | None = None,
-    dedup_uris: set[str] | None = None,
+    dedup_uris: set[Any] | None = None,
 ) -> str:
     """Render a body paragraph or bullet into `doc`, moving ALL inline URIs & citations into Word footnotes.
     Returns clean Markdown preview string with superscript footnote indices.
@@ -485,8 +487,12 @@ def _render_paragraph_with_footnotes(
         _style_run(r_pre, size_pt=10.5, bold=False, color=INK)
 
     md_parts: list[str] = [prefix] if prefix else []
+    emitted_keys: set[tuple[str, str]] = set()
     emitted_uris: set[str] = set()
     prev_was_fn = False
+
+    def _norm_note(note: str | None) -> str:
+        return " ".join((note or "").strip().split())
 
     def _emit_fn(cite: CitationRef) -> int:
         nonlocal prev_was_fn
@@ -497,7 +503,7 @@ def _render_paragraph_with_footnotes(
             url=meta.get("source_url"),
             add_separator=prev_was_fn,
         )
-        if first_seen_uris is not None and cite.uri and cite.uri not in first_seen_uris:
+        if first_seen_uris is not None and meta.get("resolved") and cite.uri and cite.uri not in first_seen_uris:
             first_seen_uris[cite.uri] = (
                 fn_id,
                 str(meta.get("title") or cite.uri)[:48],
@@ -519,8 +525,10 @@ def _render_paragraph_with_footnotes(
         uri_tok = (m.group(1) or m.group(2) or "").rstrip(".,、。の")
         if uri_tok:
             emitted_uris.add(uri_tok)
+            emitted_keys.add((uri_tok, ""))
             if dedup_uris is not None:
                 dedup_uris.add(uri_tok)
+                dedup_uris.add((uri_tok, ""))
             fn_id = _emit_fn(CitationRef(uri=uri_tok))
             md_parts.append(f"[^{fn_id}]")
         last_pos = m.end()
@@ -531,16 +539,20 @@ def _render_paragraph_with_footnotes(
         md_parts.append(tail)
         prev_was_fn = False
 
-    # 2. Append explicit structured citations as page-bottom footnotes at paragraph end
+    # 2. Append explicit structured citations as page-bottom footnotes at paragraph end (M-3: preserve distinct pinpoint notes!)
     for cite in mp.citations:
-        if cite.uri and cite.uri in emitted_uris:
-            continue
-        if cite.uri and dedup_uris is not None and cite.uri in dedup_uris:
-            continue
         if cite.uri:
+            n_note = _norm_note(cite.note)
+            key = (cite.uri, n_note)
+            if key in emitted_keys or (not n_note and cite.uri in emitted_uris):
+                continue
+            if dedup_uris is not None and (key in dedup_uris or (not n_note and cite.uri in dedup_uris)):
+                continue
             emitted_uris.add(cite.uri)
+            emitted_keys.add(key)
             if dedup_uris is not None:
                 dedup_uris.add(cite.uri)
+                dedup_uris.add(key)
         fn_id = _emit_fn(cite)
         md_parts.append(f"[^{fn_id}]")
 
@@ -787,6 +799,7 @@ def render_docx(
                     fn_mgr,
                     footnotes_log,
                     authority_resolver,
+                    first_seen_uris=first_seen_uris,
                     size_pt=10.5,
                     bold=True,
                     color=INK,
@@ -821,6 +834,7 @@ def render_docx(
                 fn_mgr,
                 footnotes_log,
                 authority_resolver,
+                first_seen_uris=first_seen_uris,
                 size_pt=f_sz,
                 bold=True,
                 color=h_color,
@@ -866,6 +880,7 @@ def render_docx(
                 fn_mgr,
                 footnotes_log,
                 authority_resolver,
+                first_seen_uris=first_seen_uris,
                 size_pt=9.5,
                 color=MUTED,
             )

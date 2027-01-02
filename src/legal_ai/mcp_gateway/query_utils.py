@@ -106,15 +106,19 @@ def escape_like(s: str) -> str:
 
 
 def safe_external_url(url: str | None) -> str | None:
-    """Allow only valid https:// external URLs (prevents javascript:/data: injection)."""
+    """Allow only valid https:// external URLs (prevents javascript:/data:, backslash host spoofing, whitespace, and userinfo)."""
     if not url:
         return None
     u = sanitize_text_input(url)
+    if not u or "\\" in u or re.search(r"\s", u):
+        return None
     try:
         parsed = urlsplit(u)
     except ValueError:
         return None
-    if parsed.scheme.lower() != "https" or not parsed.netloc:
+    if parsed.scheme.lower() != "https" or not parsed.netloc or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return None
     return u
 

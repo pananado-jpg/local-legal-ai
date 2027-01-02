@@ -17,8 +17,10 @@ class LlmConfig(BaseModel):
     api_key: str | None = "local-unused"
     temperature: float = 0.1
     max_tokens: int = 16384
+    # reasoning_effort: "low" | "high" | "" (empty string omits the parameter for servers that reject it; None on role overrides inherits reasoning_effort)
     reasoning_effort: str | None = "low"
     research_reasoning_effort: str | None = None
+    writing_reasoning_effort: str | None = None
     allow_external_llm: bool = False
 
 

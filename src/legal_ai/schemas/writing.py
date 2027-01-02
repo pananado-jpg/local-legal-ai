@@ -149,10 +149,8 @@ class DraftingBundle(BaseModel):
             txt = str(m.get("text") or "").strip()
             at = m.get("at")
             gs = str(m.get("gate_status") or "").strip()
-            # R7-M1: Conversational chat turns (`gate_status == 'chat'`) are neither research results nor memo materials
+            # R7-M1 & R8-M1: Skip chat assistant replies (not research results), but KEEP user messages as materials so user-stated facts in chat turns are never lost
             if role != "user" and gs == "chat":
-                continue
-            if role == "user" and (idx - 1) in chat_user_indices:
                 continue
             if txt:
                 if role == "user":
@@ -165,8 +163,11 @@ class DraftingBundle(BaseModel):
                         at=at,
                     )
             pkt = m.get("research_packet")
-            if isinstance(pkt, dict) and isinstance(pkt.get("authorities"), list):
-                bundle.add_authorities(pkt["authorities"])
+            if isinstance(pkt, dict):
+                if isinstance(pkt.get("authorities"), list):
+                    bundle.add_authorities(pkt["authorities"])
+                if isinstance(pkt.get("supplementary_authorities"), list):
+                    bundle.add_authorities(pkt["supplementary_authorities"])
             cites = m.get("citations")
             if isinstance(cites, list):
                 bundle.add_authorities(cites)

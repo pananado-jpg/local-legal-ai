@@ -6,6 +6,9 @@ data/
 *.lance/
 *.pdf
 
+# Local production config (keep private terms / paths untracked)
+config/runtime.local.yaml
+
 # Python / environment
 __pycache__/
 *.py[cod]

@@ -20,9 +20,15 @@ jobs:
         run: uv sync --extra dev --python ${{ matrix.python-version }}
       - name: Lint & format check (ruff)
         run: |
-          uv run --python ${{ matrix.python-version }} ruff check src tests examples
-          uv run --python ${{ matrix.python-version }} ruff format --check src tests examples
-      - name: Build offline sample DBs & run pytest
+          uv run --python ${{ matrix.python-version }} ruff check src tests examples templates
+          uv run --python ${{ matrix.python-version }} ruff format --check src tests examples templates
+      - name: Build offline sample DBs, check default CLI status & run pytest
         run: |
           uv run --python ${{ matrix.python-version }} python examples/build_sample_dbs.py
+          uv run --python ${{ matrix.python-version }} python -m legal_ai.harness.app --status
           uv run --python ${{ matrix.python-version }} pytest -v -m "not live"
+      - name: Verify wheel bundles skills, templates, and example config
+        if: matrix.python-version == '3.12'
+        run: |
+          uv build --wheel --out-dir dist
+          uv run --python 3.12 python -c "import zipfile, glob; z=zipfile.ZipFile(glob.glob('dist/*.whl')[0]); names=z.namelist(); assert any('_bundled/skills/core/00_common_guardrails.md' in n for n in names); assert any('_bundled/templates/legal_memo/schema.json' in n for n in names); assert any('_bundled/config/runtime.example.yaml' in n for n in names); print('WHEEL_ASSETS_OK')"

@@ -5,28 +5,29 @@
 [![Python](https://img.shields.io/badge/Python-3.11%2B-green.svg)](#quickstart)
 [![Google ADK](https://img.shields.io/badge/Harness-Google_ADK-4285F4.svg)](#architecture)
 
-**企業法務・金融機関インハウス向けの「完全ローカル完結・法務AIエージェント」ハーネス（Google ADK + Unified MCP Gateway）** です。
+**企業法務・金融機関インハウス向けの「完全ローカル完結・法務AIエージェント」ワークベンチ（Google ADK + Unified MCP Gateway + FastAPI 3ペインUI + 決定論 Word 脚注起案）** です。
 
-機密案件・契約書・社内相談を一切外部クラウドへ出さず、ローカル LLM（Mistral / Qwen 等 on vLLM / llama.cpp）と自前ローカルDB（判例DB・金融庁パブコメDB・e-Gov 法令キャッシュ）を組み合わせて、**ハルシネーション引用を物理的に 0% に抑え込む決定論的アーキテクチャ** を実装しています。
+ローカル OpenAI 互換 LLM（vLLM / llama.cpp / Ollama）とローカル一次資料 DB（法令・改正新旧対照・監督指針・金融庁公式Q&A・パブコメ・当局新着・判例）を組み合わせ、**一次資料URIの実在・取得実績・抜粋一致を決定論的に検証して架空引用の混入を構造的に抑止**します。
 
 > **免責事項（Legal Disclaimer）**
-> 本ソフトウェアは法務リサーチ・分析・文書作成の支援ツールであり、法的助言（弁護士法72条に定める法律事務の提供）を行うものではありません。AIの出力はすべて「仮（ドラフト）」として扱い、最終的な法的判断・確認・対外提出は必ず有資格者または責任者が一次資料（原本）を確認の上で行ってください。
+> 本ソフトウェアは法務リサーチ・文書起案の支援ツールであり、法的助言（弁護士法72条に定める法律事務の提供）を行うものではありません。AI の出力はすべて「ドラフト」として扱い、最終的な法的判断・確認・対外提出は必ず有資格者または責任者が一次資料（原本）を確認の上で行ってください。
 
 ---
 
-## なぜ「汎用チャットRAG」ではなくこの設計なのか？
+## 主な特徴（実装済みアーキテクチャ）
 
-1. **法務機能ベースの明確な役割分離（Google ADK Workflow Agents）**
-   - 司令塔（`LegalOrchestrator`）と 4つの基本スキル（①調査・④法的分析・②書く・③レビュー）を分離。
-   - 調査パイプラインは ADK の `SequentialAgent` ＋ 非AI並列検索 `BaseAgent` ＋ `LoopAgent` で決定論的に制御し、ローカルLLMが手順を飛ばしたり迷子になるのを防ぎます。
-2. **「ツール実行」と「構造化JSON出力（`output_schema`）」の厳格分離**
-   - ローカル LLM が不安定になりやすい「Tool Calling ＋ JSON Schema 強制」の同時実行を構造的に排除（`QueryPlanner` / `PlanStructurer`、`DeepReader` / `PacketSynthesizer` を分離）。
-3. **非AI決定論的関所（`CitationGate1`）＋ DBからの原文全文自動添付（ハイドレート）**
-   - LLM の出力は「統一URI＋抜粋＋関連性」の軽量インデックスだけ。
-   - 直後の非AI Python コードが全URIの実在と抜粋の原文一致を機械検算し、NGなら `LoopAgent`（最大2回）で赤ペン差し戻し。OKなら **DBから本物の原文全文（`full_text`）を無改変で自動添付** して後続エージェントへ渡します。
-4. **完全ローカル完結の物理フェイルセーフ**
-   - 本番設定（`allow_external_llm: false`）では `before_model_callback` が `127.0.0.1` / `localhost` 以外への LLM 接続を物理ブロック。
-   - e-Gov 法令API v2 へもローカル名簿で解決した公開 `law_id` のみを送信し、案件情報を一切外へ出しません。
+1. **薄型オーケストレーター（`LegalOrchestrator`）＋ プラグイン型エージェント登録（`AgentRegistry`）**
+   - ローカル LLM の高速 JSON Prefill Planner が、ユーザー発言とセッション状態から最小限の実行列（`["chat"]` / `["research"]` / `["write"]` / `["research", "write"]` 等）と個別業務 Skill（`skills/domain/**` から自動検出・該当なしは `null`）を決定。
+   - 挨拶・前提整理は `chat` が自然に応答し、万が一法令・判例に言及した場合のみ安全網で `research` へ自動エスカレーションします。
+   - `AgentSpec` が素材依存関係（`produces_material` / `requires_material`）を宣言的に持つため、将来的な契約審査（`review`）等の専門エージェント追加が容易です。
+2. **自律型法務リサーチャー（`AutonomousLegalResearcher`）＋ 決定論的引用検証ゲート**
+   - 7系統の統一 URI スキーム（`law:` / `fsa_gl:` / `fsa_qa:` / `fsa_pc:` / `reg_news:` / `hanrei:` / 任意 `web:`）を横断調査。e-Gov 法令 API v2 による改正履歴・新旧対照（`pub_law_diff`）にも対応。
+   - `AnswerCitationGateAgent` が、法令名簿の最長一致照合・判例言渡日照合・本ターン取得済み URI 照合・`[S#]` 短縮ハンドル展開を非 AI の Python コードで検証し、未確認箇所があれば最大 2 ラウンドで再執筆、未解消時は `escalated_to_human` として明示します。
+3. **テンプレート非依存リーガルライティング（`WritingPipeline` → `.docx` ページ下部脚注）**
+   - `DraftingBundle` に調査結果と一次資料を束ね、`MemoStructurer` → `AdversarialCritic`（ローカルモデル向け Assessment-First JSON Prefill `LocalJsonCriticAgent`）→ `WritingGate` の最大 2 ループで検証後、`python-docx` 決定論レンダラーが正式なページ下部脚注付き Word 文書（`.docx`）を生成します。
+4. **ローカル優先フェイルセーフ ＆ 任意 SearXNG Web 検索ガード**
+   - `allow_external_llm: false` が既定。外部 LLM へ接続するには YAML 設定と環境変数 `LEGAL_AI_ALLOW_EXTERNAL=1` の両方が必要です。
+   - Web 検索は既定 OFF。有効化時も、ローカル LLM クエリ抽象化＋禁止語チェック（fail-closed）＋ SSRF/DNS リバインディング対策＋非信頼データのランダム nonce 隔離枠を通過します。
 
 ---
 
@@ -34,55 +35,65 @@
 
 ```mermaid
 flowchart TB
-  U["User / 3-Pane Web & PWA Client"] --> ORCH["⑤ LegalOrchestrator (Google ADK Root LlmAgent)<br/>意図分類 & active_domain_skill 設定"]
+  U["User / 3-Pane Web & PWA Workbench (Offline Vendored UI)"] --> ORCH["LegalOrchestrator<br/>Thin Local-LLM Planner + AgentRegistry + SessionWorkspace"]
 
-  subgraph RP["① ResearchPipeline (ADK SequentialAgent)"]
-    S1["Step 1: QueryPlanner (synonyms.yaml + law_resolve)<br/>→ PlanStructurer (SearchPlan Pydantic)"]
-    S2["Step 2: MultiSourceRetriever (非AI BaseAgent / asyncio並列)<br/>判例DB / 金融庁パブコメDB / e-Gov法令キャッシュ"]
-    S3["Step 3: TriageSelector (ツール無し / 上位Reranker)<br/>40件の見出し・要旨 → 精読5〜8件へ厳選"]
-    subgraph S4["Step 4: DeepReadAndVerifyLoop (ADK LoopAgent, max=2)"]
-      DR["4a. DeepReader<br/>原文段落精読＋引用グラフ1ホップ"]
-      SYN["4b. PacketSynthesizer<br/>軽量インデックス(ResearchPacket)清書"]
-      G1{{"4c. CitationGate1 (非AI)<br/>実在＆抜粋一致検証 ＋ 原文全文自動添付"}}
-      DR --> SYN --> G1
-      G1 -->|"NG (赤ペン差し戻し)"| DR
-    end
-    S1 --> S2 --> S3 --> S4
+  ORCH -->|"chat"| CHAT["ConversationalResponder<br/>自然な対話窓口 (法令言及時は research へ自動切替)"]
+  ORCH -->|"research"| RES["AutonomousLegalResearcher (ADK LoopAgent, max=2)<br/>Core + Dynamic Domain Skills / 7系統ソース + e-Gov新旧対照"]
+  ORCH -->|"write"| WRT["WritingPipeline (ADK SequentialAgent)"]
+
+  subgraph RES_GATE["決定論的検証 & 原文ハイドレート"]
+    RES --> G1{{"AnswerCitationGateAgent (非AI)<br/>法令名簿最長一致・判例日付・取得済URI照合"}}
+    G1 -->|"NG (赤ペン差し戻し)"| RES
+    G1 -->|"OK"| PKT["ResearchPacket (検証済一次資料)"]
   end
 
-  ORCH --> RP
-  G1 -->|"OK (escalate=True)"| OUT["確定 ResearchPacket (原文全文ハイドレート済)"]
+  subgraph WRT_FLOW["構造化起案 & 決定論 Word (.docx) 生成"]
+    PKT --> BDL["DraftingBundle"]
+    BDL --> MS["MemoStructurer (JSON起案)"]
+    MS --> AC["AdversarialCritic / LocalJsonCriticAgent<br/>(Nonce隔離・Assessment-First JSON)"]
+    AC --> WG{{"WritingGate (非AI)<br/>スキーマ・全引用URI・承認検証"}}
+    WG -->|"NG (改訂)"| MS
+    WG -->|"OK"| DOCX["DeterministicDocxRender<br/>(python-docx ページ下部脚注 .docx)"]
+  end
 ```
 
-詳細な全体設計は [docs/architecture.md](docs/architecture.md) をご覧ください。
+詳細な設計および「実装済み／計画中」の境界は [docs/architecture.md](docs/architecture.md) と [SECURITY.md](SECURITY.md) をご覧ください。
 
 ---
 
-## Quickstart（3ステップ・オフライン即動作）
+## Quickstart（リポジトリクローン・完全オフライン3ステップ）
 
-実DBを持っていなくても、同梱の架空サンプルDB生成スクリプトで **30秒以内に全テストとステータス確認** が動かせます。
+> 現在の推奨導入方式はリポジトリのクローン＋`uv sync` です（wheel パッケージにも `skills/`・`templates/`・`config/runtime.example.yaml` を同梱しています）。
+
+実 DB がなくても、同梱の架空サンプル DB 生成スクリプトで **30秒以内に CLI ステータス確認と全テスト** を実行できます。
 
 ```bash
-# 1. インストール（uv 推奨）
+# 1. クローン & インストール（uv 推奨）
 git clone https://github.com/pananado-jpg/local-legal-ai.git
 cd local-legal-ai
 uv sync --extra dev
 
-# 2. 架空サンプルDB（判例・金融庁パブコメ・e-Govキャッシュ）を生成
+# 2. 架空サンプルDB（判例・金融庁パブコメ・監督指針・公式Q&A・法令名簿・e-Govキャッシュ）を生成
 uv run python examples/build_sample_dbs.py
 
-# 3. テスト実行 & 公開DBステータス確認
-uv run pytest -v -m "not live"
+# 3. 既定設定（config/runtime.example.yaml）でステータス確認 & オフラインテスト実行
 uv run python -m legal_ai.harness.app --status
+uv run pytest -v -m "not live"
 ```
 
 ### ローカル LLM（vLLM / llama.cpp / Ollama）での本番起動
 
-1. `config/runtime.local.yaml` を開き、`paths:`（`hanrei.sqlite` / `fsa_pc.sqlite` / `法令名簿_eGov.json`）と `llm.api_base`（例：`http://127.0.0.1:8000/v1`）を自分のローカル環境に合わせて設定します。
-2. `LEGAL_AI_CONFIG=config/runtime.local.yaml` を指定して起動します：
+1. テンプレートをコピーして自分のローカル設定を作成します（`config/runtime.local.yaml` は `.gitignore` 対象のため、取引先名などの機密設定を誤ってコミットしません）：
 
 ```bash
-# 3-ペイン WebApp / Android PWA ワークベンチを起動（ブラウザで http://127.0.0.1:8088）
+cp config/runtime.local.example.yaml config/runtime.local.yaml
+```
+
+2. `config/runtime.local.yaml` の `paths:`（各種 `.sqlite` / `法令名簿_eGov.json`）と `llm.api_base`（例：`http://127.0.0.1:8000/v1`）を環境に合わせて編集します。
+3. `LEGAL_AI_CONFIG=config/runtime.local.yaml` を指定して起動します：
+
+```bash
+# 3-ペイン Web / PWA ワークベンチを起動（ブラウザで http://127.0.0.1:8088）
 LEGAL_AI_CONFIG=config/runtime.local.yaml uv run python -m legal_ai.bff.main --host 127.0.0.1 --port 8088
 
 # CLI から調査実行
@@ -90,25 +101,31 @@ LEGAL_AI_CONFIG=config/runtime.local.yaml uv run python -m legal_ai.harness.app 
 
 # FastMCP サーバー（public-legal-mcp）単体起動
 LEGAL_AI_CONFIG=config/runtime.local.yaml uv run python -m legal_ai.mcp_gateway.server
-
-# Google ADK Web UI でインタラクティブ確認
-LEGAL_AI_CONFIG=config/runtime.local.yaml uv run adk web src
 ```
+
+---
+
+## 実装状況（Implemented vs. Planned）
+
+| 機能領域 | 状態 | 概要 |
+|---|---|---|
+| **Orchestrator (`LegalOrchestrator` / `AgentRegistry`)** | 実装済み | ローカル LLM Planner、動的 Skill 検出、`SessionWorkspace` 共有黒板 |
+| **Research (`AutonomousLegalResearcher` + `AnswerCitationGateAgent`)** | 実装済み | 7系統ソース横断調査、e-Gov 改正履歴・新旧対照、決定論的引用ゲート |
+| **Writing (`WritingPipeline` + `LocalJsonCriticAgent` + `.docx`)** | 実装済み | `DraftingBundle` → 構造化JSON起案 → 敵対的Critic → Word ページ下部脚注出力 |
+| **3-Pane Web/PWA UI (`legal_ai.bff`)** | 実装済み | セッション管理、SSE ストリーミング、証拠・原文ビューワー、オフライン vendored UI |
+| **任意 Web 検索（SearXNG + 抽象化ガード）** | 実装済み | 既定 OFF。ローカル LLM クエリ抽象化・SSRF 対策・nonce 隔離枠 |
+| **Contract / Document Reviewer（契約・規程レビュー）** | 計画中 | `AgentSpec` / `SessionWorkspace.documents` / `internal_document` 接続口を整備済み |
+| **Private Matter DB / Archivist（案件DB仮登録・承認フロー）** | 計画中 | 公開・非公開の一方向分離設計のみ定義（未実装） |
+| **ローカル日本語 Embedding + Reranker ハイブリッド検索** | 計画中 | 現在は SQLite FTS5 + シソーラス展開 + 法令名簿最長一致で稼働 |
 
 ---
 
 ## 関連リポジトリ
 
-- **金融庁パブコメDBビルダー**：[pananado-jpg/fsa-pubcom-db](https://github.com/pananado-jpg/fsa-pubcom-db)（全27事務年度・34,753 Q&A の再現構築パイプライン＋`synonyms.yaml`）
+- **金融庁パブコメDBビルダー**：[pananado-jpg/fsa-pubcom-db](https://github.com/pananado-jpg/fsa-pubcom-db)
 
-## Roadmap
+## Security, Third-Party Notices & License
 
-- [x] **Phase 1**：Google ADK 独自ハーネス骨格（⑤司令塔 ＋ ①調査パイプライン ＋ 非AI関所1 ＋ 原文自動添付 ＋ e-Gov API v2 キャッシュ ＋ `public-legal-mcp`）
-- [ ] **Phase 2**：ローカル日本語 Embedding（`ruri-v3-310m`）＋ ローカル Reranker の外付けハイブリッド検索統合
-- [ ] **Phase 3**：④法的分析（要件事実論・三段論法）・②書く（社内意見書等）・③レビュー（外部委託プレイブック等）パイプライン
-- [x] **Phase 4 (MVP)**：FastAPI BFF ＋ 3ペイン Web/PWA UI（左:セッション / 中:チャット＆SSEトレース / 右:証拠・原文ビューワー）
-
-## Security & License
-
-- セキュリティ設計・守秘義務境界は [SECURITY.md](SECURITY.md) を参照してください。
+- セキュリティ設計・データフロー・残存リスクは [SECURITY.md](SECURITY.md) を参照してください。
+- 同梱フロントエンドライブラリの帰属・ライセンス全文は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
 - ライセンス：**Apache License 2.0**（[LICENSE](LICENSE)）

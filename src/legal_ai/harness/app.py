@@ -132,6 +132,7 @@ class LegalAiApp:
         session_id: str = "default-session",
         prior_messages: list[dict[str, Any]] | None = None,
         allow_web_search: bool = False,
+        domain_skill: str | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         session = await self.session_service.get_session(
             app_name="legal-ai-runtime", user_id=user_id, session_id=session_id
@@ -169,12 +170,17 @@ class LegalAiApp:
                         )
                     await self.session_service.append_event(session, ev)
 
-        # Persist per-turn Web Search toggle into ADK session state (author='user' with content=None avoids ADK unknown-agent warning)
+        # Persist per-turn Web Search toggle and dynamically chosen domain skill into ADK session state
         await self.session_service.append_event(
             session,
             Event(
                 author="user",
-                actions=EventActions(state_delta={"session:allow_web_search": bool(allow_web_search)}),
+                actions=EventActions(
+                    state_delta={
+                        "session:allow_web_search": bool(allow_web_search),
+                        "active_domain_skill": domain_skill,
+                    }
+                ),
             ),
         )
 

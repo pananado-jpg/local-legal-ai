@@ -3,6 +3,7 @@ skill_id: "domain/research/fsa_regulation"
 version: "0.1.0"
 extends: "core/01_research_base"
 agent: "researcher"
+description: "金融規制（金商法・銀行法・保険業法・資金決済法・犯収法等）、監督指針、金融庁パブコメ・Q&Aの専門調査"
 priority_sources: ["pub:law", "pub:fsa_pc", "pub:hanrei"]
 ---
 # 個別Skill：金融庁規制・パブコメ調査（金融インハウス特化）

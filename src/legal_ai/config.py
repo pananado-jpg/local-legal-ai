@@ -82,22 +82,38 @@ class RuntimeConfig(BaseModel):
         p = pathlib.Path(raw)
         if p.is_absolute():
             return p
-        root = base_dir or pathlib.Path(__file__).resolve().parents[2]
-        return (root / p).resolve()
+        pkg_dir = pathlib.Path(__file__).resolve().parent
+        root = base_dir or pkg_dir.parents[1]
+        cand = (root / p).resolve()
+        if cand.exists():
+            return cand
+        # R10-H10: Fallback to bundled assets when installed as a wheel outside the repo checkout
+        bundled = (pkg_dir / "_bundled" / p).resolve()
+        if bundled.exists():
+            return bundled
+        return cand
 
 
 def load_config(config_path: str | pathlib.Path | None = None) -> RuntimeConfig:
-    """設定を読み込む。LEGAL_AI_CONFIG 未指定時は安全側（runtime.local.yaml）を既定とし、
-    意図せず外部LLM（Gemini等）へ接続する事故（C-1）を防止する。
+    """設定を読み込む。LEGAL_AI_CONFIG 未指定時は、ユーザー作成の runtime.local.yaml があれば優先し、
+    未作成環境（新規クローン・CI・wheel導入）では安全な相対パス構成の runtime.example.yaml を使用する。
+    いずれの場合も allow_external_llm=False が既定となり外部LLM誤接続（C-1）を防止する。
     """
     env_path = os.environ.get("LEGAL_AI_CONFIG")
     if config_path is None and env_path:
         config_path = env_path
     if config_path is None:
-        cfg_dir = pathlib.Path(__file__).resolve().parents[2] / "config"
+        pkg_dir = pathlib.Path(__file__).resolve().parent
+        cfg_dir = pkg_dir.parents[1] / "config"
         local_default = cfg_dir / "runtime.local.yaml"
         example_default = cfg_dir / "runtime.example.yaml"
-        config_path = local_default if local_default.exists() else example_default
+        bundled_example = pkg_dir / "_bundled" / "config" / "runtime.example.yaml"
+        if local_default.exists():
+            config_path = local_default
+        elif example_default.exists():
+            config_path = example_default
+        else:
+            config_path = bundled_example
     p = pathlib.Path(config_path)
     data: dict[str, Any] = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
     cfg = RuntimeConfig.model_validate(data)

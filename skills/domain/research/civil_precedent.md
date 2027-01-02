@@ -3,6 +3,7 @@ skill_id: "domain/research/civil_precedent"
 version: "0.1.0"
 extends: "core/01_research_base"
 agent: "researcher"
+description: "民事紛争・損害賠償・契約解釈・最高裁判例および下級審裁判例の射程深掘り調査"
 priority_sources: ["pub:law", "pub:hanrei", "pub:fsa_pc"]
 ---
 # 個別Skill：民事紛争・判例深掘り調査

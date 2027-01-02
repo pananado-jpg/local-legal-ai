@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import hmac
 import json
 import logging
@@ -27,6 +26,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from sse_starlette.sse import EventSourceResponse
 
+from legal_ai import __version__ as _PKG_VERSION
+from legal_ai.bff.agent_runners import RunnerContext, build_default_registry
 from legal_ai.bff.direct_search import run_quick_search
 from legal_ai.bff.models import (
     _CSP_HEADER,
@@ -51,18 +52,12 @@ from legal_ai.bff.session_store import SessionStore
 from legal_ai.bff.writing_routes import register_writing_routes
 from legal_ai.config import RuntimeConfig, load_config
 from legal_ai.harness.agents.orchestrator import (
-    AgentRegistry,
-    AgentResult,
-    AgentSpec,
     LegalOrchestrator,
     SessionWorkspace,
-    _stream_local_chat_sync,
-    chat_reply_needs_research_escalation,
 )
 from legal_ai.harness.agents.writing_pipeline import LegalWriterApp
 from legal_ai.harness.model_factory import probe_local_openai_model
 from legal_ai.mcp_gateway.public_legal_service import PublicLegalService
-from legal_ai.schemas.writing import DocMetaHints, DraftingBundle
 
 STATIC_DIR = pathlib.Path(__file__).resolve().parent / "static"
 logger = logging.getLogger("legal_ai.bff")
@@ -110,7 +105,7 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
 
     app = FastAPI(
         title="local-legal-ai 3-Pane Workbench",
-        version="0.2.0",
+        version=_PKG_VERSION,
     )
 
     @app.middleware("http")
@@ -511,538 +506,34 @@ def create_app(cfg: RuntimeConfig | None = None, service: PublicLegalService | N
 
         async def _run_job() -> None:
             try:
-
-                async def _auto_chain_write(
-                    source_messages: list[dict[str, Any]],
-                ) -> AgentResult:
-                    writer_app, eff_llm = await _get_writer_app(use_llm=True)
-                    # R8-L3: Let DraftingBundle derive title from the substantive query instead of a greeting session title like "おはよう。"
-                    chat_user_prefix = (
-                        str(source_messages[0].get("text") or "").strip()[:32]
-                        if (
-                            len(source_messages) >= 2
-                            and source_messages[0].get("role") == "user"
-                            and str(source_messages[1].get("gate_status") or "") == "chat"
-                        )
-                        else None
-                    )
-                    explicit_title = None if (chat_user_prefix and rec.title == chat_user_prefix) else rec.title
-                    bundle = DraftingBundle.from_session_messages(
-                        source_messages,
-                        instruction=req.message,
-                        template_hint="legal_memo",
-                        doc_meta=DocMetaHints(title=explicit_title),
-                        session_id=session_id,
-                        matter_id=rec.matter_id,
-                    )
-
-                    async def _w_step(st_id: str, st_state: str, st_lbl: str) -> None:
-                        await _emit(
-                            "step_update",
-                            {"step": st_id, "status": st_state, "label": st_lbl},
-                        )
-
-                    async def _w_thought(author: str, delta: str) -> None:
-                        await _emit("thought_delta", {"author": author, "delta": delta})
-
-                    used_llm = eff_llm
-                    try:
-                        draft_res = await writer_app.draft(
-                            bundle,
-                            use_llm=eff_llm,
-                            on_step=_w_step,
-                            on_thought=_w_thought,
-                        )
-                        if eff_llm and not draft_res.docx_path:
-                            fb_res = await writer_app.draft(bundle, use_llm=False, on_step=_w_step)
-                            fb_res.gate_status = "escalated_to_human"
-                            fb_res.gate_errors = list(draft_res.gate_errors) + [
-                                e for e in fb_res.gate_errors if e not in draft_res.gate_errors
-                            ]
-                            fb_res.critic_rounds = draft_res.critic_rounds
-                            fb_res.critic_notes = list(draft_res.critic_notes) + [
-                                "AI構造化JSONの生成が規定ラウンド内で収束しなかったため、決定論テンプレートへフォールバックしてWord生成しました。"
-                            ]
-                            draft_res = fb_res
-                            used_llm = False
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        if eff_llm:
-                            logger.exception(
-                                "Auto-chained writing pipeline failed; falling back to deterministic renderer"
-                            )
-                            fb_res = await writer_app.draft(bundle, use_llm=False, on_step=_w_step)
-                            fb_res.gate_status = "escalated_to_human"
-                            fb_res.gate_errors.append(
-                                f"AI構造化起案でエラーが発生し決定論フォールバックへ切替えました ({type(exc).__name__}: {str(exc)[:180]})"
-                            )
-                            draft_res = fb_res
-                            used_llm = False
-                        else:
-                            raise
-
-                    if session_id in deleted_sessions or job_state.get("cancelled"):
-                        # H5: セッション削除・キャンセル済みならディスク上の孤児 .docx を即座に破棄
-                        if draft_res.docx_path:
-                            with contextlib.suppress(OSError):
-                                pathlib.Path(draft_res.docx_path).unlink(missing_ok=True)
-                        return AgentResult(agent="write", status="blocked", skip_remaining=True)
-                    res_dict = draft_res.model_dump()
-                    has_file = bool(res_dict.pop("docx_path", None))
-                    res_dict["download_url"] = f"/api/drafts/{draft_res.draft_id}/download" if has_file else None
-                    res_dict["used_llm"] = used_llm
-                    persisted = await asyncio.to_thread(store.persist_draft, draft_res.draft_id, session_id, res_dict)
-                    if not persisted:
-                        return AgentResult(agent="write", status="blocked", skip_remaining=True)
-                    draft_msg = {
-                        "role": "assistant",
-                        "mode": "writing",
-                        "text": f"Legal Memorandum（**{res_dict.get('docx_filename') or 'legal_memo.docx'}**・脚注 {len(res_dict.get('footnotes') or [])}件）を作成しました。",
-                        "at": _now_iso(),
-                        "citations": [],
-                        "gate_status": res_dict.get("gate_status", "passed"),
-                        "gate_errors": res_dict.get("gate_errors") or [],
-                        "draft": res_dict,
-                    }
-                    if session_id not in deleted_sessions:
-                        rec.messages.append(draft_msg)
-                        rec.updated_at = _now_iso()
-                        await asyncio.to_thread(store.persist_session, rec)
-                    await _emit("assistant_message", draft_msg)
-                    await _emit("draft_ready", res_dict)
-                    return AgentResult(
-                        agent="write",
-                        status="completed",
-                        message=draft_msg,
-                        draft=res_dict,
-                        gate_status=str(res_dict.get("gate_status") or "passed"),
-                    )
-
                 if req.mode == "adk":
-                    fallback_to_direct = False
-
-                    async def _run_chat_agent(
-                        ws: SessionWorkspace,
-                        emit: Any,
-                    ) -> AgentResult:
-                        await emit(
-                            "step_update",
-                            {
-                                "step": "chat_responder",
-                                "status": "running",
-                                "label": "応答を作成中...",
-                            },
-                        )
-                        try:
-                            reply_text, reasoning = await asyncio.to_thread(_stream_local_chat_sync, runtime_cfg, ws)
-                        except Exception as exc:  # noqa: BLE001
-                            logger.debug("Conversational chat fallback to research: %s", exc)
-                            return AgentResult(
-                                agent="chat",
-                                status="retry_step",
-                                replace_step=["research"],
-                                note="chat_llm_error",
-                            )
-                        if session_id in deleted_sessions or job_state.get("cancelled"):
-                            return AgentResult(agent="chat", status="blocked", skip_remaining=True)
-                        # Single thin safety net: if chat accidentally cited statutes/cases from memory, escalate to verified research
-                        if chat_reply_needs_research_escalation(reply_text):
-                            await emit("answer_reset", {})
-                            await emit(
-                                "step_update",
-                                {
-                                    "step": "chat_escalate",
-                                    "status": "done",
-                                    "label": "法令・判例確認のため法務調査エージェントへ切替",
-                                },
-                            )
-                            return AgentResult(
-                                agent="chat",
-                                status="retry_step",
-                                replace_step=["research"],
-                                note="escalated_statute_mention",
-                            )
-                        await emit("text_delta", {"author": "chat", "delta": reply_text})
-                        await emit(
-                            "step_update",
-                            {
-                                "step": "chat_responder",
-                                "status": "done",
-                                "label": "対話応答完了",
-                            },
-                        )
-                        chat_msg = {
-                            "role": "assistant",
-                            "text": reply_text,
-                            "thought_text": reasoning,
-                            "at": _now_iso(),
-                            "mode": "adk",
-                            "citations": [],
-                            "gate_status": "chat",
-                            "gate_errors": [],
-                        }
-                        if session_id not in deleted_sessions:
-                            rec.messages.append(chat_msg)
-                            ws.messages = list(rec.messages)
-                            rec.updated_at = _now_iso()
-                            await asyncio.to_thread(store.persist_session, rec)
-                        await emit("assistant_message", chat_msg)
-                        return AgentResult(
-                            agent="chat",
-                            status="completed",
-                            message=chat_msg,
-                            gate_status="chat",
-                        )
-
-                    async def _run_research_agent(
-                        ws: SessionWorkspace,
-                        emit: Any,
-                    ) -> AgentResult:
-                        nonlocal fallback_to_direct
-                        await emit(
-                            "step_update",
-                            {
-                                "step": "orchestrator",
-                                "status": "running",
-                                "label": "法務調査エージェントを起動中...",
-                            },
-                        )
-                        try:
-                            active_key = runtime_cfg.llm.model
-                            if runtime_cfg.llm.provider == "openai" and runtime_cfg.llm.model in (
-                                "auto",
-                                "openai/auto",
-                            ):
-                                probed = await asyncio.to_thread(
-                                    probe_local_openai_model,
-                                    runtime_cfg.llm.api_base,
-                                    1.5,
-                                )
-                                if not probed.get("online"):
-                                    raise RuntimeError(f"ローカルLLM未起動 ({runtime_cfg.llm.api_base})")
-                                active_key = str(probed.get("model_id"))
-                            async with adk_init_lock:
-                                if adk_app_holder.get("model_key") != active_key or adk_app_holder["instance"] is None:
-                                    from legal_ai.harness.app import LegalAiApp
-
-                                    adk_app_holder["instance"] = LegalAiApp(runtime_cfg, service=svc)
-                                    adk_app_holder["model_key"] = active_key
-                                adk_app = adk_app_holder["instance"]
-
-                            result: dict[str, Any] = {}
-                            thought_buf: list[str] = []
-                            text_buf: list[str] = []
-                            last_flush = asyncio.get_running_loop().time()
-
-                            async for ev in adk_app.ask_stream(
-                                req.message,
-                                session_id=session_id,
-                                prior_messages=prior_messages,
-                                allow_web_search=bool(req.web_search and runtime_cfg.web_search.enabled),
-                            ):
-                                if session_id in deleted_sessions:
-                                    return AgentResult(
-                                        agent="research",
-                                        status="blocked",
-                                        skip_remaining=True,
-                                    )
-                                now_t = asyncio.get_running_loop().time()
-                                ev_type = ev["type"]
-                                if ev_type == "thought_delta":
-                                    thought_buf.append(ev["delta"])
-                                    if len("".join(thought_buf)) >= 12 or (now_t - last_flush) >= 0.08:
-                                        await emit(
-                                            "thought_delta",
-                                            {
-                                                "author": ev["author"],
-                                                "delta": "".join(thought_buf),
-                                            },
-                                        )
-                                        thought_buf.clear()
-                                        last_flush = now_t
-                                elif ev_type == "text_delta":
-                                    if thought_buf:
-                                        await emit(
-                                            "thought_delta",
-                                            {
-                                                "author": ev["author"],
-                                                "delta": "".join(thought_buf),
-                                            },
-                                        )
-                                        thought_buf.clear()
-                                    text_buf.append(ev["delta"])
-                                    if len("".join(text_buf)) >= 8 or (now_t - last_flush) >= 0.06:
-                                        await emit(
-                                            "text_delta",
-                                            {
-                                                "author": ev["author"],
-                                                "delta": "".join(text_buf),
-                                            },
-                                        )
-                                        text_buf.clear()
-                                        last_flush = now_t
-                                elif ev_type == "step":
-                                    if thought_buf:
-                                        await emit(
-                                            "thought_delta",
-                                            {
-                                                "author": ev["step"],
-                                                "delta": "".join(thought_buf),
-                                            },
-                                        )
-                                        thought_buf.clear()
-                                    if text_buf:
-                                        await emit(
-                                            "text_delta",
-                                            {
-                                                "author": ev["step"],
-                                                "delta": "".join(text_buf),
-                                            },
-                                        )
-                                        text_buf.clear()
-                                    await emit(
-                                        "step_update",
-                                        {
-                                            "step": ev["step"],
-                                            "status": ev["status"],
-                                            "label": ev["label"],
-                                        },
-                                    )
-                                elif ev_type == "answer_reset":
-                                    text_buf.clear()
-                                    await emit("answer_reset", {})
-                                elif ev_type == "result":
-                                    if thought_buf:
-                                        await emit(
-                                            "thought_delta",
-                                            {
-                                                "author": "agent",
-                                                "delta": "".join(thought_buf),
-                                            },
-                                        )
-                                        thought_buf.clear()
-                                    if text_buf:
-                                        await emit(
-                                            "text_delta",
-                                            {
-                                                "author": "agent",
-                                                "delta": "".join(text_buf),
-                                            },
-                                        )
-                                        text_buf.clear()
-                                    result = ev["data"]
-
-                            if session_id in deleted_sessions:
-                                return AgentResult(
-                                    agent="research",
-                                    status="blocked",
-                                    skip_remaining=True,
-                                )
-                            pkt = result.get("research_packet") or {}
-                            citations = [
-                                {
-                                    "uri": a["uri"],
-                                    "title": a.get("title", a["uri"]),
-                                    "source_type": a.get("source_type", "law"),
-                                }
-                                for a in (pkt.get("authorities") or [])
-                            ]
-                            gate_st = result.get("gate_status") or "unknown"
-                            gate_errors = [
-                                _humanize_gate_error(str(e))
-                                for e in (pkt.get("missing_or_uncertain") or [])
-                                if str(e).strip()
-                            ]
-                            step_st = (
-                                "warning"
-                                if gate_st
-                                in (
-                                    "escalated_to_human",
-                                    "verification_unavailable",
-                                    "web_only",
-                                )
-                                else "done"
-                            )
-                            gate_label_map = {
-                                "passed": f"引用チェック完了（実在確認済 {len(citations)}件）",
-                                "clarification": "確認質問を出力",
-                                "no_hits": "該当資料なし（確認完了）",
-                                "web_only": f"Web参考情報のみ確認（一次資料なし・{len(citations)}件）",
-                                "verification_unavailable": "一部引用の照合通信エラー",
-                                "escalated_to_human": f"一部引用が未確認（要確認・確認済 {len(citations)}件）",
-                            }
-                            await emit(
-                                "step_update",
-                                {
-                                    "step": "gate1",
-                                    "status": step_st,
-                                    "label": gate_label_map.get(
-                                        gate_st,
-                                        f"引用チェック: {gate_st}（確認済 {len(citations)}件）",
-                                    ),
-                                },
-                            )
-                            assistant_msg = {
-                                "role": "assistant",
-                                "text": result.get("final_text") or "調査が完了しました。",
-                                "thought_text": result.get("thought_text") or "",
-                                "at": _now_iso(),
-                                "mode": "adk",
-                                "citations": citations,
-                                "gate_status": gate_st,
-                                "gate_errors": gate_errors,
-                                "research_packet": pkt,
-                            }
-                            if session_id not in deleted_sessions:
-                                # Auto-upgrade sidebar title when a session started with a chat greeting ("おはよう。"/"こんにちは。") and now has its first substantive research query
-                                if (
-                                    prior_messages
-                                    and any(str(m.get("gate_status") or "") == "chat" for m in prior_messages)
-                                    and all(
-                                        (m.get("role") == "user") or (str(m.get("gate_status") or "") == "chat")
-                                        for m in prior_messages
-                                    )
-                                    and rec.title == str(prior_messages[0].get("text") or "").strip()[:32]
-                                ):
-                                    rec.title = req.message[:32]
-                                rec.messages.append(assistant_msg)
-                                ws.messages = list(rec.messages)
-                                rec.updated_at = _now_iso()
-                                await asyncio.to_thread(store.persist_session, rec)
-                            await emit("assistant_message", assistant_msg)
-
-                            # Halt downstream steps (e.g. `write`) if clarification is needed or zero primary sources were verified
-                            has_primary = any(not str(c.get("uri") or "").startswith("web:") for c in citations)
-                            if gate_st == "clarification":
-                                return AgentResult(
-                                    agent="research",
-                                    status="needs_input",
-                                    skip_remaining=True,
-                                    message=assistant_msg,
-                                    gate_status=gate_st,
-                                    citations=citations,
-                                )
-                            if not has_primary and gate_st in (
-                                "escalated_to_human",
-                                "verification_unavailable",
-                                "no_hits",
-                                "web_only",
-                            ):
-                                return AgentResult(
-                                    agent="research",
-                                    status="blocked",
-                                    skip_remaining=True,
-                                    message=assistant_msg,
-                                    gate_status=gate_st,
-                                    citations=citations,
-                                    note="no_primary_citations",
-                                )
-                            return AgentResult(
-                                agent="research",
-                                status="completed",
-                                message=assistant_msg,
-                                gate_status=gate_st,
-                                citations=citations,
-                            )
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as e:  # noqa: BLE001
-                            fallback_to_direct = True
-                            await emit(
-                                "step_update",
-                                {
-                                    "step": "adk_fallback",
-                                    "status": "warning",
-                                    "label": f"ADK LLM接続不可のため高速実データ検索へ自動切替 ({type(e).__name__})",
-                                },
-                            )
-                            return AgentResult(
-                                agent="research",
-                                status="failed",
-                                skip_remaining=True,
-                                note=f"adk_unavailable:{type(e).__name__}",
-                            )
-
-                    async def _run_write_agent(
-                        ws: SessionWorkspace,
-                        emit: Any,
-                    ) -> AgentResult:
-                        if session_id in deleted_sessions:
-                            return AgentResult(agent="write", status="blocked", skip_remaining=True)
-                        try:
-                            return await _auto_chain_write(list(rec.messages))
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as w_exc:
-                            logger.exception("Auto-chained Word drafting failed")
-                            w_err = f"Wordメモの自動起案に失敗しました ({type(w_exc).__name__}: {str(w_exc)[:180]})"
-                            await emit(
-                                "step_update",
-                                {
-                                    "step": "writing_error",
-                                    "status": "warning",
-                                    "label": w_err,
-                                },
-                            )
-                            err_msg = {
-                                "role": "assistant",
-                                "text": w_err,
-                                "at": _now_iso(),
-                                "mode": "adk",
-                                "citations": [],
-                                "gate_status": "escalated_to_human",
-                                "gate_errors": [w_err],
-                            }
-                            if session_id not in deleted_sessions:
-                                rec.messages.append(err_msg)
-                                ws.messages = list(rec.messages)
-                                rec.updated_at = _now_iso()
-                                await asyncio.to_thread(store.persist_session, rec)
-                            await emit("assistant_message", err_msg)
-                            await emit("error", {"detail": w_err})
-                            return AgentResult(
-                                agent="write",
-                                status="failed",
-                                skip_remaining=True,
-                                note=w_err,
-                            )
-
-                    registry = AgentRegistry()
-                    registry.register(
-                        AgentSpec(
-                            name="chat",
-                            description="挨拶・お礼・雑談・進め方の相談・前提整理など、一次資料調査を伴わない自然な対話応答",
-                            runner=_run_chat_agent,
-                        )
+                    runner_ctx = RunnerContext(
+                        runtime_cfg=runtime_cfg,
+                        svc=svc,
+                        store=store,
+                        rec=rec,
+                        prior_messages=prior_messages,
+                        req=req,
+                        session_id=session_id,
+                        job_state=job_state,
+                        adk_init_lock=adk_init_lock,
+                        adk_app_holder=adk_app_holder,
+                        get_writer_app=_get_writer_app,
                     )
-                    registry.register(
-                        AgentSpec(
-                            name="research",
-                            description="法令・改正新旧対照・監督指針・公式Q&A・パブコメ・当局新着・判例・Web検索を用いた厳格な法務調査と引用検証",
-                            runner=_run_research_agent,
-                        )
-                    )
-                    registry.register(
-                        AgentSpec(
-                            name="write",
-                            description="セッション内の調査結果や提供素材から DraftingBundle を組み立て、構造化起案・レビューを経て Word (.docx) を生成",
-                            runner=_run_write_agent,
-                        )
-                    )
-
+                    registry = build_default_registry(runner_ctx)
                     ws = SessionWorkspace(
                         session_id=session_id,
                         user_message=req.message,
                         messages=list(prior_messages),
                         matter_id=rec.matter_id,
                         allow_web_search=bool(req.web_search and runtime_cfg.web_search.enabled),
+                        documents=list(req.documents or []),
                     )
                     orchestrator = LegalOrchestrator(runtime_cfg, registry)
                     plan = await orchestrator.plan(ws)
                     step_results = await orchestrator.run_turn(ws, _emit, plan_override=plan)
 
-                    if not fallback_to_direct:
+                    if not runner_ctx.fallback_to_direct:
                         # Notify if downstream `write` was intentionally skipped because research found no primary sources
                         if (
                             "write" in plan.steps

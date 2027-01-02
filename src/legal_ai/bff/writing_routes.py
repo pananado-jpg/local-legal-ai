@@ -89,33 +89,7 @@ def register_writing_routes(
             raise HTTPException(status_code=400, detail=str(exc.args[0])) from exc
 
         async def _execute_draft() -> tuple[Any, bool]:
-            used_llm_local = eff_llm
-            try:
-                res_obj = await writer_app.draft(bundle, use_llm=eff_llm)
-                if eff_llm and not res_obj.docx_path:
-                    fb_res = await writer_app.draft(bundle, use_llm=False)
-                    fb_res.gate_status = "escalated_to_human"
-                    fb_res.gate_errors = list(res_obj.gate_errors) + [
-                        e for e in fb_res.gate_errors if e not in res_obj.gate_errors
-                    ]
-                    fb_res.critic_rounds = res_obj.critic_rounds
-                    fb_res.critic_notes = list(res_obj.critic_notes) + [
-                        "AI構造化JSONの生成が規定ラウンド内で収束しなかったため、決定論テンプレートへフォールバックしてWord生成しました。"
-                    ]
-                    return fb_res, False
-                return res_obj, used_llm_local
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                if eff_llm:
-                    logger.exception("Writing LLM pipeline failed; falling back to deterministic renderer")
-                    fb_res = await writer_app.draft(bundle, use_llm=False)
-                    fb_res.gate_status = "escalated_to_human"
-                    fb_res.gate_errors.append(
-                        f"AI構造化起案でエラーが発生し決定論フォールバックへ切替えました ({type(exc).__name__}: {str(exc)[:180]})"
-                    )
-                    return fb_res, False
-                raise
+            return await writer_app.draft_with_fallback(bundle, use_llm=eff_llm)
 
         draft_task = asyncio.create_task(_execute_draft())
         active_jobs.setdefault(session_id, set()).add(draft_task)
@@ -148,33 +122,7 @@ def register_writing_routes(
         except KeyError as exc:
             raise HTTPException(status_code=400, detail=str(exc.args[0])) from exc
 
-        used_llm = eff_llm
-        try:
-            draft_res = await writer_app.draft(req.bundle, use_llm=eff_llm)
-            if eff_llm and not draft_res.docx_path:
-                fb_res = await writer_app.draft(req.bundle, use_llm=False)
-                fb_res.gate_status = "escalated_to_human"
-                fb_res.gate_errors = list(draft_res.gate_errors) + [
-                    e for e in fb_res.gate_errors if e not in draft_res.gate_errors
-                ]
-                fb_res.critic_rounds = draft_res.critic_rounds
-                fb_res.critic_notes = list(draft_res.critic_notes) + [
-                    "AI構造化JSONの生成が規定ラウンド内で収束しなかったため、決定論テンプレートへフォールバックしてWord生成しました。"
-                ]
-                draft_res = fb_res
-                used_llm = False
-        except Exception as exc:
-            if eff_llm:
-                logger.exception("Standalone writing LLM pipeline failed; falling back to deterministic renderer")
-                fb_res = await writer_app.draft(req.bundle, use_llm=False)
-                fb_res.gate_status = "escalated_to_human"
-                fb_res.gate_errors.append(
-                    f"AI構造化起案でエラーが発生し決定論フォールバックへ切替えました ({type(exc).__name__}: {str(exc)[:180]})"
-                )
-                draft_res = fb_res
-                used_llm = False
-            else:
-                raise
+        draft_res, used_llm = await writer_app.draft_with_fallback(req.bundle, use_llm=eff_llm)
         res_dict = draft_res.model_dump()
         has_file = bool(res_dict.pop("docx_path", None))
         res_dict["download_url"] = f"/api/drafts/{draft_res.draft_id}/download" if has_file else None
@@ -284,42 +232,12 @@ def register_writing_routes(
 
         async def _run_draft_job() -> None:
             try:
-                used_llm = eff_llm
-                try:
-                    draft_res = await writer_app.draft(
-                        bundle,
-                        use_llm=eff_llm,
-                        on_step=_on_step,
-                        on_thought=_on_thought,
-                    )
-                    if eff_llm and not draft_res.docx_path:
-                        fb_res = await writer_app.draft(bundle, use_llm=False, on_step=_on_step)
-                        fb_res.gate_status = "escalated_to_human"
-                        fb_res.gate_errors = list(draft_res.gate_errors) + [
-                            e for e in fb_res.gate_errors if e not in draft_res.gate_errors
-                        ]
-                        fb_res.critic_rounds = draft_res.critic_rounds
-                        fb_res.critic_notes = list(draft_res.critic_notes) + [
-                            "AI構造化JSONの生成が規定ラウンド内で収束しなかったため、決定論テンプレートへフォールバックしてWord生成しました。"
-                        ]
-                        draft_res = fb_res
-                        used_llm = False
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    if eff_llm:
-                        logger.exception(
-                            "Streaming writing LLM pipeline failed; falling back to deterministic renderer"
-                        )
-                        fb_res = await writer_app.draft(bundle, use_llm=False, on_step=_on_step)
-                        fb_res.gate_status = "escalated_to_human"
-                        fb_res.gate_errors.append(
-                            f"AI構造化起案でエラーが発生し決定論フォールバックへ切替えました ({type(exc).__name__}: {str(exc)[:180]})"
-                        )
-                        draft_res = fb_res
-                        used_llm = False
-                    else:
-                        raise
+                draft_res, used_llm = await writer_app.draft_with_fallback(
+                    bundle,
+                    use_llm=eff_llm,
+                    on_step=_on_step,
+                    on_thought=_on_thought,
+                )
 
                 if session_id in deleted_sessions or job_state.get("cancelled"):
                     # H5: セッション削除・キャンセル済みならディスク上の孤児 .docx を即座に破棄
@@ -337,6 +255,7 @@ def register_writing_routes(
 
                 assistant_msg = {
                     "role": "assistant",
+                    "agent": "writer",
                     "mode": "writing",
                     "text": f"Legal Memorandum（**{res_dict.get('docx_filename') or 'legal_memo.docx'}**・脚注 {len(res_dict.get('footnotes') or [])}件）を作成しました。",
                     "at": _now_iso(),

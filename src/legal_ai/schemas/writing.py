@@ -6,7 +6,7 @@ import datetime as dt
 import uuid
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .research import AuthorityItem
 
@@ -149,17 +149,30 @@ class DraftingBundle(BaseModel):
             txt = str(m.get("text") or "").strip()
             at = m.get("at")
             gs = str(m.get("gate_status") or "").strip()
-            # R7-M1 & R8-M1: Skip chat assistant replies (not research results), but KEEP user messages as materials so user-stated facts in chat turns are never lost
-            if role != "user" and gs == "chat":
+            # R7-M1, R8-M1 & R10-H7: Skip chat assistant replies and past writing-output cards
+            # (so prior Word drafting escalations never pollute subsequent memos or upstream_warnings).
+            msg_mode = str(m.get("mode") or "").strip()
+            if role != "user" and (gs == "chat" or msg_mode == "writing"):
                 continue
+            msg_agent = str(m.get("agent") or "").strip()
+            if role == "user":
+                mat_source: Literal["user", "researcher", "interview", "reviewer", "attachment", "other"] = "user"
+            elif msg_agent in ("reviewer", "interview", "researcher"):
+                mat_source = msg_agent  # type: ignore[assignment]
+            else:
+                mat_source = "researcher"
             if txt:
                 if role == "user":
                     bundle.append_material(txt, source="user", title=f"相談・質問 #{idx}", at=at)
                 else:
+                    label_prefix = {
+                        "reviewer": "レビュー結果",
+                        "interview": "ヒアリング結果",
+                    }.get(mat_source, "調査結果")
                     bundle.append_material(
                         txt,
-                        source="researcher",
-                        title=f"調査結果 #{idx} ({m.get('mode', 'research')})",
+                        source=mat_source,
+                        title=f"{label_prefix} #{idx} ({msg_mode or 'research'})",
                         at=at,
                     )
             pkt = m.get("research_packet")
@@ -199,6 +212,18 @@ class CriticIssue(BaseModel):
     section_ref: str = Field(default="全体", description="指摘対象の節番号・箇所")
     problem: str = Field(description="問題点（根拠不足・論理飛躍・論点漏れ・書式違反）")
     fix_instruction: str = Field(description="具体的な修正指示")
+
+    @field_validator("severity", mode="before")
+    @classmethod
+    def _normalize_severity(cls, v: Any) -> str:
+        s = str(v or "major").strip().lower()
+        if s in ("critical", "major", "minor"):
+            return s
+        if s in ("high", "blocker", "error"):
+            return "critical"
+        if s in ("low", "info", "suggestion"):
+            return "minor"
+        return "major"
 
 
 class CriticReview(BaseModel):

@@ -24,6 +24,35 @@ class SkillLoader:
         self.skills_dir = skills_dir
         self._cache: dict[str, tuple[dict, str]] = {}
 
+    def list_domain_skills(self, agent: str | None = None) -> list[dict[str, str]]:
+        """R10-H8: Dynamically discover `skills/domain/**/*.md` from YAML frontmatter."""
+        domain_dir = self.skills_dir / "domain"
+        if not domain_dir.exists():
+            return []
+        out: list[dict[str, str]] = []
+        for md_path in sorted(domain_dir.rglob("*.md")):
+            rel = md_path.relative_to(self.skills_dir).with_suffix("").as_posix()
+            meta, body = self.load(rel)
+            sk_agent = str(meta.get("agent") or "").strip()
+            if agent and sk_agent and sk_agent != agent:
+                continue
+            skill_id = str(meta.get("skill_id") or rel).strip()
+            desc = str(meta.get("description") or "").strip()
+            if not desc:
+                for line in body.splitlines():
+                    s = line.strip()
+                    if s.startswith("#"):
+                        desc = s.lstrip("#").strip()
+                        break
+            out.append(
+                {
+                    "skill_id": skill_id,
+                    "agent": sk_agent,
+                    "description": desc or skill_id,
+                }
+            )
+        return out
+
     def load(self, skill_id: str, required: bool = False) -> tuple[dict, str]:
         if skill_id in self._cache:
             return self._cache[skill_id]

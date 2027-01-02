@@ -65,7 +65,7 @@ def service(sample_cfg: RuntimeConfig) -> PublicLegalService:
 
 
 def test_local_only_failsafe() -> None:
-    local_cfg = load_config(REPO_ROOT / "config" / "runtime.local.yaml")
+    local_cfg = load_config(REPO_ROOT / "config" / "runtime.local.example.yaml")
     assert_local_only_if_required(local_cfg)
 
     bad_host = local_cfg.model_copy(deep=True)

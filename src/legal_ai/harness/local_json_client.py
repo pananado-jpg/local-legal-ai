@@ -19,15 +19,24 @@ import re
 import urllib.error
 import urllib.request
 from typing import Any
+from urllib.parse import urlparse
 
 from legal_ai.config import RuntimeConfig
-from legal_ai.harness.model_factory import probe_local_openai_model
+from legal_ai.harness.model_factory import LOCAL_HOSTS, probe_local_openai_model
 
 logger = logging.getLogger(__name__)
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 
 # Direct opener that ignores HTTP(S)_PROXY so localhost calls never leak to a corporate proxy
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def is_loopback_api_base(api_base: str | None) -> bool:
+    """Return True iff api_base points to a local loopback host (127.0.0.1 / localhost / ::1)."""
+    if not api_base:
+        return False
+    host = (urlparse(api_base).hostname or "").lower()
+    return host in LOCAL_HOSTS
 
 
 def extract_json_dict(raw: Any) -> dict[str, Any] | None:
@@ -91,18 +100,28 @@ def call_local_llm_json(
     max_tokens: int = 256,
     timeout_sec: float = 12.0,
     allow_plain_retry_on_400: bool = False,
+    allow_truncated: bool = False,
 ) -> dict[str, Any] | None:
     """Call the local OpenAI-compatible LLM with Assistant Prefill and parse a single JSON dict.
 
     Returns None if the local LLM is offline, unreachable, or returns invalid JSON.
+    When ``allow_truncated=True`` and the server hits ``finish_reason == "length"``,
+    returns ``{"_truncated": True, "_raw": combined_text}`` so callers (e.g. Critic)
+    can salvage completed items fail-closed instead of discarding the entire output.
     """
-    if cfg.llm.provider != "openai" or not cfg.llm.api_base:
+    if cfg.llm.provider != "openai" or not cfg.llm.api_base or not is_loopback_api_base(cfg.llm.api_base):
         return None
     probed = probe_local_openai_model(cfg.llm.api_base, timeout_sec=1.2)
     if not probed.get("online"):
         return None
 
-    model_id = str(probed.get("model_id") or cfg.llm.model).removeprefix("openai/")
+    # R10-H3: Prefer explicitly configured model (e.g. multi-model Ollama); fall back to auto-detected /models[0]
+    configured_id = str(cfg.llm.model or "").removeprefix("openai/").strip()
+    probed_models = [str(m) for m in (probed.get("models") or []) if m]
+    if configured_id and configured_id != "auto" and (not probed_models or configured_id in probed_models):
+        model_id = configured_id
+    else:
+        model_id = str(probed.get("model_id") or configured_id)
     url = cfg.llm.api_base.rstrip("/") + "/chat/completions"
     headers = {
         "Content-Type": "application/json",
@@ -171,15 +190,18 @@ def call_local_llm_json(
     choices = raw_body.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         return None
-    if choices[0].get("finish_reason") == "length":
-        logger.debug("Local LLM JSON truncated at max_tokens=%s", max_tokens)
-        return None
     msg = choices[0].get("message")
     if not isinstance(msg, dict):
         return None
     content = str(msg.get("content") or "").strip()
+    combined = (prefill + content) if (used_prefill and content and not content.startswith(prefill)) else content
+    if choices[0].get("finish_reason") == "length":
+        logger.debug("Local LLM JSON truncated at max_tokens=%s", max_tokens)
+        if allow_truncated and combined:
+            return {"_truncated": True, "_raw": combined}
+        return None
     if used_prefill and content and not content.startswith(prefill):
-        joined = extract_json_dict(prefill + content)
+        joined = extract_json_dict(combined)
         if joined is not None:
             return joined
     return extract_json_dict(content)

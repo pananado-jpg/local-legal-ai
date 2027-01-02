@@ -37,6 +37,7 @@ from legal_ai.harness.citation_scanner import (
     _has_legal_conclusion,
     _normalize_for_legal_scan,
 )
+from legal_ai.harness.intent import detect_review_intent, detect_writing_intent
 from legal_ai.harness.local_json_client import _NO_PROXY_OPENER, call_local_llm_json
 from legal_ai.harness.model_factory import build_model, probe_local_openai_model
 from legal_ai.harness.skill_loader import SkillLoader
@@ -57,6 +58,7 @@ class ExecutionPlan:
     steps: list[str]
     reason: str = ""
     method: Literal["local_llm", "fallback"] = "local_llm"
+    domain_skill: str | None = None
 
 
 @dataclass
@@ -87,6 +89,10 @@ class SessionWorkspace:
     messages: list[dict[str, Any]]
     matter_id: str | None = None
     allow_web_search: bool = False
+    # R10-H6: Attached document payload seam for Reviewer / Contract analysis (bypasses 4,000-char chat input cap)
+    documents: list[dict[str, Any]] = field(default_factory=list)
+    # R10-H8: Dynamically selected optional domain skill (0..1 from skills/domain/**, None if general)
+    active_domain_skill: str | None = None
     # Thin hook for future multi-turn stateful workflows (e.g. {"name": "interview", "stage": "gathering_facts"})
     active_workflow: dict[str, Any] | None = None
     step_results: list[AgentResult] = field(default_factory=list)
@@ -94,6 +100,23 @@ class SessionWorkspace:
     @property
     def has_prior_assistant(self) -> bool:
         return any(m.get("role") == "assistant" for m in self.messages)
+
+    @property
+    def has_attached_documents(self) -> bool:
+        return any(str(d.get("text") or "").strip() for d in self.documents if isinstance(d, dict))
+
+    @property
+    def has_prior_material(self) -> bool:
+        return (
+            self.has_attached_documents
+            or any(
+                m.get("role") == "assistant"
+                and str(m.get("gate_status") or "") != "chat"
+                and str(m.get("mode") or "") != "writing"
+                for m in self.messages
+            )
+            or sum(1 for m in self.messages if m.get("role") == "user") > 1
+        )
 
     @property
     def has_verified_primary_citations(self) -> bool:
@@ -118,6 +141,10 @@ class AgentSpec:
     name: str
     description: str
     runner: AgentRunner
+    # R10-H6: Declarative material flow & Planner hints so new agents (e.g. `review`) plug in with 1 registration
+    produces_material: bool = False
+    requires_material: bool = False
+    planner_hint: str = ""
 
 
 class AgentRegistry:
@@ -135,8 +162,20 @@ class AgentRegistry:
     def names(self) -> list[str]:
         return list(self._specs.keys())
 
+    def default_material_producer(self) -> str | None:
+        if "research" in self._specs and self._specs["research"].produces_material:
+            return "research"
+        for s in self._specs.values():
+            if s.produces_material:
+                return s.name
+        return "research" if "research" in self._specs else None
+
     def catalog_prompt(self) -> str:
-        return "\n".join(f'- "{s.name}": {s.description}' for s in self._specs.values())
+        lines: list[str] = []
+        for s in self._specs.values():
+            hint = f"（{s.planner_hint}）" if s.planner_hint else ""
+            lines.append(f'- "{s.name}": {s.description}{hint}')
+        return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -145,15 +184,18 @@ class AgentRegistry:
 
 _PLANNER_SYSTEM_PROMPT = (
     "あなたは企業法務・金融法務向けマルチエージェントシステムの「司令塔（Planner）」である。\n"
-    "あなたの仕事は、ユーザー発言とセッション状況を見て、利用可能なエージェント一覧から**今回実行すべき最小限のステップ列（steps）**を決めることだけである。\n"
-    '必ず次のJSONオブジェクト1個のみを出力せよ: {"steps": ["..."], "reason": "簡潔な理由"}\n\n'
+    "あなたの仕事は、ユーザー発言とセッション状況を見て、利用可能なエージェント一覧から**今回実行すべき最小限のステップ列（steps）**と、"
+    "該当する場合のみ個別専門Skill（`domain_skill`、該当なければ `null`）を決めることだけである。\n"
+    '必ず次のJSONオブジェクト1個のみを出力せよ: {"steps": ["..."], "domain_skill": null, "reason": "簡潔な理由"}\n\n'
     "判断原則：\n"
     '1. 挨拶（おはよう・こんにちは・ありがとう等）、雑談、進め方の相談、操作質問、または法務調査を伴わない単純な返事・確認だけなら `["chat"]` を選ぶ。\n'
     '2. 法令・条文・改正内容・監督指針・公式Q&A・パブコメ・判例・規制要件・適法性・実務論点についての質問・調査依頼なら `["research"]` を選ぶ。\n'
-    '3. すでにセッション内に十分な調査結果や素材があり、それをWordメモ・文書にまとめる依頼（「今の内容をメモにして」「Wordにして」等）なら `["write"]` を選ぶ。\n'
-    '4. 新たな法務テーマの調査と文書化を同時に依頼された場合（「〇〇の規制改正を調べてメモにして」「〇〇についてまとめてWord化して」等）は `["research", "write"]` を選ぶ。\n'
-    '5. 法的判断・規制内容に関わるか微妙な場合は、記憶回答を避けるため安全側として `["research"]` を選ぶこと。\n'
-    "6. JSON以外のテキスト・Markdown記号は出力しないこと。"
+    '3. 添付文書や契約書等の審査・レビュー依頼で利用可能なエージェントに `review` がある場合は `["review"]`（文書化も求めるなら `["review", "write"]`）を選ぶ。\n'
+    '4. すでにセッション内に十分な調査結果や素材があり、それをWordメモ・文書にまとめる依頼（「今の内容をメモにして」「Wordにして」等）なら `["write"]` を選ぶ。\n'
+    '5. 新たな法務テーマの調査と文書化を同時に依頼された場合（「〇〇の規制改正を調べてメモにして」「〇〇についてまとめてWord化して」等）は `["research", "write"]` を選ぶ。\n'
+    '6. 法的判断・規制内容に関わるか微妙な場合は、記憶回答を避けるため安全側として `["research"]` を選ぶこと。\n'
+    "7. `domain_skill` は、提示された個別専門Skill一覧に明確に該当する専門分野があるときだけそのIDを選び、該当しない一般法務・労働法・知財等では必ず `null` にすること。\n"
+    "8. JSON以外のテキスト・Markdown記号は出力しないこと。"
 )
 
 
@@ -161,6 +203,9 @@ def _summarize_workspace_for_planner(ws: SessionWorkspace) -> str:
     lines = [
         f"- 既存メッセージ数: {len(ws.messages)}件（AI調査結果あり: {'はい' if ws.has_prior_assistant else 'いいえ'} / 検証済一次資料あり: {'はい' if ws.has_verified_primary_citations else 'いいえ'}）"
     ]
+    if ws.has_attached_documents:
+        doc_titles = [str(d.get("title") or d.get("doc_id") or "添付文書")[:48] for d in ws.documents[:5]]
+        lines.append(f"- 添付文書あり ({len(ws.documents)}件): {', '.join(doc_titles)}")
     if ws.active_workflow:
         lines.append(f"- 進行中ワークフロー: {json.dumps(ws.active_workflow, ensure_ascii=False)}")
     recent = ws.messages[-4:]
@@ -174,13 +219,51 @@ def _summarize_workspace_for_planner(ws: SessionWorkspace) -> str:
     return "\n".join(lines)
 
 
-def _fallback_plan(ws: SessionWorkspace, available: set[str]) -> ExecutionPlan:
-    """Offline / non-local fallback when the local Planner LLM is unreachable."""
-    from legal_ai.bff.models import _detect_writing_intent
+def _enforce_step_dependencies(
+    steps: list[str],
+    registry: AgentRegistry,
+    ws: SessionWorkspace,
+) -> list[str]:
+    """R10-H6: Declarative dependency check replacing hardcoded `['research', 'write']` overwrite.
 
-    w_intent = _detect_writing_intent(ws.user_message, ws.has_prior_assistant)
+    If a step requires material (`spec.requires_material` or default `"write"`) and the workspace has
+    no prior material AND no preceding step produces material (`spec.produces_material` or default
+    `"research"`), insert the default material producer right before it (replacing a redundant leading
+    `"chat"` step). Thus `['review', 'write']` (where `review` produces material) is preserved untouched!
+    """
+    out: list[str] = []
+    has_mat = ws.has_prior_material
+    producer = registry.default_material_producer()
+    for name in steps:
+        spec = registry.get(name)
+        if spec is None:
+            continue
+        needs_mat = spec.requires_material or (spec.name == "write")
+        makes_mat = spec.produces_material or (spec.name == "research")
+        if needs_mat and not has_mat:
+            if producer and producer != name and producer not in out:
+                if out == ["chat"]:
+                    out = [producer]
+                else:
+                    out.append(producer)
+                has_mat = True
+        if not out or out[-1] != name:
+            out.append(name)
+        if makes_mat:
+            has_mat = True
+    return out[:4]
+
+
+def _fallback_plan(ws: SessionWorkspace, registry: AgentRegistry) -> ExecutionPlan:
+    """Offline / non-local fallback when the local Planner LLM is unreachable (R10-H6 + R10-M9)."""
+    available = set(registry.names())
+    w_intent = detect_writing_intent(ws.user_message, ws.has_prior_material)
+    if "review" in available and detect_review_intent(ws.user_message, ws.has_attached_documents):
+        steps = ["review", "write"] if (w_intent and "write" in available) else ["review"]
+        return ExecutionPlan(steps=steps, reason="fallback:review", method="fallback")
     if w_intent == "write_only" and "write" in available:
-        return ExecutionPlan(steps=["write"], reason="fallback:write_only", method="fallback")
+        steps = _enforce_step_dependencies(["write"], registry, ws)
+        return ExecutionPlan(steps=steps, reason="fallback:write_only", method="fallback")
     if w_intent == "research_then_write" and {"research", "write"} <= available:
         return ExecutionPlan(
             steps=["research", "write"],
@@ -197,14 +280,27 @@ def plan_execution(
     ws: SessionWorkspace,
     *,
     timeout_sec: float = 10.0,
+    domain_skills: list[dict[str, str]] | None = None,
 ) -> ExecutionPlan:
-    """Decide the ordered specialist agent sequence via fast local-LLM JSON prefill (~1s)."""
+    """Decide the ordered specialist agent sequence and optional domain skill via fast local-LLM JSON prefill (~1s)."""
     available = set(registry.names())
     if not available:
         raise ValueError("AgentRegistry has no registered agents")
 
+    if domain_skills is None:
+        try:
+            domain_skills = SkillLoader(cfg.resolve_path(cfg.paths.skills_dir)).list_domain_skills()
+        except Exception:  # noqa: BLE001
+            domain_skills = []
+    valid_domain_ids = {d["skill_id"] for d in domain_skills if d.get("skill_id")}
+    domain_block = ""
+    if domain_skills:
+        dom_lines = "\n".join(f'- "{d["skill_id"]}": {d["description"]}' for d in domain_skills)
+        domain_block = f"\n\n## 利用可能な個別専門Skill（該当なしなら null）\n{dom_lines}"
+
     user_prompt = (
-        f"## 利用可能なエージェント\n{registry.catalog_prompt()}\n\n"
+        f"## 利用可能なエージェント\n{registry.catalog_prompt()}"
+        f"{domain_block}\n\n"
         f"## 現在のセッション状況\n{_summarize_workspace_for_planner(ws)}\n\n"
         f"## 今回のユーザー発言\n{ws.user_message[:800]}"
     )
@@ -213,32 +309,29 @@ def plan_execution(
         system_prompt=_PLANNER_SYSTEM_PROMPT,
         user_prompt=user_prompt,
         prefill='{"steps": ["',
-        max_tokens=160,
+        max_tokens=200,
         timeout_sec=timeout_sec,
     )
     if isinstance(parsed, dict) and isinstance(parsed.get("steps"), list):
-        valid_steps: list[str] = []
+        raw_steps: list[str] = []
         for s in parsed["steps"]:
             name = str(s).strip()
-            if name in available and (not valid_steps or valid_steps[-1] != name):
-                valid_steps.append(name)
-        # R7-M2: Never allow `write` without prior material OR an earlier `research` step
-        has_prior_material = (
-            any(m.get("role") == "assistant" and str(m.get("gate_status") or "") != "chat" for m in ws.messages)
-            or sum(1 for m in ws.messages if m.get("role") == "user") > 1
+            if name in available and (not raw_steps or raw_steps[-1] != name):
+                raw_steps.append(name)
+        valid_steps = _enforce_step_dependencies(raw_steps, registry, ws)
+        raw_dom = parsed.get("domain_skill")
+        chosen_dom = (
+            str(raw_dom).strip() if isinstance(raw_dom, str) and str(raw_dom).strip() in valid_domain_ids else None
         )
-        if "write" in valid_steps and "research" in available:
-            w_idx = valid_steps.index("write")
-            if "research" not in valid_steps[:w_idx] and not has_prior_material:
-                valid_steps = ["research", "write"]
         if valid_steps:
             return ExecutionPlan(
-                steps=valid_steps[:4],
+                steps=valid_steps,
                 reason=str(parsed.get("reason") or "")[:160],
                 method="local_llm",
+                domain_skill=chosen_dom,
             )
 
-    return _fallback_plan(ws, available)
+    return _fallback_plan(ws, registry)
 
 
 # ---------------------------------------------------------------------------
@@ -359,6 +452,8 @@ class LegalOrchestrator:
     ) -> list[AgentResult]:
         """Plan & execute the agent sequence for one user turn with dynamic replanning support."""
         plan = plan_override or await self.plan(ws)
+        if plan.domain_skill is not None:
+            ws.active_domain_skill = plan.domain_skill
         queue: list[str] = list(plan.steps)
         executed = 0
 
@@ -408,16 +503,21 @@ def build_orchestrator(
         override_model=override_model,
     )
 
+    available_domain_skills = skill_loader.list_domain_skills(agent="researcher")
+    allowed_domain_ids = {d["skill_id"] for d in available_domain_skills}
+    domain_catalog_lines = (
+        "\n".join(f"   - {d['description']} → `{d['skill_id']}`" for d in available_domain_skills)
+        or "   - 該当専門Skillなし → `null`（汎用調査）"
+    )
+
     def set_research_context(
-        domain_skill: str,
+        domain_skill: str | None = None,
         matter_id: str | None = None,
         tool_context: ToolContext | None = None,
     ) -> dict[str, Any]:
-        """調査に適用する個別業務Skillと案件IDを session.state に設定する。
-        domain_skill: 'domain/research/fsa_regulation' または 'domain/research/civil_precedent'
-        """
-        allowed = {"domain/research/fsa_regulation", "domain/research/civil_precedent"}
-        chosen = domain_skill if domain_skill in allowed else "domain/research/fsa_regulation"
+        """調査に適用する個別業務Skill（該当なし時は None）と案件IDを session.state に設定する。"""
+        raw_dom = (domain_skill or "").strip()
+        chosen: str | None = raw_dom if raw_dom in allowed_domain_ids else None
         if tool_context is not None:
             from legal_ai.harness.agents.research_pipeline import make_turn_reset_state
 
@@ -448,9 +548,8 @@ def build_orchestrator(
             role_appendix=(
                 "## あなたの役割：⑤ 司令塔（LegalOrchestrator）\n"
                 "あなたは企業法務・金融機関インハウス向け法務AIの窓口である。\n"
-                "1. 法令・金融庁パブコメ・判例の調査が必要な相談を受けたら、まず `set_research_context` で適切な個別Skillを設定する：\n"
-                "   - 金融規制・監督指針・パブコメ・業法照会 → `domain/research/fsa_regulation`\n"
-                "   - 民事紛争・損害賠償・契約解釈・判例深掘り → `domain/research/civil_precedent`\n"
+                "1. 法令・監督指針・パブコメ・判例等の調査が必要な相談を受けたら、まず `set_research_context` で適切な個別Skillを設定する（該当しない一般分野では空/未指定でよい）：\n"
+                f"{domain_catalog_lines}\n"
                 "2. 続いて直ちにサブエージェント `ResearchPipeline` へ委譲する（司令塔自身で記憶から法令や判例を答えてはならない）。\n"
                 "3. `ResearchPipeline` 完了後、`get_verified_research_packet` で関所1通過済みの `ResearchPacket` を確認し、\n"
                 "   - 見つかった一次資料を必ず統一URI（`[law:...]` `[fsa_pc:...]` `[hanrei:...]`）付きで整理して報告する。\n"

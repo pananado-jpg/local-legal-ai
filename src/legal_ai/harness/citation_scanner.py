@@ -80,28 +80,57 @@ _WESTERN_DATE_RE = re.compile(
 )
 _NON_STATUTE_COUNT_PREFIX_RE = re.compile(r"(?:全|計|合計|約|収録条数:?|条数:?|残り|計約)$")
 _IGNORED_SCHEMES = frozenset({"http", "https", "mailto", "tel", "ftp", "data"})
-_LAW_PRONOUNS = frozenset(
+_SUB_RULE_PRONOUNS = frozenset(
     {
-        "同法",
-        "本法",
-        "当該法",
-        "法",
-        "同施行令",
-        "本施行令",
-        "同令",
-        "本令",
-        "令",
+        "同内閣府令",
+        "本内閣府令",
+        "当該内閣府令",
+        "内閣府令",
         "同府令",
         "本府令",
+        "当該府令",
         "府令",
+        "同省令",
+        "本省令",
+        "当該省令",
+        "省令",
         "同施行規則",
         "本施行規則",
+        "当該施行規則",
         "同規則",
         "本規則",
+        "当該規則",
         "規則",
     }
 )
+_SUB_ORDER_PRONOUNS = frozenset(
+    {
+        "同施行令",
+        "本施行令",
+        "当該施行令",
+        "同政令",
+        "本政令",
+        "当該政令",
+    }
+)
+# R10-M2: 「同令」「本令」「当該令」「令」 refer to the most recently mentioned subordinate order OR ordinance
+_GENERIC_ORDER_PRONOUNS = frozenset({"同令", "本令", "当該令", "令"})
+_LAW_PRONOUNS = (
+    frozenset({"同法", "本法", "当該法", "法"}) | _SUB_ORDER_PRONOUNS | _GENERIC_ORDER_PRONOUNS | _SUB_RULE_PRONOUNS
+)
+# R10-M1: Dynamically generate pronoun regex from the exact pronoun set (longest-first) so sets & regex never drift
+_PRONOUN_ALT = "|".join(re.escape(p) for p in sorted(_LAW_PRONOUNS, key=len, reverse=True))
+_PRONOUN_END_RE = re.compile(rf"(?:^|[、。・「」『』（）\(\)\[\]\|/,:;\sぁ-ん]|及び|並びに|又は)({_PRONOUN_ALT})$")
 _SUBORDINATE_PRONOUN_RE = re.compile(r"(同法|本法|当該法)(施行規則|施行令|施行細則)$")
+# R10-H5: Internal/contract document references (used for contract Reviewer & corporate rules)
+_INTERNAL_DOC_PATTERN = (
+    r"(?:(?:本|当|原|当該)?[\u4e00-\u9fffァ-ヶー]{0,12}"
+    r"(?:契約書?|覚書|合意書|規約|約款|定款|内規|就業規則|"
+    r"(?:社内|管理|業務|取締役会|監査役会|委員会|服務|倫理|報酬|給与|賃金|育児|介護|旅費|情報セキュリティ|個人情報保護)(?:規則|規程))"
+    r"|契約|規約|約款|定款|規程|内規|指針|要領|基準|条約|協定|合意書|覚書|ガイドライン|マニュアル)"
+)
+_INTERNAL_DOC_END_RE = re.compile(rf"(?:^|[、。・「」『』（）\(\)\[\]\|/,:;\sぁ-ん])({_INTERNAL_DOC_PATTERN})$")
+_INTERNAL_DOC_SPAN_RE = re.compile(rf"(?:^|[、。・「」『』（）\(\)\[\]\|/,:;\sぁ-ん])({_INTERNAL_DOC_PATTERN})")
 _NON_STATUTE_DOC_WORDS = (
     "契約",
     "規約",
@@ -118,6 +147,7 @@ _NON_STATUTE_DOC_WORDS = (
     "覚書",
     "ガイドライン",
     "マニュアル",
+    "就業規則",
 )
 _NON_STATUTE_SUFFIXES = (
     "方法",
@@ -403,9 +433,22 @@ _DELEGATION_PHRASE_RE = re.compile(
 def _extract_law_mentions_in_span(
     service: PublicLegalService, span_text: str
 ) -> list[tuple[int, dict[str, Any] | None, str]]:
-    """テキスト区間内の法令名言及（解決済み／未解決の架空法令含む）を出現位置順で抽出する。"""
+    """テキスト区間内の法令名言及（解決済み／未解決の架空法令／社内規程・契約書含む）を出現位置順で抽出する。
+
+    R10-H4: まず法令名簿の最長一致（`find_law_mentions_in_text`）で長大な正式名称・読点入り法令名を網羅解決し、
+    未解決区間のみ正規表現で架空法令名（例: 架空金融統制法）や内部文書参照を補完抽出する。
+    """
     found: list[tuple[int, dict[str, Any] | None, str]] = []
+    dict_spans: list[tuple[int, int]] = []
+    if hasattr(service.egov, "find_law_mentions_in_text"):
+        for s_pos, e_pos, res, _key in service.egov.find_law_mentions_in_text(span_text, _BOUNDARY_PREFIX_END_RE):
+            dict_spans.append((s_pos, e_pos))
+            found.append((e_pos, res, str(res.get("title") or _key)))
+
     for m in _LAW_NAME_CAND_RE.finditer(span_text):
+        # Skip spans already covered by an exact dictionary match
+        if any(ds <= m.start() < de or ds < m.end() <= de for ds, de in dict_spans):
+            continue
         raw = m.group(1)
         if raw.endswith(_NON_STATUTE_SUFFIXES) or raw in _LAW_PRONOUNS:
             continue
@@ -417,10 +460,12 @@ def _extract_law_mentions_in_span(
             parts = re.split(r"[はがをにでとやもへ、。・「」『』（）\(\)\[\]\|/,:;\s]", raw)
             cand = _strip_statute_clause_modifiers(parts[-1] if parts else raw)
             is_delegation = bool(_DELEGATION_PHRASE_RE.search(cand))
+            is_internal_doc = bool(_INTERNAL_DOC_END_RE.search(cand))
             if (
                 cand
                 and len(cand) >= 3
                 and not is_delegation
+                and not is_internal_doc
                 and cand not in _LAW_PRONOUNS
                 and not _SUBORDINATE_PRONOUN_RE.search(cand)
                 and not cand.endswith(_NON_STATUTE_SUFFIXES)
@@ -428,6 +473,7 @@ def _extract_law_mentions_in_span(
                 and cand not in _GENERIC_STATUTE_CLASS_NOUNS
             ):
                 found.append((m.end(), None, cand))
+    found.sort(key=lambda item: item[0])
     return found
 
 
@@ -476,25 +522,36 @@ def _expand_citation_handles(text: str, handle_to_uri: dict[str, str]) -> tuple[
 
 
 def _scan_statute_article_citations(service: PublicLegalService, text: str) -> list[dict[str, Any]]:
-    """テキスト中の全条文言及を走査し、直接隣接（attribution='direct'）と文脈依存（attribution='context'）を分離して返す。"""
+    """テキスト中の全条文言及を走査し、直接隣接（attribution='direct'）と文脈依存（attribution='context'）を分離して返す。
+
+    R10-H4: 法令名簿の最長一致を正規表現より優先し、28字超・読点入りの正式法令名を100%解決する。
+    R10-H5: 契約書・社内規程等の内部文書文脈（`internal_document`）を追跡し、後続の裸条番号が法律へ誤帰属するのを防ぐ。
+    R10-M2: 「同令」「本令」は直近の命令（政令・府省令のいずれか新しい方）へ帰属させる。
+    """
     norm = _normalize_for_legal_scan(text)
     results: list[dict[str, Any]] = []
     last_parent_law: dict[str, Any] | None = None
     last_sub_order: dict[str, Any] | None = None
     last_sub_rule: dict[str, Any] | None = None
+    last_sub_any_order: dict[str, Any] | None = None
     last_cited_law: dict[str, Any] | None = None
     last_unresolved_name: str | None = None
+    last_context_kind: str = "statute"  # "statute" | "internal_document"
     cursor = 0
 
     def _record_resolved_law(lres: dict[str, Any]) -> None:
-        nonlocal last_parent_law, last_sub_order, last_sub_rule, last_cited_law, last_unresolved_name
+        nonlocal last_parent_law, last_sub_order, last_sub_rule, last_sub_any_order
+        nonlocal last_cited_law, last_unresolved_name, last_context_kind
         t = str(lres.get("title") or "")
         last_cited_law = lres
         last_unresolved_name = None
+        last_context_kind = "statute"
         if t.endswith(("施行規則", "内閣府令", "府令", "省令", "規則", "施行細則")):
             last_sub_rule = lres
+            last_sub_any_order = lres
         elif t.endswith(("施行令", "政令")):
             last_sub_order = lres
+            last_sub_any_order = lres
         else:
             last_parent_law = lres
 
@@ -514,18 +571,80 @@ def _scan_statute_article_citations(service: PublicLegalService, text: str) -> l
         between = norm[cursor : m.start()]
         cursor = m.end()
 
-        # Markdown見出しをまたいだ場合、直前セクション末尾の下位法令引きずりをリセット
+        # Markdown見出しをまたいだ場合、直前セクション末尾の下位法令・内部文書引きずりをリセット
         if re.search(r"(?:^|\n)#{1,4}", between):
             last_cited_law = last_parent_law
             last_unresolved_name = None
+            last_context_kind = "statute"
 
-        pre_window = norm[max(0, m.start() - 48) : m.start()]
+        pre_window = norm[max(0, m.start() - 120) : m.start()]
         if not has_dai and _NON_STATUTE_COUNT_PREFIX_RE.search(pre_window):
             continue
         pre_stripped = re.sub(r"\(以下[「『][^」』]{1,8}[」』]という。?\)$", "", pre_window)
         pre_stripped = re.sub(r"[「」『』（）\(\)\|｜\sの]+$", "", pre_stripped)
-        if any(pre_stripped.endswith(w) for w in _NON_STATUTE_DOC_WORDS):
+
+        # 区間内に登場した法令名・内部文書名で種別ごとに追跡更新
+        span_laws = _extract_law_mentions_in_span(service, between)
+        last_law_end_in_between = -1
+        for end_pos, lres, lname in span_laws:
+            last_law_end_in_between = end_pos
+            if lres is not None:
+                _record_resolved_law(lres)
+            else:
+                last_cited_law = None
+                last_unresolved_name = lname
+                last_context_kind = "statute"
+                if lname.endswith(("施行規則", "内閣府令", "府令", "省令", "規則", "施行細則")):
+                    last_sub_rule = None
+                elif lname.endswith(("施行令", "政令")):
+                    last_sub_order = None
+                else:
+                    last_parent_law = None
+
+        # R10-H5: If an internal/contract document appeared in `between` AFTER the last statute mention,
+        # switch active context to `internal_document` so following bare articles stay internal.
+        for doc_m in _INTERNAL_DOC_SPAN_RE.finditer(between):
+            if doc_m.end() > last_law_end_in_between:
+                # Don't override if that span was actually a real law
+                matched_real = (
+                    service.egov.match_law_name_suffix(between[: doc_m.end()], _BOUNDARY_PREFIX_END_RE)
+                    if hasattr(service.egov, "match_law_name_suffix")
+                    else None
+                )
+                if matched_real is None:
+                    last_context_kind = "internal_document"
+                    last_cited_law = None
+                    last_unresolved_name = None
+
+        # R10-H4: First check exact dictionary longest-match right before the article (handles >28-char & comma titles!)
+        dict_direct = (
+            service.egov.match_law_name_suffix(pre_stripped, _BOUNDARY_PREFIX_END_RE)
+            if hasattr(service.egov, "match_law_name_suffix")
+            else None
+        )
+        if dict_direct is not None:
+            d_res, d_key = dict_direct
+            _record_resolved_law(d_res)
+            results.append(
+                {
+                    "status": "resolved",
+                    "attribution": "direct",
+                    "law_id": str(d_res["law_id"]),
+                    "law_title": str(d_res.get("title") or d_key),
+                    "art_norm": art_norm,
+                    "art_disp": art_disp,
+                    "raw_span": f"{d_key}{art_disp}",
+                }
+            )
             continue
+
+        # R10-H5: Direct internal/contract document reference right before the article (e.g., 本契約第5条, 就業規則第20条, 取締役会規則第3条)
+        if _INTERNAL_DOC_END_RE.search(pre_stripped) or any(pre_stripped.endswith(w) for w in _NON_STATUTE_DOC_WORDS):
+            last_context_kind = "internal_document"
+            last_cited_law = None
+            last_unresolved_name = None
+            continue
+
         # R7-L1: 「3条件」「5条項」等の非条文名詞は「第」も直前法令名もない場合のみ除外
         if (
             not has_dai
@@ -533,21 +652,6 @@ def _scan_statute_article_citations(service: PublicLegalService, text: str) -> l
             and not _DIRECT_LAW_END_RE.search(pre_stripped)
         ):
             continue
-
-        # 区間内に登場した法令名で種別ごとに追跡更新（未解決法令が出たら旧親法/下位法令もクリアして誤帰属防止）
-        span_laws = _extract_law_mentions_in_span(service, between)
-        for _, lres, lname in span_laws:
-            if lres is not None:
-                _record_resolved_law(lres)
-            else:
-                last_cited_law = None
-                last_unresolved_name = lname
-                if lname.endswith(("施行規則", "内閣府令", "府令", "省令", "規則", "施行細則")):
-                    last_sub_rule = None
-                elif lname.endswith(("施行令", "政令")):
-                    last_sub_order = None
-                else:
-                    last_parent_law = None
 
         # R3-#1 & R4-A: 「同法施行規則第X条」「同法施行令第X条」は親法名＋接尾辞として解決し下位法令にも記録
         sub_m = _SUBORDINATE_PRONOUN_RE.search(pre_stripped)
@@ -573,6 +677,7 @@ def _scan_statute_article_citations(service: PublicLegalService, text: str) -> l
                     continue
                 last_cited_law = None
                 last_unresolved_name = f"{parent_title}{sub_sfx}"
+                last_context_kind = "statute"
                 results.append(
                     {
                         "status": "unresolved_law",
@@ -598,14 +703,11 @@ def _scan_statute_article_citations(service: PublicLegalService, text: str) -> l
             )
             continue
 
-        # R4-A: 単独略称・代名詞（同法/同施行令/同施行規則/同規則/規則/同令/令/同府令/府令）は直近の同種法令へ厳格帰属
-        pronoun_m = re.search(
-            r"(?:^|[、。・「」『』（）\(\)\[\]\|/,:;\sはがをにでとやもへ]|及び|および|並びに|ならびに|または|又は)(当該法|同施行規則|本施行規則|同施行令|本施行令|同府令|本府令|同規則|本規則|同法|本法|同令|本令|府令|規則|令|法)$",
-            pre_stripped,
-        )
+        # R4-A & R10-M1: 集合から動的生成した正規表現で代名詞・単独略称を漏れなく捕捉
+        pronoun_m = _PRONOUN_END_RE.search(pre_stripped)
         pronoun_hit = pronoun_m.group(1) if pronoun_m else None
 
-        # 末尾固定($)で直前語に密着する明示法令名（銀行法施行規則 等）を先に判定 -> attribution='direct'
+        # 末尾固定($)で直前語に密着する未登録法令名候補を判定 -> attribution='direct'
         direct_law_m = _DIRECT_LAW_END_RE.search(pre_stripped)
         if direct_law_m and not pronoun_hit:
             raw_pref = direct_law_m.group(1)
@@ -634,7 +736,9 @@ def _scan_statute_article_citations(service: PublicLegalService, text: str) -> l
                 unres_label = _strip_statute_clause_modifiers(parts[-1] if parts else raw_pref)
                 if unres_label in _GENERIC_STATUTE_CLASS_NOUNS:
                     # 「改正する政令第7条」「現行の施行令第7条」等は架空法令名ではなく文脈依存の一般語として扱う
-                    if unres_label in ("政令", "施行令", "令"):
+                    if unres_label in ("政令", "施行令"):
+                        pronoun_hit = "同政令"
+                    elif unres_label == "令":
                         pronoun_hit = "令"
                     elif unres_label in (
                         "内閣府令",
@@ -649,6 +753,7 @@ def _scan_statute_article_citations(service: PublicLegalService, text: str) -> l
                 else:
                     last_cited_law = None
                     last_unresolved_name = unres_label
+                    last_context_kind = "statute"
                     results.append(
                         {
                             "status": "unresolved_law",
@@ -664,23 +769,18 @@ def _scan_statute_article_citations(service: PublicLegalService, text: str) -> l
 
         # 代名詞／単独略称は種別ごとに厳密帰属（該当種別の先行法令が無ければ unattributed）
         if pronoun_hit:
-            if pronoun_hit in (
-                "同施行規則",
-                "本施行規則",
-                "同規則",
-                "本規則",
-                "規則",
-                "同府令",
-                "本府令",
-                "府令",
-            ):
+            if pronoun_hit in _SUB_RULE_PRONOUNS:
                 target_law = last_sub_rule
-            elif pronoun_hit in ("同施行令", "本施行令", "同令", "本令", "令"):
+            elif pronoun_hit in _SUB_ORDER_PRONOUNS:
                 target_law = last_sub_order
+            elif pronoun_hit in _GENERIC_ORDER_PRONOUNS:
+                # R10-M2: 「同令」「本令」は直近の命令（政令・府省令のいずれか新しい方）に帰属
+                target_law = last_sub_any_order
             else:
                 target_law = last_parent_law
             if target_law is not None:
                 last_cited_law = target_law
+                last_context_kind = "statute"
                 results.append(
                     {
                         "status": "resolved",
@@ -707,7 +807,7 @@ def _scan_statute_article_citations(service: PublicLegalService, text: str) -> l
             continue
 
         # 後置法令名（「125条・132条は、金融商品取引業等に関する内閣府令の条文です」）
-        post_window = norm[m.end() : min(len(norm), m.end() + 64)]
+        post_window = norm[m.end() : min(len(norm), m.end() + 120)]
         post_m = _TRAILING_LAW_ASSIGN_RE.match(post_window)
         if post_m:
             post_res = _resolve_law_name_boundary_safe(service, post_m.group(1))
@@ -725,6 +825,10 @@ def _scan_statute_article_citations(service: PublicLegalService, text: str) -> l
                     }
                 )
                 continue
+
+        # R10-H5: 契約書・社内規程の文脈中に続く裸の条番号（例: 本契約第5条および第6条）は内部文書条項として扱う
+        if last_context_kind == "internal_document":
+            continue
 
         # 番号のみの並列・表・単独「第X条」は直前に引用した法令 (last_cited_law) へ帰属
         if last_cited_law is not None:

@@ -1,0 +1,50 @@
+# 本番・完全ローカル設定テンプレート
+# 使い方: cp config/runtime.local.example.yaml config/runtime.local.yaml としてローカル環境に合わせて編集してください。
+# ※ config/runtime.local.yaml は .gitignore 対象のため、取引先名等の機密設定を誤ってコミットする心配がありません。
+env: "local_prod"
+
+llm:
+  provider: "openai"
+  model: "openai/auto"            # vLLM / llama.cpp / Ollama 稼働モデルを自動検出（複数モデル時は明示指定を推奨）
+  api_base: "http://127.0.0.1:8000/v1"
+  api_key: "local-unused"
+  temperature: 0.1
+  max_tokens: 16384
+  reasoning_effort: "low"         # "low" | "high" | ""（非対応サーバーでは空文字 "" を指定）
+  allow_external_llm: false       # true + LEGAL_AI_ALLOW_EXTERNAL=1 の両方が必要
+
+paths:
+  hanrei_db: "./data/public/hanrei/hanrei.sqlite"
+  fsa_pc_db: "./data/public/fsa_pc/fsa_pc.sqlite"
+  fsa_gl_db: "./data/public/fsa_gl/fsa_gl.sqlite"
+  fsa_qa_db: "./data/public/fsa_gl/fsa_qa.sqlite"
+  reg_news_db: "./data/public/reg_news/reg_news.sqlite"
+  law_master_json: "./data/public/laws/法令名簿_eGov.json"
+  synonyms_yaml: "./data/public/fsa_pc/synonyms.yaml"
+  egov_cache_db: "./data/public/laws/egov_cache.sqlite"
+  web_cache_db: "./data/private/web_cache.sqlite"
+  session_db: "./data/private/adk_sessions.sqlite"
+  audit_db: "./data/private/audit_logs.sqlite"
+  skills_dir: "./skills"
+  templates_dir: "./templates"
+  drafts_dir: "./data/private/drafts"
+
+egov:
+  base_url: "https://laws.e-gov.go.jp/api/2"
+  cache_ttl_days: 7
+  timeout_sec: 15.0
+  allow_network: true             # law_id / law_revision_id 指定のみ送信。完全エアギャップ時は false
+
+web_search:
+  enabled: false                  # true にするとローカル SearXNG 経由の抽象化Web検索を有効化
+  provider: "searxng"
+  searxng_url: "http://127.0.0.1:8888"
+  timeout_sec: 12.0
+  max_results: 8
+  allow_page_fetch: true
+
+guards:
+  max_tool_response_chars: 12000
+  max_triage_items: 8
+  max_verify_iterations: 2
+  blocked_private_terms: []       # 案件固有の固有名詞・取引先名等を指定（ローカル設定ファイルのみ）

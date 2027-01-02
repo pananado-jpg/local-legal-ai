@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
+from legal_ai.harness.intent import detect_writing_intent as _detect_writing_intent  # noqa: F401
 from legal_ai.mcp_gateway.public_legal_service import PublicLegalService
 from legal_ai.schemas.writing import DraftingBundle
 
@@ -18,16 +19,6 @@ logger = logging.getLogger(__name__)
 
 SESSION_ID_RE = re.compile(r"^S-[0-9a-f]{8,32}$")
 DRAFT_ID_RE = re.compile(r"^D-[0-9a-f]{8,32}$")
-_WRITING_INTENT_RE = re.compile(
-    r"(?:法務メモ|リーガルメモ|legal\s*memo(?:randum)?|メモ|docx|word(?:文書|ファイル)?|意見書)"
-    r"(?:を|に|へ|で)?(?:書い|書け|作成|起案|出力|まとめ|して|作っ|落とし込|化)",
-    re.IGNORECASE,
-)
-_WRITING_SELF_NOTE_RE = re.compile(r"メモ(?:して|を取って)(?:おき|おく|ある|います)")
-_WRITING_ONLY_REF_RE = re.compile(r"(?:今の|上記|これ|さっき|この内容|調査結果|これまでの|前の|そのまま)")
-_RESEARCH_TOPIC_HINT_RE = re.compile(
-    r"(?:調べ|検索|確認|調査|条文|判例|パブコメ|監督指針|Q&A|改正|規制|要件|該当|とは)"
-)
 
 
 def _humanize_gate_error(err: str) -> str:
@@ -54,21 +45,6 @@ def _humanize_gate_error(err: str) -> str:
     s = re.sub(r"本ターンのツール検索[^\n。]*。?", "原文の自動照合が未完了です。", s)
     s = re.sub(r"記憶から補完せず[^\n。]*。?", "", s)
     return s.strip() or "一部の引用について原文の自動照合が未完了です。"
-
-
-def _detect_writing_intent(message: str, has_prior_research: bool) -> str | None:
-    """チャット指示から自動起案の意図（'write_only' / 'research_then_write' / None）を判定する。"""
-    s = (message or "").strip()
-    if not s or _WRITING_SELF_NOTE_RE.search(s):
-        return None
-    if not _WRITING_INTENT_RE.search(s):
-        return None
-    if has_prior_research:
-        if _WRITING_ONLY_REF_RE.search(s) and not re.search(r"調べ|検索", s):
-            return "write_only"
-        if len(s) <= 28 and not _RESEARCH_TOPIC_HINT_RE.search(s):
-            return "write_only"
-    return "research_then_write"
 
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
@@ -112,6 +88,8 @@ class ChatMessageRequest(BaseModel):
     sort: str = Field(default="relevance")  # "relevance" | "newest" | "oldest"
     matter_id: str | None = None
     web_search: bool = Field(default=False)
+    # R10-H6: Optional attached document payloads for Reviewer / long-document workflows
+    documents: list[dict[str, Any]] = Field(default_factory=list, max_length=10)
 
 
 class SessionRecord(BaseModel):

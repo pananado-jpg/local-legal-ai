@@ -5,25 +5,30 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/legal_ai"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"skills" = "legal_ai/_bundled/skills"
+"templates" = "legal_ai/_bundled/templates"
+"config/runtime.example.yaml" = "legal_ai/_bundled/config/runtime.example.yaml"
+
 [project]
 name = "local-legal-ai"
-version = "0.1.0"
-description = "Local-first Legal AI Agent harness built on Google ADK + Unified MCP Gateway with deterministic citation verification gates"
+version = "0.2.0"
+description = "Local-first Legal AI Agent harness built on Google ADK + Unified MCP Gateway with deterministic citation verification and Word (.docx) drafting"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
 dependencies = [
-  "google-adk>=1.14.0",
-  "litellm>=1.60.0",
-  "fastmcp>=2.0.0",
-  "fastapi>=0.115.0",
-  "uvicorn>=0.32.0",
-  "sse-starlette>=2.1.0",
-  "pydantic>=2.10.0",
-  "pyyaml>=6.0.2",
-  "httpx>=0.28.0",
-  "python-docx>=1.1.2",
-  "pypdf>=5.0.0",
+  "google-adk>=1.14.0,<3.0.0",
+  "litellm>=1.60.0,<2.0.0",
+  "fastmcp>=2.0.0,<4.0.0",
+  "fastapi>=0.115.0,<1.0.0",
+  "uvicorn>=0.32.0,<1.0.0",
+  "sse-starlette>=2.1.0,<4.0.0",
+  "pydantic>=2.10.0,<3.0.0",
+  "pyyaml>=6.0.2,<7.0.0",
+  "httpx>=0.28.0,<1.0.0",
+  "python-docx>=1.1.2,<2.0.0",
+  "pypdf>=5.0.0,<7.0.0",
 ]
 
 [project.optional-dependencies]

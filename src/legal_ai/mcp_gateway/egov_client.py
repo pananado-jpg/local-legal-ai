@@ -55,7 +55,13 @@ FSA_LAW_ALIASES: dict[str, str] = {
     "貸金業法": "貸金業法",
     "信託業法": "信託業法",
     "金融サービス提供法": "金融サービスの提供及び利用環境の整備等に関する法律",
+    "下請法": "製造委託等に係る中小受託事業者に対する代金の支払の遅延等の防止に関する法律",
+    "下請代金支払遅延等防止法": "製造委託等に係る中小受託事業者に対する代金の支払の遅延等の防止に関する法律",
+    "フリーランス法": "特定受託事業者に係る取引の適正化等に関する法律",
+    "フリーランス新法": "特定受託事業者に係る取引の適正化等に関する法律",
 }
+
+_ERA_PAREN_TITLE_RE = re.compile(r"^(?:明治|大正|昭和|平成|令和)[^（）()]{1,24}号[（(]([^）)]+)[）)]$")
 
 KANJI_DIGITS = {c: i for i, c in enumerate("〇一二三四五六七八九")}
 KANJI_DIGITS["○"] = 0
@@ -429,6 +435,7 @@ class EgovLawClient:
         self._init_cache_db()
         self._by_id: dict[str, dict[str, str]] = {}
         self._by_name: dict[str, dict[str, str]] = {}
+        self._by_last_char: dict[str, list[tuple[str, dict[str, str]]]] = {}
         self._load_master(law_master_json)
 
     def _init_cache_db(self) -> None:
@@ -479,7 +486,14 @@ class EgovLawClient:
                 "abbrev": item.get("abbrev") or "",
             }
             self._by_id[lid] = rec
-            self._by_name[_squash(title)] = rec
+            t_sq = _squash(title)
+            self._by_name[t_sq] = rec
+            # R10-H4: Also index inner statutory name for legacy e-Gov titles like "昭和二十二年法律第五十四号（私的独占の禁止…）"
+            m_ep = _ERA_PAREN_TITLE_RE.match(t_sq)
+            if m_ep:
+                inner_sq = _squash(m_ep.group(1))
+                if len(inner_sq) >= 2 and inner_sq not in self._by_name:
+                    self._by_name[inner_sq] = rec
             for ab in re.split(r"[、,，]", rec["abbrev"]):
                 ab_s = _squash(ab)
                 if len(ab_s) >= 2 and ab_s not in self._by_name:
@@ -489,6 +503,76 @@ class EgovLawClient:
             rec = self._by_name.get(_squash(target_title))
             if rec:
                 self._by_name[_squash(alias)] = rec
+        # R10-H4: Build last-char suffix index sorted longest-first for O(1)-ish longest-match scanning
+        buckets: dict[str, list[tuple[str, dict[str, str]]]] = {}
+        for key, rec in self._by_name.items():
+            if len(key) < 2:
+                continue
+            buckets.setdefault(key[-1], []).append((key, rec))
+        for ch, items in buckets.items():
+            items.sort(key=lambda kv: len(kv[0]), reverse=True)
+        self._by_last_char = buckets
+
+    def match_law_name_suffix(
+        self,
+        text_before_article: str,
+        boundary_re: re.Pattern[str],
+    ) -> tuple[dict[str, Any], str] | None:
+        """R10-H4: Longest-match dictionary lookup at the end of `text_before_article`.
+
+        Resolves official statutory titles of arbitrary length (including those containing '、'
+        or exceeding 28 chars) without relying on brittle length-capped regexes.
+        """
+        s = _squash(text_before_article)
+        if len(s) < 2 or not self._by_last_char:
+            return None
+        for key, rec in self._by_last_char.get(s[-1], ()):
+            if len(key) > len(s):
+                continue
+            if s.endswith(key):
+                prefix = s[: -len(key)]
+                if not prefix or boundary_re.search(prefix):
+                    return {"found": True, **rec, "article": None}, key
+        return None
+
+    def find_law_mentions_in_text(
+        self,
+        text: str,
+        boundary_re: re.Pattern[str],
+    ) -> list[tuple[int, int, dict[str, Any], str]]:
+        """R10-H4: Scan `text` (already NFKC + whitespace-stripped) for all non-overlapping
+        dictionary-matched law names, returning `[(start, end, resolved_dict, matched_key), ...]`
+        ordered by start position (preferring longest matches).
+        """
+        if not text or not self._by_last_char:
+            return []
+        raw_hits: list[tuple[int, int, dict[str, Any], str]] = []
+        for end_idx, ch in enumerate(text):
+            cands = self._by_last_char.get(ch)
+            if not cands:
+                continue
+            end_pos = end_idx + 1
+            for key, rec in cands:
+                klen = len(key)
+                if klen > end_pos:
+                    continue
+                start_pos = end_pos - klen
+                if text.startswith(key, start_pos):
+                    if start_pos == 0 or boundary_re.search(text[:start_pos]):
+                        raw_hits.append((start_pos, end_pos, {"found": True, **rec, "article": None}, key))
+                        break
+        if not raw_hits:
+            return []
+        # Select non-overlapping longest spans (longest first, then earliest)
+        raw_hits.sort(key=lambda h: (-(h[1] - h[0]), h[0]))
+        chosen: list[tuple[int, int, dict[str, Any], str]] = []
+        for hit in raw_hits:
+            s, e = hit[0], hit[1]
+            if any(not (e <= cs or s >= ce) for cs, ce, _, _ in chosen):
+                continue
+            chosen.append(hit)
+        chosen.sort(key=lambda h: h[0])
+        return chosen
 
     def resolve(self, name_or_id: str) -> dict[str, Any]:
         """完全ローカルで法令名・略称（条番号付き可）→ law_id と条番号を解決する。"""

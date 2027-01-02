@@ -47,7 +47,7 @@ class HanreiAdapter:
             return {
                 "available": False,
                 "path": str(self.db_path),
-                "note": "hanrei.sqlite 未配置（EdgeXpertまたはローカルE:ミラー後に自動有効化）",
+                "note": "hanrei.sqlite 未配置（ローカルDB配置後に自動有効化）",
             }
         with self._connect() as con:
             info = dict(con.execute("SELECT key, value FROM build_info").fetchall())

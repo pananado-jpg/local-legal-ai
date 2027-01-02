@@ -32,6 +32,7 @@ export const state = {
   sessionWebSearch: _loadSavedWebSearchPrefs(),
   liveRuns: new Map(), // sessionId -> { controller, steps: Map, thoughtText, answerText, startedAt, autoCollapsed, thinkElapsedSec }
   drafts: new Map(), // sessionId | "__new__" -> unsent textarea text
+  sessionViewer: new Map(), // sessionId -> { kind: "uri", uri } | { kind: "draft", draft }
   unreadDone: new Set(), // background sessions that completed while viewing another session
   confirmDeleteSid: null,
   confirmDeleteTimer: null,

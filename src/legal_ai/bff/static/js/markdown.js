@@ -1,5 +1,5 @@
 /* Markdown, KaTeX, Mermaid, and Unified Legal URI chip rendering */
-import { state, escapeHtml, classifyUri } from "./core.js?v=40";
+import { state, escapeHtml, classifyUri } from "./core.js?v=41";
 
 export function sanitizeHtml(html) {
   const raw = String(html || "");

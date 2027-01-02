@@ -1,12 +1,31 @@
 /* Right-pane Evidence Viewer across all 7 primary & reference legal sources */
-import { state, $, GL_ROLE_LABELS, ico, escapeHtml, safeExternalUrl, apiFetch, switchMobilePane } from "./core.js?v=40";
+import { state, $, GL_ROLE_LABELS, ico, escapeHtml, safeExternalUrl, apiFetch, switchMobilePane } from "./core.js?v=41";
 
-export async function openViewer(uri) {
+export function resetViewer() {
+  state.viewerGen += 1;
+  const pill = $("viewer-uri-pill");
+  if (pill) pill.textContent = "—";
+  const body = $("viewer-body");
+  if (body) {
+    body.innerHTML = `
+      <div class="viewer-empty">
+        <div class="viewer-empty-emblem" aria-hidden="true">${ico("doc", "ico-lg")}</div>
+        <div class="viewer-empty-label">原文ビューワー</div>
+      </div>
+    `;
+  }
+}
+
+export async function openViewer(uri, opts = {}) {
   if (!uri) return;
+  const { switchMobile = true, sessionId = state.activeSessionId, record = true } = opts;
+  if (record && sessionId) {
+    state.sessionViewer.set(sessionId, { kind: "uri", uri });
+  }
   const myViewerGen = ++state.viewerGen;
   $("viewer-uri-pill").textContent = uri;
   $("viewer-body").innerHTML = `<div class="viewer-empty">実DB・e-Govから原文を読み込み中... (${escapeHtml(uri)})</div>`;
-  switchMobilePane("pane-right");
+  if (switchMobile) switchMobilePane("pane-right");
 
   try {
     const res = await apiFetch(`/api/viewer/resolve?uri=${encodeURIComponent(uri)}`, { cache: "no-store" });

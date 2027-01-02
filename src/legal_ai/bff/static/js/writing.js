@@ -1,7 +1,7 @@
 /* Legal Memorandum (.docx) drafting modal, template loader, and preview viewer */
-import { state, $, ico, escapeHtml, safeExternalUrl, apiFetch, showToast, switchMobilePane } from "./core.js?v=40";
-import { renderMarkdownWithCitations } from "./markdown.js?v=40";
-import { openViewer } from "./viewer.js?v=40";
+import { state, $, ico, escapeHtml, safeExternalUrl, apiFetch, showToast, switchMobilePane } from "./core.js?v=41";
+import { renderMarkdownWithCitations } from "./markdown.js?v=41";
+import { openViewer } from "./viewer.js?v=41";
 
 export function openDraftModal() {
   if (!state.activeSessionId) {
@@ -43,7 +43,11 @@ export async function loadWritingTemplates() {
   }
 }
 
-export function renderDraftViewer(draft) {
+export function renderDraftViewer(draft, opts = {}) {
+  const { switchMobile = true, sessionId = state.activeSessionId, record = true } = opts;
+  if (record && sessionId) {
+    state.sessionViewer.set(sessionId, { kind: "draft", draft });
+  }
   state.viewerGen += 1;
   $("viewer-uri-pill").textContent = `${draft.template_id}:${draft.draft_id}`;
   const body = $("viewer-body");
@@ -98,7 +102,7 @@ export function renderDraftViewer(draft) {
     </div>
   `;
   body.querySelectorAll(".uri-chip").forEach((b) => b.addEventListener("click", () => openViewer(b.dataset.uri)));
-  switchMobilePane("pane-right");
+  if (switchMobile) switchMobilePane("pane-right");
 }
 
 export async function submitSessionDraft(e, { isSessionRunning, renderActiveRunOverlay, refreshSessions, consumeSessionSse }) {

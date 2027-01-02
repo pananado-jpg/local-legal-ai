@@ -21,12 +21,12 @@ import {
   persistActiveSessionPointer,
   getInitialSessionIdFromLocation,
   switchMobilePane,
-} from "./js/core.js?v=40";
+} from "./js/core.js?v=41";
 import {
   renderMarkdownWithCitations,
   renderMermaidDiagrams,
-} from "./js/markdown.js?v=40";
-import { openViewer } from "./js/viewer.js?v=40";
+} from "./js/markdown.js?v=41";
+import { openViewer, resetViewer } from "./js/viewer.js?v=41";
 import {
   buildHighlightTerms,
   renderFsaGlHitCardsHtml,
@@ -36,13 +36,13 @@ import {
   renderHanreiHitCardsHtml,
   renderLawCardsHtml,
   attachDirectSearchControls,
-} from "./js/direct_cards.js?v=40";
+} from "./js/direct_cards.js?v=41";
 import {
   openDraftModal,
   closeDraftModal,
   renderDraftViewer,
   submitSessionDraft as submitSessionDraftCore,
-} from "./js/writing.js?v=40";
+} from "./js/writing.js?v=41";
 
 function submitSessionDraft(e) {
   return submitSessionDraftCore(e, {
@@ -514,6 +514,42 @@ function updateGatePill(gateStatus) {
   }
 }
 
+function syncViewerForSession(rec) {
+  if (!rec || !rec.session_id) {
+    resetViewer();
+    return;
+  }
+  const saved = state.sessionViewer.get(rec.session_id);
+  if (saved) {
+    if (saved.kind === "draft" && saved.draft) {
+      renderDraftViewer(saved.draft, { switchMobile: false, sessionId: rec.session_id, record: false });
+      return;
+    }
+    if (saved.kind === "uri" && saved.uri) {
+      openViewer(saved.uri, { switchMobile: false, sessionId: rec.session_id, record: false });
+      return;
+    }
+  }
+  const msgs = rec.messages || [];
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const m = msgs[i];
+    if (m.role !== "assistant") continue;
+    if (m.draft) {
+      renderDraftViewer(m.draft, { switchMobile: false, sessionId: rec.session_id, record: true });
+      return;
+    }
+    const cites = m.citations || [];
+    if (cites.length) {
+      const primary = cites.find((c) => c && c.uri && !String(c.uri).startsWith("web:")) || cites[0];
+      if (primary && primary.uri) {
+        openViewer(primary.uri, { switchMobile: false, sessionId: rec.session_id, record: true });
+        return;
+      }
+    }
+  }
+  resetViewer();
+}
+
 function startDraftSession() {
   state.viewGen += 1;
   saveCurrentDraft();
@@ -523,6 +559,7 @@ function startDraftSession() {
   state.activeMessageCount = 0;
   persistActiveSessionPointer(null);
   syncWebSearchForSession(null);
+  resetViewer();
   $("active-session-title").textContent = "新規調査";
   updateGatePill(null);
   renderMessages([]);
@@ -574,6 +611,7 @@ async function deleteSession(sessionId) {
     return;
   }
   state.drafts.delete(sessionId);
+  state.sessionViewer.delete(sessionId);
   state.unreadDone.delete(sessionId);
   showToast("セッションを削除しました", "info");
   if (state.activeSessionId === sessionId) {
@@ -683,6 +721,9 @@ async function loadSession(sessionId, opts = {}) {
   }
   if (!silent && switching) {
     restoreDraftFor(rec.session_id);
+  }
+  if (switching) {
+    syncViewerForSession(rec);
   }
   if (rec.running && !state.liveRuns.has(rec.session_id)) {
     attachToRunningSession(rec.session_id);
@@ -1048,9 +1089,11 @@ async function consumeSessionSse(streamSessionId, fetchPromise, run, originalQue
           run.thinkElapsedSec = null;
           run.startedAt = performance.now();
         } else if (evName === "draft_ready" && payload) {
-          if (isCurrent()) renderDraftViewer(payload);
+          state.sessionViewer.set(streamSessionId, { kind: "draft", draft: payload });
+          if (isCurrent()) renderDraftViewer(payload, { sessionId: streamSessionId });
         } else if (evName === "viewer_suggest" && payload.uri) {
-          if (isCurrent()) openViewer(payload.uri);
+          state.sessionViewer.set(streamSessionId, { kind: "uri", uri: payload.uri });
+          if (isCurrent()) openViewer(payload.uri, { sessionId: streamSessionId });
         } else if (evName === "error") {
           throw new Error(payload.detail || "ストリーム処理中にエラーが発生しました");
         } else if (evName === "done") {

@@ -20,12 +20,12 @@ import {
   persistActiveSessionPointer,
   getInitialSessionIdFromLocation,
   switchMobilePane,
-} from "./js/core.js?v=37";
+} from "./js/core.js?v=38";
 import {
   renderMarkdownWithCitations,
   renderMermaidDiagrams,
-} from "./js/markdown.js?v=37";
-import { openViewer } from "./js/viewer.js?v=37";
+} from "./js/markdown.js?v=38";
+import { openViewer } from "./js/viewer.js?v=38";
 import {
   buildHighlightTerms,
   renderFsaGlHitCardsHtml,
@@ -35,13 +35,13 @@ import {
   renderHanreiHitCardsHtml,
   renderLawCardsHtml,
   attachDirectSearchControls,
-} from "./js/direct_cards.js?v=37";
+} from "./js/direct_cards.js?v=38";
 import {
   openDraftModal,
   closeDraftModal,
   renderDraftViewer,
   submitSessionDraft as submitSessionDraftCore,
-} from "./js/writing.js?v=37";
+} from "./js/writing.js?v=38";
 
 function submitSessionDraft(e) {
   return submitSessionDraftCore(e, {
@@ -1032,6 +1032,13 @@ async function consumeSessionSse(streamSessionId, fetchPromise, run, originalQue
               "ok"
             );
           }
+          // Reset per-step live buffers so chained steps (e.g. research -> write) don't accumulate previous step's thought/answer
+          run.thoughtText = "";
+          run.answerText = "";
+          run.steps.clear();
+          run.autoCollapsed = false;
+          run.thinkElapsedSec = null;
+          run.startedAt = Date.now();
         } else if (evName === "draft_ready" && payload) {
           if (isCurrent()) renderDraftViewer(payload);
         } else if (evName === "viewer_suggest" && payload.uri) {

@@ -282,13 +282,27 @@ def make_before_tool_guard(cfg: RuntimeConfig, max_tool_calls: int = 12, retry_b
             return None
         attempt = int(tool_context.state.get("gate:attempt") or 0)
         effective_limit = max_tool_calls + (attempt * retry_bonus_calls)
-        # M1: Check limit BEFORE incrementing so blocked calls never consume Round-2 retry bonus calls
+        # M1: Check limit BEFORE dedup & increment so blocked calls never consume Round-2 retry bonus calls
         cur_cnt = int(tool_context.state.get("research:tool_calls") or 0)
         if cur_cnt >= effective_limit:
             return {
                 "blocked": True,
                 "error": f"ツール呼び出し上限({effective_limit}回)に達しました。これまでに取得した一次資料のみで完全な回答レポートを執筆してください。",
             }
+        # Pure cache-dedup: avoid re-executing identical parameterized retrieval calls in the same turn (saves tool budget & KV tokens)
+        if args and tool.name in _SEARCH_RETRIEVAL_TOOLS:
+            try:
+                sig = f"{tool.name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
+            except TypeError:
+                sig = f"{tool.name}:{args!r}"
+            called_sigs: list[str] = list(tool_context.state.get("research:called_sigs") or [])
+            if sig in called_sigs:
+                return {
+                    "already_fetched": True,
+                    "note": "同一条件で本ターン取得済みです。すでに取得済みの結果を参照して次の調査または執筆へ進んでください。",
+                }
+            called_sigs.append(sig)
+            tool_context.state["research:called_sigs"] = called_sigs[-60:]
         tool_context.state["research:tool_calls"] = cur_cnt + 1
         return None
 

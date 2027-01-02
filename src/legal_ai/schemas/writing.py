@@ -150,7 +150,13 @@ class DraftingBundle(BaseModel):
                 bundle.add_authorities(cites)
             g_errs = m.get("gate_errors")
             if gs and gs not in ("passed", "direct_verified"):
-                bundle.upstream_warnings.append(f"上流調査 #{idx} の検証状態が未確定（{gs}）です。")
+                warn_msg = (
+                    "上流の法務調査で一部ソースの接続・検証が完了していません（原文をご確認ください）。"
+                    if gs == "verification_unavailable"
+                    else "上流の法務調査に一部未確認の箇所があります（該当箇所は原文をご確認ください）。"
+                )
+                if warn_msg not in bundle.upstream_warnings:
+                    bundle.upstream_warnings.append(warn_msg)
             if isinstance(g_errs, list):
                 for ge in g_errs:
                     s_ge = str(ge or "").strip()

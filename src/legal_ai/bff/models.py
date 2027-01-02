@@ -31,8 +31,12 @@ _RESEARCH_TOPIC_HINT_RE = re.compile(
 
 
 def _humanize_gate_error(err: str) -> str:
-    """内部向け再執筆指示（ツール名・ターン用語等）をユーザー向けの分かりやすい日本語へ整形する。"""
+    """内部向け再執筆指示（ツール名・ターン用語・内部ステータス名等）をユーザー向けの分かりやすい日本語へ整形する。"""
     s = (err or "").strip()
+    if re.search(r"上流調査\s*#\d+\s*の検証状態が未確定", s):
+        if "verification_unavailable" in s:
+            return "上流の法務調査で一部ソースの接続・検証が完了していません（原文をご確認ください）。"
+        return "上流の法務調査に一部未確認の箇所があります（該当箇所は原文をご確認ください）。"
     m_stat = re.search(r"条文根拠未確認:\s*「([^」]+)」", s)
     if m_stat:
         return f"「{m_stat.group(1)}」は本文中で言及されていますが、条文原文の自動取得・照合が未完了です。"

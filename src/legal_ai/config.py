@@ -17,6 +17,7 @@ class LlmConfig(BaseModel):
     api_key: str | None = "local-unused"
     temperature: float = 0.1
     max_tokens: int = 16384
+    reasoning_effort: str | None = "low"
     allow_external_llm: bool = False
 
 

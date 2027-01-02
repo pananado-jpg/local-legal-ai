@@ -575,6 +575,7 @@ class TurnResetAgent(BaseAgent):
                 state_delta={
                     "_handle_scope_id": "",
                     "research:tool_calls": 0,
+                    "research:called_sigs": [],
                     "research:used_tools": False,
                     "research:search_executed": False,
                     "research:unavailable_sources": [],

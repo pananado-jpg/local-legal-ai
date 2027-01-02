@@ -18,6 +18,7 @@ from typing import Any
 from legal_ai.config import RuntimeConfig
 from legal_ai.harness.citation_scanner import (
     _ANY_ARTICLE_RE,
+    _BOUNDARY_PREFIX_END_RE,
     _format_article_display_and_variants,
     _normalize_for_legal_scan,
     _resolve_law_name_boundary_safe,
@@ -36,7 +37,7 @@ _SYSTEM_PROMPT = (
     "2. 本文中で法的根拠として言及されたすべての条文（明示法令名、省略表記『27条の2』、略称『政令7条』『府令43条』『同法』『同令』、表内、後置表記等）を文脈から正確に帰属させて漏れなく抽出せよ。\n"
     "3. 『政令7条』『府令125条』『同法27条の2』のような省略・一般呼称は、文脈および参考候補リスト（この調査で参照した正式法令名）から該当する正式法令名（例：`金融商品取引法施行令`）へ解決して出力せよ。候補にも文脈にも該当法令がない架空・不明法令名は本文中の名称をそのまま出力せよ。\n"
     "4. 複数条文の並列（例:『125条・132条』）は1条ずつ別要素に展開し、条番号は算用数字とハイフンで正規化せよ（項番号は含めない）。\n"
-    "5. 条文番号のない委任句（『政令で定める場合』等）、契約・規約の条項、件数表現（『3条件』『全5条』）は抽出しないこと。\n"
+    "5. 条文番号のない委任句（『政令で定める場合』等）、契約・規約の条項、件数表現（『3条件』『全5条』）、告示・Q&Aの設問番号（『第80条－Q2』等）は抽出せず、本文にも参考候補にもない法令名を記憶から補完しないこと。\n"
     "6. 同一の (law_name, article) ペアは重複出力せず1件にまとめよ。"
 )
 
@@ -47,8 +48,30 @@ _ART_HEAD_RE = re.compile(
 _PRONOUN_SPAN_RE = re.compile(r"^(?:同法|本法|当該法|同令|本令|同府令|本府令|同規則|本規則)")
 
 
-def _normalize_llm_article_key(raw_article: Any) -> str | None:
-    """R7-M4: LLMが『38条第1項』『27条の2第1項第2号』等を返しても項・号を剥離し厳格な条番号キーへ正規化する。"""
+_SPAN_ARTICLE_WITH_PARA_ITEM_RE = re.compile(
+    r"第?([0-9〇○一二三四五六七八九十百千]+(?:の[0-9〇○一二三四五六七八九十百千]+)*)条"
+    r"((?:の[0-9〇○一二三四五六七八九十百千]+)*)"
+    r"第?[0-9〇○一二三四五六七八九十百千]+(?:項|号)"
+)
+
+
+def _normalize_llm_article_key(raw_article: Any, raw_span: Any = None) -> str | None:
+    """R7-M4 & R10-fix: LLMが『38条第1項』『27条の2第1項第2号』等を返しても項・号を剥離し厳格な条番号キーへ正規化する。
+    また `raw_span` に「第123条第1項第21号の5」等があり LLM が項・号まで連結した `"123-1-21-5"` を返した場合も
+    `raw_span` 側の条本体（`"123"`）へ正確に矯正する。
+    """
+    if raw_span:
+        span_n = re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(raw_span)))
+        m_sp = _SPAN_ARTICLE_WITH_PARA_ITEM_RE.search(span_n)
+        if m_sp:
+            ak_sp = normalize_article_key(m_sp.group(1) + (m_sp.group(2) or ""))
+            if ak_sp:
+                norm_sp = ak_sp.replace("_", "-")
+                if _CLEAN_ART_KEY_RE.fullmatch(norm_sp):
+                    s_raw = re.sub(r"\s+", "", unicodedata.normalize("NFKC", str(raw_article or "")))
+                    if s_raw.startswith(norm_sp + "-") or s_raw == norm_sp:
+                        return norm_sp
+
     s = unicodedata.normalize("NFKC", str(raw_article or "")).strip()
     if not s:
         return None
@@ -234,15 +257,28 @@ def verify_statute_mentions(
             items_to_verify.extend(chunk_scanned)
             continue
 
+        # Collect law_ids actually grounded in this chunk or in verified primary sources so LLM
+        # never hallucinates an unrelated statute name (e.g. guessing 銀行法 for Q&A label 第80条-Q2).
+        norm_chunk = _normalize_for_legal_scan(chunk)
+        grounded_law_ids: set[str] = set(verified_law_ids)
+        if hasattr(service.egov, "find_law_mentions_in_text"):
+            for _, _, d_res, _ in service.egov.find_law_mentions_in_text(norm_chunk, _BOUNDARY_PREFIX_END_RE):
+                if d_res.get("law_id"):
+                    grounded_law_ids.add(str(d_res["law_id"]))
+        for si in chunk_scanned:
+            if si.get("law_id"):
+                grounded_law_ids.add(str(si["law_id"]))
+
         llm_resolved_arts: set[str] = set()
         llm_resolved_pairs: set[tuple[str, str]] = set()
         for ex in extracted:
-            art_norm = _normalize_llm_article_key(ex.get("article"))
+            raw_span_orig = str(ex.get("span") or "").strip()
+            art_norm = _normalize_llm_article_key(ex.get("article"), raw_span=raw_span_orig)
             if not art_norm:
                 continue
             art_disp, _ = _format_article_display_and_variants(art_norm.replace("-", "の"))
             raw_ln = str(ex.get("law_name") or "").strip()
-            raw_span = str(ex.get("span") or "").strip() or f"{raw_ln}{art_disp}"
+            raw_span = raw_span_orig or f"{raw_ln}{art_disp}"
             if not raw_ln:
                 items_to_verify.append(
                     {
@@ -258,6 +294,10 @@ def verify_statute_mentions(
             lres = _resolve_law_name_boundary_safe(service, raw_ln)
             if lres and lres.get("law_id"):
                 lid_s = str(lres["law_id"])
+                if lid_s not in grounded_law_ids:
+                    # Reject ungrounded LLM memory-guesses (any real direct mention in text is
+                    # already caught deterministically by `chunk_scanned` with attribution='direct').
+                    continue
                 llm_resolved_arts.add(art_norm)
                 llm_resolved_pairs.add((lid_s, art_norm))
                 items_to_verify.append(

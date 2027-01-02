@@ -462,3 +462,74 @@ def test_harness_never_imports_bff() -> None:
             elif isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("legal_ai.bff"):
                 violations.append(f"{py_file.name}:{node.lineno} from {node.module}")
     assert violations == [], f"Lower layer harness imported bff: {violations}"
+
+
+def test_statute_extractor_no_hallucinated_law_or_flattened_item_and_citation_note_isolation(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Regression for IM/VM memo false positives:
+    1. `_normalize_llm_article_key("123-1-21-5", "第123条第1項第21号の5")` strips paragraph/item -> "123".
+    2. LLM guessing an ungrounded law (e.g. 銀行法) absent from prose & verified authorities is rejected,
+       while an actual direct mention of 銀行法第80条 in prose is STILL caught deterministically.
+    3. `_walk_json_citations_and_strings` keeps `citations[].note` out of `prose_strings` while still
+       collecting it in `all_strings` for stray `[S#]` handle checks.
+    """
+    from legal_ai.harness.agents.writing_pipeline import _walk_json_citations_and_strings
+    from legal_ai.harness.statute_extractor import _normalize_llm_article_key, verify_statute_mentions
+
+    assert _normalize_llm_article_key("123-1-21-5", raw_span="第123条第1項第21号の5") == "123"
+    assert _normalize_llm_article_key("27-2-1-2", raw_span="第27条の2第1項第2号") == "27-2"
+
+    svc = _make_stub_service(
+        tmp_path,
+        extra_laws=[
+            {"law_id": "356AC0000000059", "law_num": "昭和56年法律第59号", "title": "銀行法", "abbrev": ""},
+        ],
+    )
+    verified = {("419M60000002052", "123")}
+    blob = "金融商品取引業等に関する内閣府令第123条第1項第21号の5"
+
+    # LLM hallucinates 銀行法第80条 and flattens 123条第1項第21号の5 -> must NOT produce false positives
+    errs_clean = verify_statute_mentions(
+        svc,
+        "金融商品取引業等に関する内閣府令第123条第1項第21号の5の定義を確認した。",
+        verified_law_articles=verified,
+        verified_text_blob=blob,
+        statute_extractor_fn=lambda _t, _c: [
+            {"law_name": "金融商品取引業等に関する内閣府令", "article": "123-1-21-5", "span": "第123条第1項第21号の5"},
+            {"law_name": "銀行法", "article": "80", "span": "第80条－Q2"},
+        ],
+    )
+    assert errs_clean == [], f"Unexpected false positives: {errs_clean}"
+
+    # Actual direct mention of 銀行法第80条 in prose MUST still be caught deterministically!
+    errs_real = verify_statute_mentions(
+        svc,
+        "銀行法第80条に基づき計算する。",
+        verified_law_articles=verified,
+        verified_text_blob=blob,
+        statute_extractor_fn=lambda _t, _c: [{"law_name": "銀行法", "article": "80", "span": "銀行法第80条"}],
+    )
+    assert any("銀行法第80条" in e for e in errs_real), f"Direct 銀行法第80条 must be caught: {errs_real}"
+
+    # Structured `citations[].note` must stay in `all_strings` (stray handle check) but NOT `prose_strings`
+    doc = {
+        "title": "テスト",
+        "sections": [
+            {
+                "heading": "本文",
+                "paragraphs": [
+                    {
+                        "text": "当初証拠金と変動証拠金の違いを整理する。",
+                        "citations": [{"uri": "fsa_qa:basel_liquidity_qa#Q114", "note": "第80条－Q2"}],
+                    }
+                ],
+            }
+        ],
+    }
+    cites: list[dict[str, Any]] = []
+    all_s: list[str] = []
+    prose_s: list[str] = []
+    _walk_json_citations_and_strings(doc, citation_refs=cites, all_strings=all_s, prose_strings=prose_s)
+    assert any("第80条－Q2" in s for s in all_s)
+    assert all("第80条－Q2" not in s for s in prose_s)

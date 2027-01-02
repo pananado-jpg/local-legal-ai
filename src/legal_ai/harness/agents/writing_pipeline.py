@@ -58,14 +58,29 @@ def _walk_json_citations_and_strings(
     *,
     citation_refs: list[dict[str, Any]],
     all_strings: list[str],
+    prose_strings: list[str] | None = None,
+    in_citations: bool = False,
 ) -> None:
-    """Recursively collect every string and every structured `citations` entry across arbitrary template JSON."""
+    """Recursively collect every string and every structured `citations` entry across arbitrary template JSON.
+
+    `all_strings` includes citation notes (for stray `[S#]` / inline-URI checks), whereas
+    `prose_strings` excludes structured `citations` metadata so footnote labels like
+    "第80条－Q2" or "第123条第1項第21号の5" are not re-scanned out of context as prose claims.
+    """
     if isinstance(node, str):
         all_strings.append(node)
+        if prose_strings is not None and not in_citations:
+            prose_strings.append(node)
         return
     if isinstance(node, list):
         for item in node:
-            _walk_json_citations_and_strings(item, citation_refs=citation_refs, all_strings=all_strings)
+            _walk_json_citations_and_strings(
+                item,
+                citation_refs=citation_refs,
+                all_strings=all_strings,
+                prose_strings=prose_strings,
+                in_citations=in_citations,
+            )
         return
     if isinstance(node, dict):
         for k, v in node.items():
@@ -75,7 +90,21 @@ def _walk_json_citations_and_strings(
                         citation_refs.append(c)
                     elif isinstance(c, str):
                         citation_refs.append({"uri": c})
-            _walk_json_citations_and_strings(v, citation_refs=citation_refs, all_strings=all_strings)
+                _walk_json_citations_and_strings(
+                    v,
+                    citation_refs=citation_refs,
+                    all_strings=all_strings,
+                    prose_strings=prose_strings,
+                    in_citations=True,
+                )
+            else:
+                _walk_json_citations_and_strings(
+                    v,
+                    citation_refs=citation_refs,
+                    all_strings=all_strings,
+                    prose_strings=prose_strings,
+                    in_citations=in_citations,
+                )
 
 
 def _check_outline_singletons(doc_json: dict[str, Any]) -> list[str]:
@@ -172,7 +201,13 @@ def verify_draft_citations(
 
     citation_refs: list[dict[str, Any]] = []
     all_strings: list[str] = []
-    _walk_json_citations_and_strings(doc_json, citation_refs=citation_refs, all_strings=all_strings)
+    prose_strings: list[str] = []
+    _walk_json_citations_and_strings(
+        doc_json,
+        citation_refs=citation_refs,
+        all_strings=all_strings,
+        prose_strings=prose_strings,
+    )
 
     uris_to_check: list[str] = []
     seen_u: set[str] = set()
@@ -280,7 +315,7 @@ def verify_draft_citations(
         "\n".join(f"{a.get('title', '')}\n{a.get('full_text', '')}" for a in verified_auths)
     )
 
-    memo_prose = "\n".join(s for s in all_strings if s and s.strip())
+    memo_prose = "\n".join(s for s in prose_strings if s and s.strip())
     if memo_prose:
         # R7-H1: Same verification criteria as Research (no direct_only_regex loophole)
         gate_errors.extend(
@@ -1193,6 +1228,7 @@ _CRITIC_RUBRIC_PROMPT = (
     "3. 根拠となる一次資料URIが `citations` に適切に紐付けられ、素材にない事実や条文を捏造していないか。\n"
     "4. 見出し階層と小見出しが実務的に読みやすく整理されているか（「御中」等の儀礼語や内部システム用語が混入していないか）。\n"
     "- `issues` 配列は**重大な順に最大6件**までに厳選すること。\n"
+    "- 定義済み略称の言い換え（例：当初証拠金↔IM、変動証拠金↔VM）、概念理解のための明示的な仮想数値例（「概念例として」「例えば」等）、および一般的な実務確認事項の付記は誤り・捏造ではない（重大な事実誤認・数値基準の取り違え・論理矛盾・根拠のない法的断定のみを `critical` / `major` とせよ）。\n"
     "- `critical` または `major` の問題が1件もなければ `approved` を `true`、1件でもあれば `false` とせよ。"
 )
 
